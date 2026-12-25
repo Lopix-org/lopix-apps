@@ -16,8 +16,19 @@ ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr -
 	--dir /tmp/home --setenv HOME /tmp/home --setenv XDG_CONFIG_HOME /tmp/home --setenv PATH /usr/bin \
 	--setenv XDG_CACHE_HOME /tmp/home --setenv LOPIX_ISOLATED 1 --ro-bind $(abspath $(BUILD)) /suite
 
-.PHONY: all clean
-all: $(LIBS)/.ready
+PREFIX ?= /usr/local
+SHARE := $(DESTDIR)$(PREFIX)/share
+
+.PHONY: all clean larp run install
+all: larp
+larp: $(BUILD)/src/larp/main
+# Opens it on your desktop: make run
+run: larp
+	$(BUILD)/src/larp/main
+install: larp
+	install -Dm755 $(BUILD)/src/larp/main $(DESTDIR)$(PREFIX)/bin/larp
+	install -Dm644 data/org.lopix.Larp.desktop $(SHARE)/applications/org.lopix.Larp.desktop
+	install -Dm644 data/org.lopix.Larp.svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.Larp.svg
 # The libraries of the commit in dependencies.lock, never of a working copy.
 $(LIBS)/.ready: dependencies.lock
 	mkdir -p $(LIBS)

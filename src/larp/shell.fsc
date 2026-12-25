@@ -323,39 +323,75 @@ fn wait_shell(s: *Shell, ms: i64) -> bool {
 
 // ---- What runs ----
 
+// A small file of /proc, with a zero at the end. The length, 0 for none.
+fn read_process(pid: i64, name: *const u8, out: []u8) -> i64 {
+    var path: [64]u8
+    if out.len < 2 { return 0 }
+    out[0] = 0
+    process_path(pid,name,&path)
+    let fd = os_open(&path,OS_O_RDONLY | 0x80000,0)
+    if fd < 0 { return 0 }
+    let n = max_i64(0,os_read(fd,out.ptr,out.len-1))
+    let _ = os_close(fd)
+    out[n] = 0
+    return n
+}
+// "12 (name) S 1 12 ...": its group, 0 when it is over.
+fn group_of(pid: i64) -> i64 {
+    var line: [512]u8
+    let n = read_process(pid,"/stat",line[..])
+    var i = n-1
+    while i > 0 && line[i] != ')' { i -= 1 }
+    if i <= 0 || i+4 >= n || line[i+2] == 'Z' || line[i+2] == 'X' { return 0 }
+    i += 4
+    while i < n && line[i] != ' ' { i += 1 }
+    i += 1
+    var group = 0
+    while i < n && line[i] >= '0' && line[i] <= '9' { group = group*10+(line[i]-'0') as i64; i += 1 }
+    return group
+}
+// The process that has the terminal in place of the shell, or 0. The first of
+// "seq 9 | less" ends early, then it is another one of the same group.
+fn in_front(s: *Shell) -> i64 {
+    if !s.open || s.ended { return 0 }
+    let group = tcgetpgrp(s.fd as i32) as i64
+    if group <= 0 || group == s.pid { return 0 }
+    if group_of(group) == group { return group }
+    var name: [64]u8
+    var t = txt.Text { at:&name,room:64 }
+    txt.add(&t,"/task/")
+    txt.add_number(&t,s.pid)
+    txt.add(&t,"/children")
+    var all: [8192]u8
+    let n = read_process(s.pid,&name,all[..])
+    var pid = 0
+    for b in all[..n] {
+        if b >= '0' && b <= '9' { pid = pid*10+(b-'0') as i64; continue }
+        if pid > 0 && group_of(pid) == group { return pid }
+        pid = 0
+    }
+    return group
+}
 // Whether something other than the shell itself has the terminal. Its name goes
 // to out, cleaned and with a zero at the end.
 fn running(s: *Shell, out: []u8) -> bool {
     if out.len > 0 { out[0] = 0 }
-    if !s.open || s.ended { return false }
-    let group = tcgetpgrp(s.fd as i32) as i64
-    if group <= 0 || group == s.pid { return false }
-    var path: [64]u8
-    process_path(group,"/comm",&path)
-    let fd = os_open(&path,OS_O_RDONLY | 0x80000,0)
-    if fd < 0 { return false }
+    let pid = in_front(s)
+    if pid == 0 { return false }
     var name: [64]u8
-    let n = os_read(fd,&name,64)
-    let _ = os_close(fd)
+    let n = read_process(pid,"/comm",name[..])
     var k = 0
     for i in 0..n { if name[i] >= 32 && name[i] < 127 && k+1 < out.len { out[k] = name[i]; k += 1 } }
     if out.len > 0 { out[k] = 0 }
     return true
 }
-// The words of the program that has the terminal, each with a zero at the end.
-// Their length, or 0 when it is the shell itself. A kernel or another user may
-// keep them secret, then it is the short name.
+// The words of that program, each with a zero at the end. Their length, or 0
+// when it is the shell itself. When they are kept secret, it is the short name.
 fn command_of(s: *Shell, out: []u8) -> i64 {
-    if !running(s,out) { return 0 }
-    var path: [64]u8
-    process_path(tcgetpgrp(s.fd as i32) as i64,"/cmdline",&path)
-    let short = str_len(out.ptr)+1
-    let fd = os_open(&path,OS_O_RDONLY | 0x80000,0)
-    if fd < 0 { return short }
+    if out.len < 2 || !running(s,out) { return 0 }
     var words: [1024]u8
-    let n = os_read(fd,&words,min_i64(1024,out.len))
-    let _ = os_close(fd)
-    if n <= 0 || words[0] == 0 { return short }
+    let n = min_i64(read_process(in_front(s),"/cmdline",words[..]),out.len)
+    if n <= 0 || words[0] == 0 { return str_len(out.ptr)+1 }
     mem_copy_bytes(out.ptr,&words,n)
     out[n-1] = 0
     return n

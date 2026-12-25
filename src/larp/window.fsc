@@ -150,7 +150,7 @@ fn naming(m: *Model, w: *kit.Window) {
     let g = kit.gap(w)
     let high = kit.line(w)
     let wide = min_i64(360,w.area.w-2*g)
-    if !kit.panel(w,Id.Naming,Box { x:(w.area.w-wide)/2,y:min_i64(80,w.area.h/8),w:wide,h:3*high+6*g }) { return }
+    if !kit.panel(w,Id.Naming,Box { x:(w.area.w-wide)/2,y:min_i64(80,w.area.h/8),w:wide,h:3*high+5*g }) { return }
     var room = Box { x:(w.area.w-wide)/2+2*g,y:min_i64(80,w.area.h/8)+g,w:wide-4*g,h:3*high+4*g }
     kit.heading(w,Id.NameHead,kit.cut_top(w,&room,high),"Name of the tab")
     kit.field_as(w,kit.cut_top(w,&room,high),fields.FieldSpec { key:kit.key(Id.Name,1),name:"Name of the tab",placeholder:"What runs in it" },&m.name)

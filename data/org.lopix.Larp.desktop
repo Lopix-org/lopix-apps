@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Larp
+GenericName=Terminal
+Comment=Use the command line
+Exec=larp
+Icon=org.lopix.Larp
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;console;
+StartupWMClass=org.lopix.Larp
+X-TerminalArgExec=-e

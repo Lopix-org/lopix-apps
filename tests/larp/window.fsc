@@ -133,7 +133,7 @@ fn scenes() {
     named("trail-map")
     typed("git status --short"); typed("ls"); typed("make test")
     wait("Error 1")
-    typed("clear"); typed("git status --short"); typed("ls"); typed("make test")
+    typed("clear"); for i in 0..60 { turn() }; typed("git status --short"); typed("ls"); typed("make test")
     wait("Error 1")
     trial.key(w,'t',BOTH); wait("trail-map")
     typed("sleep 50")
@@ -192,6 +192,10 @@ fn pasting() {
     window.paste(m,w,"echo a\necho b\n"[..])
     t.check(!question(),"no question for a program with bracketed paste")
     interrupt()
+    // The first program of the line is over long before the second.
+    typed("true | sleep 40")
+    named("sleep 40")
+    interrupt()
     typed("cat")
     named("cat")
     g.term.bracketed = false
@@ -213,7 +217,7 @@ fn pasting() {
     named("trail-map")
 }
 fn closing() {
-    typed("clear")
+    typed("clear"); for i in 0..60 { turn() }
     typed("export WAIT=1; make test")
     wait("21 passed")
     named("make test")
@@ -238,7 +242,7 @@ fn closing() {
 }
 fn ends() {
     window.rename_now(m,"")
-    typed("clear")
+    typed("clear"); for i in 0..60 { turn() }
     typed("exit 3")
     let end = os_clock_ns()+4000000000
     while window.current(m).state == tb.State.Running && os_clock_ns() < end { turn() }

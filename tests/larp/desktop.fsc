@@ -1,0 +1,172 @@
+// Larp as a person uses it, under a real window manager: lopix or sonic. The
+// shell writes files, and those say what arrived. Pictures go to /output.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import help.desk as desk
+import help.check as t
+
+const CLASS = "org.lopix.Larp"
+const PLACE = "/tmp/home/Projects/trail-map"
+var id: u32
+var px: i64
+var py: i64
+
+fn put(from: *const u8, to: *const u8) { let s = t.whole_file(from); let _ = desk.file(to,s); heap_free(s.ptr); @syscall(90,to,448) }
+fn open(args: []const *const u8) -> *Process {
+    let p = desk.run(args)
+    id = desk.window(CLASS,0)
+    if p == null || id == 0 || !desk.active(id) { desk.fail("Larp with the keyboard"); return p }
+    if !desk.place(id,430,150,1060,680) { desk.fail("its place") }
+    desk.origin(id,&px,&py)
+    return p
+}
+fn project() {
+    desk.line("clear"); os_sleep_ms(150)
+    for one in ["git status --short","ls","make test"] { desk.line(one); os_sleep_ms(250) }
+}
+fn programs() -> bool {
+    desk.line("stty size > size")
+    if !desk.has("/tmp/home/Projects/trail-map/size","29 129") { return desk.fail("the shell knows the size") }
+    desk.line("vim -u NONE -N route.fsc")
+    if !desk.titled(id,"vim – Larp") { return desk.fail("vim") }
+    os_sleep_ms(200)
+    desk.write("ihello from vim"); desk.key(desk.ESCAPE)
+    desk.shot("vim")
+    desk.line(":wq")
+    if !desk.has("/tmp/home/Projects/trail-map/route.fsc","hello from vim") { return desk.fail("vim wrote its file") }
+    desk.line("seq 1000 | less")
+    if !desk.titled(id,"less – Larp") { return desk.fail("less") }
+    os_sleep_ms(200)
+    for i in 0..4 { desk.button(5,true); desk.button(5,false) }
+    desk.shot("less")
+    desk.key('q')
+    if !desk.titled(id,"trail-map – Larp") { return desk.fail("less ends") }
+    desk.line("htop")
+    if !desk.titled(id,"htop – Larp") { return desk.fail("htop") }
+    os_sleep_ms(500)
+    desk.shot("htop")
+    if !desk.place(id,430,150,900,500) { return desk.fail("smaller") }
+    os_sleep_ms(300)
+    desk.shot("htop-small")
+    desk.key('q')
+    if !desk.titled(id,"trail-map – Larp") { return desk.fail("htop ends") }
+    desk.line("stty size > size")
+    if !desk.has("/tmp/home/Projects/trail-map/size","20 109") { return desk.fail("the new size") }
+    return desk.place(id,430,150,1060,680)
+}
+fn menus(tag: *const u8) {
+    let light = str_equal(tag,"light")
+    project()
+    // The words of the reference layout.
+    desk.go(px+264,py+336); desk.button(1,true); desk.go(px+300,py+336); desk.go(px+457,py+336); desk.button(1,false)
+    if light { desk.shot("larp-light") }
+    desk.click(px+360,py+320,3)
+    os_sleep_ms(200)
+    desk.key(desk.DOWN)
+    if light { desk.shot("menu-light") } else { desk.shot("menu") }
+    desk.key(desk.ESCAPE)
+}
+fn window_menus() -> bool {
+    menus("")
+    desk.click(px+1034,py+22,1); os_sleep_ms(200); desk.shot("app-menu"); desk.key(desk.ESCAPE)
+    desk.click(px+200,py+400,1)
+    desk.both('t'); os_sleep_ms(500)
+    desk.line("shown=42; echo ready > ready")
+    if !desk.has("/tmp/home/Projects/trail-map/ready","ready") { return desk.fail("a new tab in the same folder") }
+    desk.click(px+290,py+24,3); os_sleep_ms(200); desk.key(desk.DOWN); os_sleep_ms(100); desk.shot("tab-menu")
+    // The same shell goes on in the new window.
+    desk.key(desk.ENTER)
+    let other = desk.window(CLASS,id)
+    if other == 0 || !desk.active(other) { return desk.fail("Move to new window") }
+    desk.line("echo $shown > moved")
+    if !desk.has("/tmp/home/Projects/trail-map/moved","42") { return desk.fail("the shell moved with its tab") }
+    desk.shot("two-windows")
+    desk.line("exit")
+    if !desk.active(id) { return desk.fail("its window closes with exit") }
+    return true
+}
+fn clipboard() -> bool {
+    // From one tab into a program that does not know about pasting.
+    desk.line("clear"); os_sleep_ms(150)
+    desk.line("cat lines"); os_sleep_ms(150)
+    desk.go(px+13,py+82); desk.button(1,true); desk.go(px+60,py+95); desk.go(px+400,py+120); desk.button(1,false)
+    desk.both('c')
+    desk.line("cat > pasted"); os_sleep_ms(300)
+    desk.both('v'); os_sleep_ms(400)
+    desk.shot("paste")
+    desk.key(0xff09); desk.key(desk.ENTER); os_sleep_ms(200)
+    desk.key(desk.ENTER); desk.ctrl('d')
+    if !desk.has("/tmp/home/Projects/trail-map/pasted","cd ~/Downloads\ntar xf trail-tools.tar.gz\n./install.sh") { return desk.fail("copy and paste") }
+    return true
+}
+// A program that writes without end leaves room for keys.
+fn flood() -> bool {
+    desk.line("yes"); os_sleep_ms(700)
+    let start = os_clock_ns()
+    desk.ctrl('c')
+    desk.line("")
+    desk.line("echo calm > calm")
+    if !desk.has("/tmp/home/Projects/trail-map/calm","calm") { return desk.fail("Ctrl+C stops a flood") }
+    io_print("a flood stopped after ms: "); io_print_i64((os_clock_ns()-start)/1000000); io_println("")
+    desk.line("seq 12000000 > many; clear"); os_sleep_ms(1200)
+    let from = os_clock_ns()
+    desk.line("cat many; echo all > all")
+    for i in 0..3000 { if fs_exists("/tmp/home/Projects/trail-map/all") { break }; os_sleep_ms(5) }
+    if !desk.has("/tmp/home/Projects/trail-map/all","all") { return desk.fail("100 MB of text") }
+    io_print("100 MB of short lines in ms: "); io_print_i64((os_clock_ns()-from)/1000000); io_println("")
+    return true
+}
+fn closing(p: *Process) -> bool {
+    desk.line("clear"); os_sleep_ms(150)
+    desk.line("WAIT=1 make test")
+    if !desk.titled(id,"make – Larp") { return desk.fail("a program runs") }
+    desk.ask_to_close(id); os_sleep_ms(400)
+    desk.shot("close-running")
+    desk.key(desk.ESCAPE); os_sleep_ms(200)
+    desk.ctrl('c')
+    if !desk.titled(id,"trail-map – Larp") { return desk.fail("still there, and Ctrl+C works") }
+    desk.line("exit 0")
+    return desk.ended(p) || desk.fail("exit closes Larp")
+}
+fn use_it(sonic: bool) -> bool {
+    let args = ["/suite/src/larp/main",PLACE]
+    let p = open(args[..])
+    if p == null || id == 0 { return false }
+    defer proc_close(p)
+    os_sleep_ms(300)
+    project()
+    desk.shot("larp")
+    if !programs() || !window_menus() || !clipboard() || !flood() { return false }
+    if !sonic {
+        desk.publish("lopix-theme 1 1\nlight=1\n")
+        menus("light")
+        desk.publish("lopix-theme 1 1\nlight=0\nscale=200\n")
+        desk.shot("larp-200")
+        desk.publish("lopix-theme 1 1\nlight=0\n")
+    }
+    if !closing(p) { return false }
+    // A program in place of the shell, and a folder that is not there.
+    let one = ["/suite/src/larp/main","-e","/bin/sh","-c","echo $TERM > /tmp/home/said"]
+    let q = desk.run(one[..])
+    if q == null || !desk.ended(q) || !desk.has("/tmp/home/said","xterm-256color") { return desk.fail("larp -e") }
+    proc_close(q)
+    return true
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 || !desk.open(argv[1]) { return 2 }
+    for f in ["/tmp/home/Projects",PLACE,"/tmp/home/bin"] { @syscall(83,f,448) }
+    put("/tests/larp/bashrc","/tmp/home/.bashrc")
+    put("/tests/larp/make","/tmp/home/bin/make")
+    let _ = desk.file("/tmp/home/Projects/trail-map/lines","cd ~/Downloads\ntar xf trail-tools.tar.gz\n./install.sh\n"[..])
+    let _ = env_set("SHELL","/usr/bin/bash")
+    let ok = use_it(str_equal(argv[1],"sonic"))
+    if !ok { desk.shot("failed") }
+    desk.close()
+    if !ok { return 1 }
+    io_print("Larp works under "); io_println(argv[1])
+    return 0
+}

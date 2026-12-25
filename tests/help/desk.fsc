@@ -1,0 +1,188 @@
+// A private desktop for the check of an application: server, window manager,
+// keys, pointer, pictures. Only in the sandbox of desktop.mk.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.text as txt
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XTranslateCoordinates(d: *void, from: u64, to: u64, x: i32, y: i32, left: *i32, top: *i32, child: *u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+
+const SHIFT = 0xffe1u64
+const CTRL = 0xffe3u64
+const ENTER = 0xff0du64
+const ESCAPE = 0xff1bu64
+const DOWN = 0xff54u64
+var d: x.Display
+var keys: *void
+var started: [8]*Process
+var count: i64
+
+fn fail(name: *const u8) -> bool { io_eprint("FAIL "); io_eprintln(name); return false }
+fn run(args: []const *const u8) -> *Process { return proc_spawn(args,null) }
+fn helper(args: []const *const u8) -> bool {
+    let p = proc_spawn(args,null)
+    if p == null { return false }
+    started[count] = p
+    count += 1
+    return true
+}
+fn file(path: *const u8, text: []const u8) -> bool {
+    let fd = @syscall(2,path,0x241,0x180)
+    if fd < 0 { return false }
+    let ok = @syscall(1,fd,text.ptr,text.len) == text.len
+    @syscall(3,fd)
+    return ok
+}
+// Lopix or sonic. False when it did not come up.
+fn open(name: *const u8) -> bool {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return fail("only in the sandbox") }
+    let server = ["/server",":77","--headless","--software","--width","1920","--height","1080","--no-reset","--auth-out","/tmp/home/auth"]
+    if !helper(server[..]) { return fail("server") }
+    let _ = env_set("DISPLAY",":77")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 { if fs_exists("/tmp/home/auth") && x.connect(null,&d) { break }; os_sleep_ms(10) }
+    if d.conn == null { return fail("server") }
+    keys = XOpenDisplay(null)
+    var manager = ["/wm"]
+    if str_equal(name,"sonic") {
+        manager[0] = "/usr/bin/sonic-win"
+        let config = "[Compositing]\nEnabled=false\n"[..]
+        if !file("/tmp/home/kwinrc",config) || !file("/tmp/home/sonic-winrc",config) { return false }
+    }
+    if !helper(manager[..]) { return fail("window manager") }
+    var check: [1]u32
+    for i in 0..1000 {
+        if prop.get32(&d,d.screen.root,prop.atom(&d,"_NET_SUPPORTING_WM_CHECK"[..]),33,check[..]) == 1 { os_sleep_ms(400); return true }
+        os_sleep_ms(10)
+    }
+    return fail("window manager")
+}
+fn close() { while count > 0 { count -= 1; proc_kill(started[count]); proc_close(started[count]) } }
+
+fn hold(sym: u64, down: i32) { XTestFakeKeyEvent(keys,XKeysymToKeycode(keys,sym) as u32,down,0) }
+fn press(mods: []const u64, sym: u64) {
+    for m in mods { hold(m,1) }
+    hold(sym,1); hold(sym,0)
+    for m in mods { hold(m,0) }
+    XSync(keys,0)
+}
+fn key(sym: u64) { press((null as *const u64)[..0],sym) }
+fn both(sym: u64) { let mods = [CTRL,SHIFT]; press(mods[..],sym) }
+fn ctrl(sym: u64) { let mods = [CTRL]; press(mods[..],sym) }
+// With the layout of the server, which is the American one.
+fn write(s: *const u8) {
+    let upper = "~!@#$%^&*()_+{}|:\"<>?"
+    let shift = [SHIFT]
+    for b in s[..str_len(s)] {
+        var high = b >= 'A' && b <= 'Z'
+        for u in upper[..str_len(upper)] { if u == b { high = true } }
+        if high { press(shift[..],b as u64) } else { key(b as u64) }
+    }
+}
+fn line(s: *const u8) { write(s); key(ENTER) }
+fn go(px: i64, py: i64) { XTestFakeMotionEvent(keys,-1,px as i32,py as i32,0); XSync(keys,0); os_sleep_ms(20) }
+fn button(n: u32, down: bool) { XTestFakeButtonEvent(keys,n,down as i32,0); XSync(keys,0); os_sleep_ms(20) }
+fn click(px: i64, py: i64, n: u32) { go(px,py); button(n,true); button(n,false) }
+
+// The newest window of this class, or 0. Not one of before.
+fn window(class: *const u8, before: u32) -> u32 {
+    let k = str_len(class)+1
+    for i in 0..1000 {
+        var ids: [32]u32
+        let n = prop.get32(&d,d.screen.root,prop.atom(&d,"_NET_CLIENT_LIST"[..]),33,ids[..])
+        for j in 0..n {
+            var bytes: [200]u8
+            if ids[j] != before && prop.get8(&d,ids[j],67,31,bytes[..]) == 2*k && str_equal(&bytes,class) { return ids[j] }
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+fn titled(id: u32, name: *const u8) -> bool {
+    var bytes: [300]u8
+    for i in 0..500 {
+        let n = prop.get8(&d,id,prop.atom(&d,"_NET_WM_NAME"[..]),prop.atom(&d,"UTF8_STRING"[..]),bytes[..299])
+        if n == str_len(name) && mem_cmp_bytes(&bytes,name,n) == 0 { return true }
+        os_sleep_ms(10)
+    }
+    io_eprint("its title: "); io_eprintln(&bytes)
+    return false
+}
+fn active(id: u32) -> bool {
+    for i in 0..500 {
+        var now: [1]u32
+        if prop.get32(&d,d.screen.root,prop.atom(&d,"_NET_ACTIVE_WINDOW"[..]),33,now[..]) == 1 && now[0] == id { os_sleep_ms(100); return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn origin(id: u32, px: *i64, py: *i64) {
+    var left: i32
+    var top: i32
+    var child: u64
+    XTranslateCoordinates(keys,id as u64,d.screen.root as u64,0,0,&left,&top,&child)
+    *px = left as i64
+    *py = top as i64
+}
+fn place(id: u32, px: i64, py: i64, w: i64, h: i64) -> bool {
+    win.configure(&d,id,15,win.Changes { x:px as i16,y:py as i16,width:w as u16,height:h as u16 })
+    XSync(keys,0)
+    for i in 0..300 {
+        var g: win.Geometry
+        if win.geometry(&d,id,&g) == 0 && g.width as i64 == w && g.height as i64 == h { os_sleep_ms(200); return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn ask_to_close(id: u32) {
+    let m = ev.Message { window:id,atom:prop.atom(&d,"WM_PROTOCOLS"[..]),data:[prop.atom(&d,"WM_DELETE_WINDOW"[..]),0,0,0,0] }
+    ev.send_message(&d,id,0,&m)
+}
+fn ended(p: *Process) -> bool {
+    var status: ProcStatus
+    for i in 0..500 {
+        if proc_try_wait(p,&status) != 0 { return status.exited && status.exit_code == 0 }
+        os_sleep_ms(10)
+    }
+    return false
+}
+// As the session of Lopix tells its look.
+fn publish(text: *const u8) { prop.put8(&d,d.screen.root,prop.atom(&d,"_LOPIX_APP_THEME"[..]),prop.atom(&d,"UTF8_STRING"[..]),text[..str_len(text)]); os_sleep_ms(400) }
+fn shot(name: *const u8) {
+    var path: [300]u8
+    var t = txt.Text { at:&path,room:300 }
+    txt.add(&t,"/output/"); txt.add(&t,name); txt.add(&t,".png")
+    os_sleep_ms(200)
+    let args = ["/usr/bin/magick","import","-window","root",&path]
+    let p = proc_spawn(args[..],null)
+    if p != null { let _ = proc_wait(p,null) }
+}
+// What a program wrote into this file, without the last line end. False after five seconds.
+fn has(path: *const u8, want: *const u8) -> bool {
+    var bytes: [1024]u8
+    for i in 0..500 {
+        let fd = @syscall(2,path,0,0)
+        if fd >= 0 {
+            var n = @syscall(0,fd,&bytes,1023)
+            @syscall(3,fd)
+            while n > 0 && bytes[n-1] == 10 { n -= 1 }
+            if n >= 0 { bytes[n] = 0; if str_equal(&bytes,want) { return true } }
+        }
+        os_sleep_ms(10)
+    }
+    io_eprint(path); io_eprint(" has: "); io_eprintln(&bytes)
+    return false
+}
