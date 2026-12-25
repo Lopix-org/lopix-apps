@@ -1,0 +1,110 @@
+// Names and paths. A name is bytes without / and zero. It may be no UTF-8 at
+// all, so what is shown is not the name, and work is done with the name.
+import std.math
+import std.mem
+import lopix.ui.cells as cl
+import shared.text as txt
+
+const NAME_MAX = 255
+const PATH_MAX = 4096
+
+fn good_name(s: []const u8) -> bool {
+    if s.len == 0 || s.len > NAME_MAX { return false }
+    if s.len < 3 && s[0] == '.' && (s.len == 1 || s[1] == '.') { return false }
+    for b in s { if b == 0 || b == '/' { return false } }
+    return true
+}
+// Where the ending begins, or the length. ".profile" has none, "a.tar.gz" has ".tar.gz".
+fn ending(s: []const u8) -> i64 {
+    var at = s.len
+    for i in 1..s.len rev { if s[i] == '.' { at = i; break } }
+    // Not a sentence, and no space in it: "Mr. Smith" has no ending.
+    if at == s.len || at == s.len-1 || s.len-at > 12 { return s.len }
+    for b in s[at..] { if b == ' ' { return s.len } }
+    if at > 4 && mem_cmp_bytes(s.ptr+at-4,".tar",4) == 0 { return at-4 }
+    return at
+}
+// "name (2).txt" for n = 2, also for "name (1).txt". Shorter when it would be
+// too long. Out has 256 bytes.
+fn numbered(s: []const u8, n: i64, folder: bool, out: *u8) {
+    var cut = s.len
+    if !folder { cut = ending(s) }
+    // A number that is there already goes away.
+    var end = cut
+    if end > 3 && s[end-1] == ')' {
+        var i = end-1
+        while i > 0 && s[i-1] >= '0' && s[i-1] <= '9' { i -= 1 }
+        if i < end-1 && i > 2 && s[i-1] == '(' && s[i-2] == ' ' { end = i-2 }
+    }
+    var room: [32]u8
+    var number = txt.Text { at:&room,room:32 }
+    txt.add(&number," (")
+    txt.add_number(&number,n)
+    txt.add(&number,")")
+    var stem = min_i64(end,NAME_MAX-number.len-(s.len-cut))
+    // Not in the middle of a letter.
+    while stem > 0 && stem < end && (s[stem] & 0xc0) == 0x80 { stem -= 1 }
+    var t = txt.Text { at:out,room:256 }
+    txt.add_bytes(&t,s[..stem])
+    txt.add(&t,&room)
+    txt.add_bytes(&t,s[cut..])
+}
+// For the eye: broken letters, controls and marks that turn text around become
+// U+FFFD. The length, at most out.len-1, never cut in the middle of a letter.
+fn shown(s: []const u8, out: []u8) -> i64 {
+    var n = 0
+    var i = 0
+    while i < s.len {
+        let from = i
+        var a = cl.decode(s,&i)
+        let turns = (a >= 0x202a && a < 0x202f) || (a >= 0x2066 && a < 0x206a) || a == 0x200e || a == 0x200f || a == 0x61c
+        if a < 32 || (a >= 127 && a < 160) || turns || a == 0x2028 || a == 0x2029 { a = 0xfffd }
+        var b: [4]u8
+        let k = cl.encode(a,&b)
+        if n+k >= out.len { break }
+        mem_copy_bytes(&out[n],&b,k)
+        n += k
+    }
+    if out.len > 0 { out[n] = 0 }
+    return n
+}
+
+// ---- Paths ----
+
+// A whole path that goes down and up again. Cut is for paths that are too long,
+// nothing may be done with such a one.
+struct Path { text: [4096]u8, len: i64, cut: bool }
+fn path_set(p: *Path, s: []const u8) {
+    p.len = 0
+    p.cut = false
+    p.text[0] = 0
+    path_put(p,s)
+}
+fn path_put(p: *Path, s: []const u8) {
+    if p.len+s.len >= PATH_MAX { p.cut = true; return }
+    mem_copy_bytes(&p.text[p.len],s.ptr,s.len)
+    p.len += s.len
+    p.text[p.len] = 0
+}
+// Returns what path_up needs.
+fn path_down(p: *Path, name: []const u8) -> i64 {
+    let was = p.len
+    if p.len == 0 || p.text[p.len-1] != '/' { path_put(p,"/"[..]) }
+    path_put(p,name)
+    return was
+}
+fn path_up(p: *Path, was: i64) { p.len = was; p.text[was] = 0; p.cut = false }
+// Splits a whole path into the folder and the name in it. False for "/", for
+// a path that does not begin with / and for names like "..".
+fn split(path: []const u8, folder: *Path, name: *u8) -> bool {
+    var end = path.len
+    while end > 1 && path[end-1] == '/' { end -= 1 }
+    var at = end
+    while at > 0 && path[at-1] != '/' { at -= 1 }
+    if path.len == 0 || path[0] != '/' || !good_name(path[at..end]) { return false }
+    mem_copy_bytes(name,path.ptr+at,end-at)
+    name[end-at] = 0
+    while at > 1 && path[at-1] == '/' { at -= 1 }
+    path_set(folder,path[..at])
+    return !folder.cut
+}

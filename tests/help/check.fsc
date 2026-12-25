@@ -1,5 +1,7 @@
 // What every quick test uses: name what failed, go on, return 1 at the end.
+import std.fs
 import std.io
+import std.math
 import std.mem
 import std.os
 
@@ -31,15 +33,22 @@ fn result() -> i64 {
     if failures > 0 { return 1 }
     return 0
 }
+const FILE_ROOM = 16777217
+fn room_for(n: i64) -> *u8 {
+    if n < 1 || n > FILE_ROOM { return null }
+    return heap_alloc(n)
+}
 // A whole file, for heap_free. Empty when it is not there.
-const FILE_ROOM = 16777216
 fn whole_file(path: *const u8) -> []u8 {
     let fd = os_open(path,OS_O_RDONLY,0)
     if fd < 0 { return (null as *u8)[..0] }
-    let s = heap_alloc(FILE_ROOM)
+    var i: FsStat
+    var room = 1
+    if fs_fstat(fd,&i) == 0 { room = min_i64(FILE_ROOM,i.size+1) }
+    let s = room_for(room)
     var n = 0
-    while s != null && n < FILE_ROOM {
-        let k = os_read(fd,s+n,FILE_ROOM-n)
+    while s != null && n < room {
+        let k = os_read(fd,s+n,room-n)
         if k <= 0 { break }
         n += k
     }

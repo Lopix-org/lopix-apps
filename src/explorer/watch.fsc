@@ -1,0 +1,44 @@
+// Tells when something changes in a folder. The window watches fd, and lists the
+// folder again after a short while. No list of changes: a folder that is read
+// again is always right.
+import std.mem
+import std.os
+import explorer.disk as disk
+
+enum Change { None, Some, Gone }
+struct Watch { fd: i64, ok: bool }
+fn new_watch() -> Watch { return Watch { fd:-1 } }
+// False when the kernel has no more room for it, or on some network drives. Then
+// look at the time of the folder now and then.
+fn watch_folder(w: *Watch, path: *const u8) -> bool {
+    close_watch(w)
+    w.fd = @syscall(294,0x80800)
+    if w.fd < 0 { w.fd = -1; return false }
+    // Made, gone, moved, written, other rights, and the same for the folder itself.
+    w.ok = @syscall(254,w.fd,path,0x1000fce) >= 0
+    if !w.ok { close_watch(w) }
+    return w.ok
+}
+fn close_watch(w: *Watch) {
+    if w.fd >= 0 { disk.shut(w.fd) }
+    *w = new_watch()
+}
+struct Event { wd: i32, mask: u32, cookie: u32, len: u32 }
+fn changes(w: *Watch) -> Change {
+    var b: [4096]u8
+    var r = Change.None
+    while w.fd >= 0 {
+        let n = os_read(w.fd,&b,4096)
+        if n <= 0 { break }
+        var i = 0
+        while i+16 <= n {
+            var e: Event
+            mem_copy_bytes((&e) as *u8,&b[i],16)
+            // The folder itself went, its drive went, or the watch ended.
+            if (e.mask & 0xac00) != 0 { return Change.Gone }
+            r = Change.Some
+            i += 16+e.len as i64
+        }
+    }
+    return r
+}

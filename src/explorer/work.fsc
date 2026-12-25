@@ -1,0 +1,1167 @@
+// Copy, move, rename, trash, restore, delete and Undo, in a thread of its own.
+// The window starts a Job, looks at it, answers its questions and closes it.
+import std.math
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.names as names
+import explorer.trash as trash
+import shared.bag
+
+// Forget is Delete for things in the trash.
+enum Work { Copy, Move, Trash, Delete, Forget, Restore, Rename, Folder, File, Undo }
+enum Phase { Ready, Counting, Working, Asking, Finishing, Done }
+// Exists: the name is taken. Trouble: error says what. Full: no room on the drive.
+enum Ask { None, Exists, Trouble, Full }
+// Go tries again, and for Full it copies as much as fits.
+enum Answer { None, Go, Skip, Replace, Both, Merge, Stop }
+struct Question {
+    ask: Ask, path: names.Path, to: names.Path, error: i64,
+    // The one that comes and the one that is there. Folders: both are, so they can be merged.
+    from: disk.Info, there: disk.Info, folders: bool,
+    // Others that are there already. Bytes that are missing.
+    more: i64, missing: i64,
+}
+struct Seen {
+    phase: Phase, paused: bool, stopped: bool,
+    files: i64, files_all: i64, bytes: i64, bytes_all: i64,
+    problems: i64, question: Question,
+}
+// What was done, newest first. From is the old place, to the new one or the note
+// of the trash.
+enum Did { Made, Moved, Trashed, Removed }
+struct Step { next: *Step, did: Did, from: *const u8, to: *const u8, dev: u64, ino: u64, mode: u32, back: bool }
+struct Problem { next: *Problem, path: *const u8, error: i64 }
+
+type Tell = fn(*void)
+struct Job {
+    // Set before start_job. Items and target are whole paths; for Restore
+    // and Forget items are notes. Name is for Rename, Folder and File. Of is the job to undo.
+    work: Work, items: Bag, target: *const u8, name: *const u8, of: *Job,
+    // Called from the thread of the job when there is something new to look at.
+    tell: Tell, data: *void,
+    lock: Mutex, turn: CondVar, thread: Thread, seen: Seen, answer: Answer, same: bool, stop: bool,
+    // Of the thread, for others after Done.
+    keep: Bag, steps: *Step, problems: *Problem, told: i64,
+}
+// Never copy or move a Job after it started.
+fn new_job(work: Work) -> *Job {
+    let j = heap_alloc_zeroed(sizeof(Job)) as *Job
+    if j != null { j.work = work }
+    return j
+}
+// The texts are copied.
+fn add_item(j: *Job, path: *const u8) -> bool { return bag_add(&j.items,path[..str_len(path)]) }
+fn set_target(j: *Job, folder: *const u8) -> bool { j.target = bag_text(&j.keep,folder[..str_len(folder)]); return j.target != null }
+fn set_name(j: *Job, name: *const u8) -> bool { j.name = bag_text(&j.keep,name[..str_len(name)]); return j.name != null }
+fn start_job(j: *Job) -> bool {
+    j.seen.phase = Phase.Counting
+    j.thread = thread_spawn(work_through,j)
+    if !thread_valid(j.thread) { j.seen.phase = Phase.Ready; return false }
+    return true
+}
+fn look_at(j: *Job, out: *Seen) {
+    mutex_lock(&j.lock)
+    *out = j.seen
+    mutex_unlock(&j.lock)
+}
+// Cheaper, for looking often. A question waits when the phase is Asking.
+fn phase_of(j: *Job) -> Phase {
+    mutex_lock(&j.lock)
+    var p = j.seen.phase
+    // It was answered and the job did not notice yet.
+    if p == Phase.Asking && j.answer != Answer.None { p = Phase.Working }
+    mutex_unlock(&j.lock)
+    return p
+}
+// All means the same for every question of this kind.
+fn answer(j: *Job, a: Answer, all: bool) {
+    mutex_lock(&j.lock)
+    if j.seen.phase == Phase.Asking && j.answer == Answer.None { j.answer = a; j.same = all }
+    cond_notify_all(&j.turn)
+    mutex_unlock(&j.lock)
+}
+// What is complete stays, what is not goes away. Undo is still possible.
+fn stop(j: *Job) {
+    mutex_lock(&j.lock)
+    j.stop = true
+    cond_notify_all(&j.turn)
+    mutex_unlock(&j.lock)
+}
+fn pause(j: *Job, on: bool) {
+    mutex_lock(&j.lock)
+    j.seen.paused = on
+    cond_notify_all(&j.turn)
+    mutex_unlock(&j.lock)
+}
+// Waits for the end. For a window only after Done, or after stop.
+fn close_job(j: *Job) { end_job(j); heap_free(j as *u8) }
+// The same for a Job that is part of something else. It is ready for another work.
+fn end_job(j: *Job) {
+    if thread_valid(j.thread) { let _ = thread_join(&j.thread) }
+    bag_close(&j.items)
+    bag_close(&j.keep)
+    mem_set_bytes(j as *u8,0,sizeof(Job))
+}
+fn can_undo(j: *const Job) -> bool {
+    var s = j.steps
+    while s != null { if !s.back { return true }; s = s.next }
+    return false
+}
+
+// ---- The worker ----
+
+const STOPPED = -2000
+const DEPTH = 200
+enum End { Done, Skipped, Stopped }
+// Files that were copied for a move, as they were then.
+struct Copied { ino: u64, dev: u64, touched: i64, used: bool }
+struct Left { next: *Left, path: *const u8, step: *Step, folder: bool, many: bool, kept: bool }
+struct Worker {
+    j: *Job, from: names.Path, to: names.Path, depth: i64, item: i64, top: bool,
+    copied: *Copied, copied_room: i64, copied_count: i64,
+    left: *Left, last: *Left,
+    // Answers for all: files, folders, and leaving out what does not work.
+    files: Answer, folders: Answer, skip: bool, fits: bool,
+    // Undo asks nothing, it leaves alone what is in the way.
+    quiet: bool, restoring: bool, buffer: *u8,
+    // Where a move from another drive went, and whether to more than one.
+    drive: u64, drives: bool,
+}
+fn work_through(j: *Job) {
+    let w = heap_alloc_zeroed(sizeof(Worker)) as *Worker
+    if w != null {
+        w.j = j
+        run(w)
+        finish(w)
+        if w.copied != null { heap_free(w.copied as *u8) }
+        if w.buffer != null { heap_free(w.buffer) }
+        heap_free(w as *u8)
+    } else { problem(j,"",-disk.NO_MEMORY) }
+    phase(j,Phase.Done)
+}
+fn phase(j: *Job, p: Phase) {
+    mutex_lock(&j.lock)
+    j.seen.phase = p
+    j.seen.stopped = j.stop
+    mutex_unlock(&j.lock)
+    tell(j)
+}
+fn tell(j: *Job) { if j.data != null { j.tell(j.data) } }
+fn progress(w: *Worker, files: i64, bytes: i64) {
+    let j = w.j
+    let now = os_clock_ns()
+    mutex_lock(&j.lock)
+    j.seen.files += files
+    j.seen.bytes += bytes
+    mutex_unlock(&j.lock)
+    if now-j.told > 100000000 { j.told = now; tell(j) }
+}
+// Waits while paused. False when it shall stop.
+fn go_on(w: *Worker) -> bool {
+    let j = w.j
+    mutex_lock(&j.lock)
+    while j.seen.paused && !j.stop { cond_wait(&j.turn,&j.lock) }
+    let stop = j.stop
+    mutex_unlock(&j.lock)
+    return !stop
+}
+fn put_question(w: *Worker, q: *const Question, all: *bool) -> Answer {
+    let j = w.j
+    mutex_lock(&j.lock)
+    let was = j.seen.phase
+    j.seen.question = *q
+    j.seen.phase = Phase.Asking
+    j.answer = Answer.None
+    mutex_unlock(&j.lock)
+    tell(j)
+    mutex_lock(&j.lock)
+    while j.answer == Answer.None && !j.stop { cond_wait(&j.turn,&j.lock) }
+    var a = j.answer
+    *all = j.same
+    if a == Answer.Stop { j.stop = true }
+    if j.stop { a = Answer.Stop }
+    j.seen.phase = was
+    j.seen.question.ask = Ask.None
+    mutex_unlock(&j.lock)
+    return a
+}
+fn problem(j: *Job, path: *const u8, error: i64) {
+    let p = bag_room(&j.keep,sizeof(Problem)) as *Problem
+    if p != null {
+        *p = Problem { next:j.problems,path:bag_text(&j.keep,path[..str_len(path)]),error:-error }
+        j.problems = p
+    }
+    mutex_lock(&j.lock)
+    j.seen.problems += 1
+    mutex_unlock(&j.lock)
+}
+// Something does not work. Go, Skip or Stop.
+fn trouble(w: *Worker, path: *const names.Path, error: i64) -> Answer {
+    if error == STOPPED { return Answer.Stop }
+    if w.quiet || w.skip { problem(w.j,&path.text,error); return Answer.Skip }
+    var q = Question { ask:Ask.Trouble,error:-error }
+    q.path = *path
+    q.to = w.to
+    if error == -disk.FULL || error == -disk.QUOTA {
+        q.ask = Ask.Full
+        let dir = disk.open_folder(disk.HERE,w.j.target,true)
+        if dir >= 0 {
+            q.missing = max_i64(0,w.j.seen.bytes_all-w.j.seen.bytes-max_i64(0,disk.free_bytes(dir)))
+            disk.shut(dir)
+        }
+    }
+    var all = false
+    let a = put_question(w,&q,&all)
+    if a == Answer.Stop || a == Answer.Go { return a }
+    if all { w.skip = true }
+    problem(w.j,&path.text,error)
+    return Answer.Skip
+}
+fn text(j: *Job, p: *const names.Path) -> *const u8 { return bag_text(&j.keep,p.text[..p.len]) }
+// False without memory. Then there is no Undo for this step, but it was done.
+fn note_step(w: *Worker, did: Did, from: *const names.Path, to: *const names.Path, i: *const disk.Info) -> *Step {
+    let j = w.j
+    let s = bag_room(&j.keep,sizeof(Step)) as *Step
+    if s == null { return null }
+    *s = Step { next:j.steps,did:did,from:text(j,from),dev:i.dev,ino:i.ino,mode:i.mode }
+    if to != null { s.to = text(j,to) }
+    if s.from == null || (to != null && s.to == null) { return null }
+    j.steps = s
+    return s
+}
+
+// ---- What to do ----
+
+fn run(w: *Worker) {
+    let j = w.j
+    match j.work {
+        Work.Copy,Work.Move => { carry(w,j.work == Work.Move) }
+        Work.Trash => { all_away(w) }
+        Work.Delete,Work.Forget => { all_gone(w,j.work == Work.Forget) }
+        Work.Restore => { w.restoring = true; all_back(w) }
+        Work.Rename => { rename(w) }
+        Work.Folder,Work.File => { make(w,j.work == Work.Folder) }
+        Work.Undo => { undo(w) }
+    }
+}
+// Opens the folder of item i, and says its name. Below 0 is an error.
+fn item_folder(w: *Worker, path: *const u8, name: *u8) -> i64 {
+    names.path_set(&w.from,path[..str_len(path)])
+    if w.from.cut { return -disk.NAME_TOO_LONG }
+    var folder: names.Path
+    if !names.split(path[..str_len(path)],&folder,name) { return -disk.BAD_NAME }
+    names.path_set(&w.from,folder.text[..folder.len])
+    return disk.open_folder(disk.HERE,&folder.text,true)
+}
+fn set_total(w: *Worker, files: i64) {
+    mutex_lock(&w.j.lock)
+    w.j.seen.files_all = files
+    mutex_unlock(&w.j.lock)
+}
+fn carry(w: *Worker, moving: bool) {
+    let j = w.j
+    names.path_set(&w.to,j.target[..str_len(j.target)])
+    var target = -disk.NAME_TOO_LONG
+    if !w.to.cut { target = disk.open_folder(disk.HERE,&w.to.text,true) }
+    if target < 0 { problem(j,j.target,target); return }
+    defer disk.shut(target)
+    var there: disk.Info
+    if disk.look(target,"",true,&there) < 0 { problem(j,j.target,-disk.NOT_THERE); return }
+    // How much there is. Moving on the same drive is one step for each item.
+    var other = false
+    for i in 0..j.items.count {
+        var name: [256]u8
+        let dir = item_folder(w,j.items.at[i],&name)
+        if dir < 0 { count(w,1,0); continue }
+        var info: disk.Info
+        if disk.look(dir,&name,false,&info) == 0 {
+            let far = info.dev != there.dev || info.mount != there.mount
+            if far { other = true }
+            if !moving || far { count_tree(w,dir,&name,&info) } else { count(w,1,0) }
+        } else { count(w,1,0) }
+        disk.shut(dir)
+        if !go_on(w) { return }
+    }
+    phase(j,Phase.Working)
+    // Better to say so now than after an hour. On the same drive a copy may need no room.
+    while other && !w.fits {
+        let free = disk.free_bytes(target)
+        let missing = j.seen.bytes_all-free
+        if free < 0 || missing <= 0 { break }
+        var q = Question { ask:Ask.Full,missing:missing,error:disk.FULL }
+        q.path = w.to
+        q.to = w.to
+        var all = false
+        let a = put_question(w,&q,&all)
+        if a == Answer.Stop { return }
+        if a != Answer.Go { w.fits = true }
+    }
+    for i in 0..j.items.count {
+        var name: [256]u8
+        w.item = i
+        w.top = true
+        let dir = item_folder(w,j.items.at[i],&name)
+        if dir < 0 {
+            var p: names.Path
+            names.path_set(&p,j.items.at[i][..str_len(j.items.at[i])])
+            if trouble(w,&p,dir) == Answer.Stop { return }
+            continue
+        }
+        let end = transfer(w,dir,&name,target,&name,moving)
+        disk.shut(dir)
+        if end == End.Stopped { return }
+    }
+}
+fn count(w: *Worker, files: i64, bytes: i64) {
+    mutex_lock(&w.j.lock)
+    w.j.seen.files_all += files
+    w.j.seen.bytes_all += bytes
+    mutex_unlock(&w.j.lock)
+}
+fn count_tree(w: *Worker, dir: i64, name: *const u8, info: *const disk.Info) {
+    if info.kind != disk.Kind.Folder {
+        // A file with holes needs only what is in it.
+        if info.kind == disk.Kind.File { count(w,1,info.size) } else { count(w,1,0) }
+        return
+    }
+    if w.depth >= DEPTH || !go_on(w) { return }
+    let here = disk.open_folder(dir,name,false)
+    if here < 0 { return }
+    w.depth += 1
+    var r: disk.Reader
+    if disk.start_reading(&r,here) {
+        loop {
+            let n = disk.next_name(&r)
+            if n == null { break }
+            var i: disk.Info
+            if disk.look(here,n,false,&i) == 0 { count_tree(w,here,n,&i) }
+        }
+        disk.end_reading(&r)
+    }
+    w.depth -= 1
+    disk.shut(here)
+}
+
+// ---- One thing to a new place ----
+
+// How many of the items after this one are there already, too.
+fn others(w: *Worker, target: i64) -> i64 {
+    let j = w.j
+    var n = 0
+    if !w.top { return 0 }
+    for i in w.item+1..j.items.count {
+        var folder: names.Path
+        var name: [256]u8
+        var info: disk.Info
+        if names.split(j.items.at[i][..str_len(j.items.at[i])],&folder,&name) && disk.look(target,&name,false,&info) == 0 { n += 1 }
+    }
+    return n
+}
+fn free_name(dir: i64, base: *const u8, folder: bool, out: *u8) -> bool {
+    var info: disk.Info
+    let n = str_len(base)
+    var s: [256]u8
+    mem_copy_bytes(&s,base,n)
+    for i in 2..10000 {
+        names.numbered(s[..n],i,folder,out)
+        if disk.look(dir,out,false,&info) == -disk.NOT_THERE { return true }
+    }
+    return false
+}
+// A name of ours for something that is not complete.
+fn hidden_name(out: *u8) {
+    let letters = "0123456789abcdefghijklmnopqrstuv"
+    var n = disk.chance()
+    mem_copy_bytes(out,".explorer-",10)
+    for i in 0..12 { out[10+i] = letters[(n & 31) as i64]; n = n >> 5 }
+    mem_copy_bytes(out+22,".part",6)
+}
+fn same_text(a: *const u8, b: *const u8) -> bool { return str_equal(a,b) }
+// Whether the folder dir lies in f, or is it.
+fn goes_into(f: *const disk.Info, dir: i64) -> bool {
+    var at = disk.open_folder(dir,".",true)
+    var before: disk.Info
+    var here: disk.Info
+    var found = false
+    for i in 0..PARENTS {
+        if at < 0 || disk.look(at,"",true,&here) < 0 { break }
+        if disk.same_file(f,&here) { found = true; break }
+        if i > 0 && disk.same_file(&before,&here) { break }
+        before = here
+        let up = disk.open_folder(at,"..",true)
+        disk.shut(at)
+        at = up
+    }
+    disk.shut(at)
+    return found
+}
+const PARENTS = 2100
+// Puts name of the folder from as want into the folder to. w.from and w.to are
+// the paths of the two folders. Nothing that is there is touched without an answer.
+fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, moving: bool) -> End {
+    var new: [256]u8
+    mem_copy_bytes(&new,want,str_len(want)+1)
+    var part: [64]u8
+    var note: names.Path
+    var replace = false
+    // The old one is in the trash, and the new one is not there yet.
+    var away: *Step = null
+    var copy = !moving
+    let up = names.path_down(&w.from,name[..str_len(name)])
+    var end = End.Skipped
+    var target: disk.Info
+    var parent: disk.Info
+    loop {
+        if !go_on(w) { end = End.Stopped; break }
+        var s: disk.Info
+        var there: disk.Info
+        var e = 0
+        let down = names.path_down(&w.to,new[..str_len(&new)])
+        if w.from.cut || w.to.cut { e = -disk.NAME_TOO_LONG }
+        if e == 0 { e = disk.look(from,name,false,&s) }
+        if e == 0 { e = disk.look(to,"",true,&target) }
+        if e == 0 { e = disk.look(from,"",true,&parent) }
+        let is_folder = s.kind == disk.Kind.Folder
+        // Before any question: also joining it with a folder in it makes no sense.
+        if e == 0 && is_folder && part[0] == 0 && goes_into(&s,to) { e = -disk.INTO_ITSELF }
+        if e == 0 && !replace {
+            let r = disk.look(to,&new,false,&there)
+            if r == 0 {
+                if disk.same_file(&parent,&target) && same_text(name,&new) {
+                    names.path_up(&w.to,down)
+                    if moving { progress(w,1,0); break }
+                    // A copy beside itself gets another name without a question.
+                    if !free_name(to,name,is_folder,&new) { problem(w.j,&w.from.text,-disk.THERE); break }
+                    continue
+                }
+                let both = is_folder && there.kind == disk.Kind.Folder
+                // Undo of a move that left something behind goes back into that folder.
+                let into = w.quiet && both && moving && !w.restoring
+                if w.quiet && !into { problem(w.j,&w.to.text,-disk.THERE); names.path_up(&w.to,down); break }
+                var a = w.files
+                if both { a = w.folders }
+                if into { a = Answer.Merge }
+                if a == Answer.None {
+                    var q = Question { ask:Ask.Exists,folders:both,more:others(w,to) }
+                    q.from = s
+                    q.there = there
+                    q.path = w.from
+                    q.to = w.to
+                    var all = false
+                    a = put_question(w,&q,&all)
+                    // An answer that does not fit is asked again, not kept.
+                    let fits = a == Answer.Skip || a == Answer.Both || a == Answer.Replace || (both && a == Answer.Merge)
+                    if all && fits { if both { w.folders = a } else { w.files = a } }
+                }
+                if a == Answer.Merge && both {
+                    end = merge(w,from,name,to,&new,moving)
+                    names.path_up(&w.to,down)
+                    break
+                }
+                names.path_up(&w.to,down)
+                if a == Answer.Stop { end = End.Stopped; break }
+                if a == Answer.Both {
+                    if !free_name(to,&new,is_folder,&new) { problem(w.j,&w.from.text,-disk.THERE); break }
+                    continue
+                }
+                if a == Answer.Replace { replace = true; continue }
+                if a == Answer.Skip { progress(w,1,0); break }
+                continue
+            }
+            if r != -disk.NOT_THERE { e = r }
+        }
+        if e == 0 && moving && s.mounted { e = -disk.MOUNTED }
+        if e == 0 && replace && disk.look(to,&new,false,&there) == 0 && there.kind == disk.Kind.Folder && goes_into(&there,from) {
+            // The one to replace is around the one that comes.
+            e = -disk.INTO_ITSELF
+        }
+        if e == 0 && moving && !copy { copy = s.dev != target.dev || s.mount != target.mount }
+        if e == 0 && copy && part[0] == 0 {
+            hidden_name(&part)
+            e = copy_tree(w,from,name,&s,to,&part,moving)
+            if e < 0 { drop_part(w,to,&part); part[0] = 0 }
+        }
+        if e == 0 && replace {
+            let k = w.to.len
+            names.path_up(&w.to,down)
+            e = trash.put_away(to,w.to.text[..w.to.len],&new,&note)
+            names.path_down(&w.to,new[..str_len(&new)])
+            if e == -disk.NOT_THERE { e = 0; replace = false }
+            else if e == 0 { replace = false; away = note_step(w,Did.Trashed,&w.to,&note,&there) }
+        }
+        if e == 0 {
+            if copy { e = disk.rename_new(to,&part,to,&new,is_folder) }
+            else { e = disk.rename_new(from,name,to,&new,is_folder) }
+            if e == -disk.OTHER_DRIVE && !copy { copy = true; names.path_up(&w.to,down); continue }
+        }
+        if e == 0 {
+            part[0] = 0
+            away = null
+            disk.look(to,&new,false,&there)
+            var did = Did.Moved
+            if copy || w.restoring { did = Did.Made }
+            let step = note_step(w,did,&w.from,&w.to,&there)
+            if copy && moving { leave(w,step,false,is_folder); if w.drive == 0 { w.drive = target.dev } else if w.drive != target.dev { w.drives = true } }
+            if !copy { progress(w,1,0) }
+            names.path_up(&w.to,down)
+            end = End.Done
+            break
+        }
+        // Somebody made this name a moment ago, so ask.
+        if e == -disk.THERE { names.path_up(&w.to,down); continue }
+        let a = trouble(w,&w.from,e)
+        names.path_up(&w.to,down)
+        if a == Answer.Stop { end = End.Stopped; break }
+        if a == Answer.Skip { break }
+    }
+    if part[0] != 0 { drop_part(w,to,&part) }
+    if away != null { take_back(w,away) }
+    names.path_up(&w.from,up)
+    return end
+}
+fn drop_part(w: *Worker, dir: i64, part: *const u8) { drop_tree(w,dir,part,Drop.Ours) }
+// The contents of one folder into another one that is there.
+fn merge(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, moving: bool) -> End {
+    if w.depth >= DEPTH { problem(w.j,&w.from.text,-disk.TOO_DEEP); return End.Skipped }
+    let a = disk.open_folder(from,name,false)
+    let b = disk.open_folder(to,new,false)
+    var end = End.Done
+    var all: Bag
+    let was = w.top
+    w.top = false
+    w.depth += 1
+    if a < 0 { problem(w.j,&w.from.text,a) }
+    else if b < 0 { problem(w.j,&w.to.text,b) }
+    else {
+        let r = read_names(a,&all)
+        if r < 0 { problem(w.j,&w.from.text,r) }
+        for i in 0..all.count {
+            let one = transfer(w,a,all.at[i],b,all.at[i],moving)
+            if one == End.Stopped { end = one; break }
+        }
+        // It goes when everything in it is gone, not before.
+        if moving && end == End.Done { leave(w,null,true,false) }
+    }
+    bag_close(&all)
+    disk.shut(a)
+    disk.shut(b)
+    w.depth -= 1
+    w.top = was
+    return end
+}
+// All at once, because the folder changes while we work in it.
+fn read_names(dir: i64, out: *Bag) -> i64 {
+    var r: disk.Reader
+    if !disk.start_reading(&r,dir) { return r.bad }
+    loop {
+        let n = disk.next_name(&r)
+        if n == null { break }
+        if !bag_add(out,n[..str_len(n)]) { r.bad = -disk.NO_MEMORY; break }
+    }
+    disk.end_reading(&r)
+    return r.bad
+}
+
+// ---- Copying ----
+
+fn copy_tree(w: *Worker, from: i64, name: *const u8, s: *const disk.Info, to: i64, new: *const u8, moving: bool) -> i64 {
+    if !go_on(w) { return STOPPED }
+    match s.kind {
+        disk.Kind.File => { return copy_file(w,from,name,to,new,moving) }
+        disk.Kind.Link => {
+            var b: [4096]u8
+            let n = disk.read_link(from,name,b[..])
+            if n < 0 { return n }
+            let r = disk.new_link(&b,to,new)
+            if r < 0 { return r }
+            disk.set_times(to,new,s.read,s.changed)
+            if moving && !remember(w,s) { return -disk.NO_MEMORY }
+            progress(w,1,0)
+            return 0
+        }
+        disk.Kind.Folder => { return copy_folder(w,from,name,to,new,moving) }
+        _ => { return -disk.SPECIAL }
+    }
+}
+fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, moving: bool) -> i64 {
+    if w.depth >= DEPTH { return -disk.TOO_DEEP }
+    let a = disk.open_folder(from,name,false)
+    if a < 0 { return a }
+    defer disk.shut(a)
+    var s: disk.Info
+    var e = disk.look(a,"",true,&s)
+    if e < 0 { return e }
+    var all: Bag
+    defer bag_close(&all)
+    e = read_names(a,&all)
+    if e < 0 { return e }
+    e = disk.new_folder(to,new,0x1c0)
+    if e < 0 { return e }
+    let b = disk.open_folder(to,new,false)
+    if b < 0 { return b }
+    defer disk.shut(b)
+    w.depth += 1
+    for i in 0..all.count {
+        let one = all.at[i]
+        let up = names.path_down(&w.from,one[..str_len(one)])
+        loop {
+            var info: disk.Info
+            e = disk.look(a,one,false,&info)
+            // Gone since we read the folder: there is nothing to copy.
+            if e == -disk.NOT_THERE { e = 0; break }
+            if e == 0 { e = copy_tree(w,a,one,&info,b,one,moving) }
+            if e == 0 { break }
+            // What a try left behind is ours.
+            if e != STOPPED { drop_tree(w,b,one,Drop.Ours) }
+            let answer = trouble(w,&w.from,e)
+            if answer == Answer.Go { continue }
+            if answer == Answer.Skip { e = 0 } else { e = STOPPED }
+            break
+        }
+        names.path_up(&w.from,up)
+        if e < 0 { break }
+    }
+    w.depth -= 1
+    if e < 0 { return e }
+    copy_extras(a,b,&s,moving)
+    return 0
+}
+const PIECE = 4194304
+const BUFFER = 1048576
+fn copy_file(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, moving: bool) -> i64 {
+    let a = disk.open_file(from,name)
+    if a < 0 { return a }
+    defer disk.shut(a)
+    var s: disk.Info
+    let r = disk.look(a,"",true,&s)
+    if r < 0 { return r }
+    if s.kind != disk.Kind.File { return -disk.SPECIAL }
+    let b = disk.new_file(to,new,0x180)
+    if b < 0 { return b }
+    let before = w.j.seen.bytes
+    var e = copy_bytes(w,a,b,&s)
+    var after: disk.Info
+    if e == 0 { e = disk.look(a,"",true,&after) }
+    let changed = after.touched != s.touched || after.size != s.size
+    // A move may not lose what was written meanwhile.
+    if e == 0 && changed && moving { e = -disk.CHANGED }
+    if e == 0 { copy_extras(a,b,&s,moving) }
+    let shut = disk.shut(b)
+    if e == 0 { e = shut }
+    if e == 0 && moving && !remember(w,&s) { e = -disk.NO_MEMORY }
+    if e < 0 {
+        disk.remove(to,new,false)
+        progress(w,0,before-w.j.seen.bytes)
+        return e
+    }
+    if changed { problem(w.j,&w.from.text,-disk.CHANGED) }
+    // The bar is right again when the file grew or has holes.
+    progress(w,1,before+s.size-w.j.seen.bytes)
+    return 0
+}
+fn copy_bytes(w: *Worker, a: i64, b: i64, s: *const disk.Info) -> i64 {
+    if s.size > 0 && @syscall(16,b,0x40049409,a) == 0 { return 0 }
+    // Holes stay holes. Otherwise a small file could fill the drive.
+    let holes = s.blocks*512 < s.size
+    var at = 0
+    while holes && at < s.size {
+        let start = @syscall(8,a,at,3)
+        if start == -6 { break }
+        if start < 0 { return copy_span(w,a,b,at,1 << 62) }
+        var end = @syscall(8,a,start,4)
+        if end <= start { end = s.size }
+        let e = copy_span(w,a,b,start,end)
+        if e < 0 { return e }
+        at = end
+    }
+    if holes { return @syscall(77,b,s.size) }
+    return copy_span(w,a,b,0,1 << 62)
+}
+fn copy_span(w: *Worker, a: i64, b: i64, from: i64, to: i64) -> i64 {
+    var at = from
+    var by_kernel = true
+    while at < to {
+        if !go_on(w) { return STOPPED }
+        var n = 0
+        if by_kernel {
+            var x = at
+            var y = at
+            n = @syscall(326,a,&x,b,&y,min_i64(PIECE,to-at),0)
+            if n == -4 { continue }
+            // Not between these drives, or a file that says it is empty and is not.
+            if n == -disk.FULL || n == -disk.QUOTA || n == -5 || n == -27 { return n }
+            if n < 0 || (n == 0 && at == from) { by_kernel = false; continue }
+        } else {
+            if w.buffer == null { w.buffer = heap_alloc(BUFFER) }
+            if w.buffer == null { return -disk.NO_MEMORY }
+            n = @syscall(17,a,w.buffer,min_i64(BUFFER,to-at),at)
+            if n == -4 { continue }
+            if n < 0 { return n }
+            var done = 0
+            while done < n {
+                let k = @syscall(18,b,w.buffer+done,n-done,at+done)
+                if k == -4 { continue }
+                if k < 0 { return k }
+                if k == 0 { return -disk.FULL }
+                done += k
+            }
+        }
+        if n == 0 { return 0 }
+        at += n
+        progress(w,0,n)
+    }
+    return 0
+}
+// Rights, times and what programs keep beside a file. Some drives have none of it.
+fn copy_extras(a: i64, b: i64, s: *const disk.Info, moving: bool) {
+    var list: [4096]u8
+    let n = @syscall(196,a,&list,4096)
+    var i = 0
+    while i < n {
+        let key = (&list) as *u8+i
+        let k = str_len(key)
+        i += k+1
+        let ours = k > 5 && mem_cmp_bytes(key,"user.",5) == 0
+        if !ours && !same_text(key,"system.posix_acl_access") && !same_text(key,"system.posix_acl_default") { continue }
+        var value: [4096]u8
+        let size = @syscall(193,a,key,&value,4096)
+        if size >= 0 { @syscall(190,b,key,&value,size,0) }
+    }
+    var mode = s.mode & 0x1ff
+    // Programs that run as their owner keep that only when the owner is the same.
+    if moving && disk.set_owner(b,s.uid,s.gid) == 0 { mode = s.mode }
+    disk.set_mode(b,mode)
+    disk.set_times(b,null,s.read,s.changed)
+}
+
+// ---- What was copied, for a move ----
+
+fn new_copied(n: i64) -> *Copied {
+    if n < 1 || n > 1 << 27 { return null }
+    return heap_alloc_zeroed(n*sizeof(Copied)) as *Copied
+}
+fn place_of(p: *Copied, room: i64, dev: u64, ino: u64) -> *Copied {
+    var i = ((ino ^ dev << 7)*0x9e3779b97f4a7c15) >> 20
+    loop {
+        let q = p+((i & (room-1) as u64) as i64)
+        if !q.used || (q.ino == ino && q.dev == dev) { return q }
+        i += 1
+    }
+}
+fn remember(w: *Worker, s: *const disk.Info) -> bool {
+    if w.copied_count*2 >= w.copied_room {
+        let room = max_i64(256,w.copied_room*2)
+        let p = new_copied(room)
+        if p == null { return false }
+        for i in 0..w.copied_room { let q = w.copied+i; if q.used { *place_of(p,room,q.dev,q.ino) = *q } }
+        if w.copied != null { heap_free(w.copied as *u8) }
+        w.copied = p
+        w.copied_room = room
+    }
+    let q = place_of(w.copied,w.copied_room,s.dev,s.ino)
+    if !q.used { w.copied_count += 1 }
+    *q = Copied { ino:s.ino,dev:s.dev,touched:s.touched,used:true }
+    return true
+}
+fn was_copied(w: *Worker, s: *const disk.Info) -> *Copied {
+    if w.copied == null { return null }
+    let q = place_of(w.copied,w.copied_room,s.dev,s.ino)
+    if !q.used || q.touched != s.touched { return null }
+    return q
+}
+// The old place, w.from, goes away at the end.
+fn leave(w: *Worker, step: *Step, folder: bool, many: bool) {
+    let l = bag_room(&w.j.keep,sizeof(Left)) as *Left
+    if l == null { problem(w.j,&w.from.text,-disk.NO_MEMORY); return }
+    *l = Left { path:text(w.j,&w.from),step:step,folder:folder,many:many,kept:w.restoring }
+    if l.path == null { problem(w.j,&w.from.text,-disk.NO_MEMORY); return }
+    if w.last != null { w.last.next = l } else { w.left = l }
+    w.last = l
+}
+// Also after a stop: what was moved completely is not left in both places.
+fn finish(w: *Worker) {
+    let j = w.j
+    if w.left == null { return }
+    phase(j,Phase.Finishing)
+    var good = true
+    if w.copied_count > 0 {
+        // First everything is on the other drive, then the old ones go.
+        if j.target != null && !w.drives {
+            let fd = disk.open_folder(disk.HERE,j.target,true)
+            var info: disk.Info
+            if fd < 0 || disk.look(fd,"",true,&info) < 0 || info.dev != w.drive || disk.settle_drive(fd) < 0 { good = false }
+            disk.shut(fd)
+        }
+        // Undo and restore go to several places.
+        if !good || j.target == null || w.drives { good = @syscall(162) >= 0 }
+    }
+    var l = w.left
+    while l != null {
+        var name: [256]u8
+        let dir = item_folder(w,l.path,&name)
+        names.path_set(&w.from,l.path[..str_len(l.path)])
+        if !good { problem(j,l.path,-5) }
+        else if dir < 0 { problem(j,l.path,dir) }
+        else if l.folder {
+            var info: disk.Info
+            let e = disk.look(dir,&name,false,&info)
+            // Not empty: something in it was left out.
+            if e == 0 && disk.remove(dir,&name,true) == 0 { note_step(w,Did.Removed,&w.from,null,&info) }
+        } else {
+            w.depth = 0
+            let e = drop_tree(w,dir,&name,Drop.Copied)
+            // Of a folder some files may be gone also when it stays.
+            if l.step != null && !l.kept && (e == 0 || l.many) { l.step.did = Did.Moved }
+            if e < 0 { problem(j,l.path,e) }
+        }
+        disk.shut(dir)
+        l = l.next
+    }
+    w.left = null
+    w.last = null
+}
+
+// ---- Deleting ----
+
+// Ours: an incomplete copy. Copied: only files that are on the other drive and did
+// not change. Asked: the user said yes.
+enum Drop { Ours, Copied, Asked }
+fn drop_tree(w: *Worker, dir: i64, name: *const u8, how: Drop) -> i64 {
+    var s: disk.Info
+    var e = disk.look(dir,name,false,&s)
+    if e == -disk.NOT_THERE { return 0 }
+    if e < 0 { return e }
+    if s.mounted { return -disk.MOUNTED }
+    if s.kind != disk.Kind.Folder {
+        var seen: *Copied = null
+        if how == Drop.Copied {
+            seen = was_copied(w,&s)
+            if seen == null { return -disk.CHANGED }
+        }
+        // The last name but one goes: then the file itself counts as touched.
+        var fd = -1
+        if how == Drop.Copied && s.links > 1 { fd = disk.hold(dir,name) }
+        e = disk.remove(dir,name,false)
+        if e == 0 && fd >= 0 && disk.look(fd,"",true,&s) == 0 { seen.touched = s.touched }
+        disk.shut(fd)
+        if how == Drop.Asked { if e == 0 { progress(w,1,0) } }
+        return e
+    }
+    if w.depth >= DEPTH { return -disk.TOO_DEEP }
+    let here = disk.open_folder(dir,name,false)
+    if here < 0 {
+        // An empty folder may go also when nobody may look into it.
+        if disk.remove(dir,name,true) == 0 { return 0 }
+        return here
+    }
+    var all: Bag
+    e = read_names(here,&all)
+    var first = 0
+    w.depth += 1
+    if e == 0 {
+        for i in 0..all.count {
+            let one = all.at[i]
+            if how == Drop.Asked && !go_on(w) { first = STOPPED; break }
+            let up = names.path_down(&w.from,one[..str_len(one)])
+            loop {
+                let r = drop_tree(w,here,one,how)
+                if r == 0 { break }
+                if r == STOPPED || how != Drop.Asked { if first == 0 { first = r }; break }
+                let a = trouble(w,&w.from,r)
+                if a == Answer.Go { continue }
+                if a == Answer.Stop { first = STOPPED }
+                break
+            }
+            names.path_up(&w.from,up)
+            if first == STOPPED { break }
+        }
+    }
+    w.depth -= 1
+    bag_close(&all)
+    disk.shut(here)
+    if e < 0 { return e }
+    if first < 0 { return first }
+    e = disk.remove(dir,name,true)
+    // The user was asked about what is still in it.
+    if e == -disk.NOT_EMPTY && how == Drop.Asked { return 0 }
+    return e
+}
+fn all_gone(w: *Worker, trashed: bool) {
+    let j = w.j
+    for i in 0..j.items.count {
+        var name: [256]u8
+        if trashed { count(w,1,0); continue }
+        let dir = item_folder(w,j.items.at[i],&name)
+        if dir < 0 { count(w,1,0); continue }
+        var info: disk.Info
+        if disk.look(dir,&name,false,&info) == 0 { count_tree(w,dir,&name,&info) }
+        disk.shut(dir)
+        if !go_on(w) { return }
+    }
+    phase(j,Phase.Working)
+    for i in 0..j.items.count {
+        if !go_on(w) { return }
+        loop {
+            var name: [256]u8
+            var c = trash.no_can()
+            var e = 0
+            var dir = -1
+            if trashed {
+                e = trash.can_of(j.items.at[i][..str_len(j.items.at[i])],&c,&name)
+                dir = c.files
+                names.path_set(&w.from,c.root.text[..c.root.len])
+                names.path_down(&w.from,"files"[..])
+            } else {
+                dir = item_folder(w,j.items.at[i],&name)
+                e = dir
+            }
+            if e >= 0 {
+                names.path_down(&w.from,name[..str_len(&name)])
+                e = drop_tree(w,dir,&name,Drop.Asked)
+                if e == 0 && c.info >= 0 {
+                    var info: disk.Info
+                    // Something in it could not be deleted, so it is still there.
+                    if disk.look(dir,&name,false,&info) == -disk.NOT_THERE { trash.forget_note(&c,&name) }
+                }
+            }
+            if c.files >= 0 { trash.close_can(&c) } else { disk.shut(dir) }
+            if e == STOPPED { return }
+            if e >= 0 { break }
+            let a = trouble(w,&w.from,e)
+            if a == Answer.Stop { return }
+            if a == Answer.Skip { break }
+        }
+    }
+}
+// ---- Trash ----
+
+fn all_away(w: *Worker) {
+    let j = w.j
+    set_total(w,j.items.count)
+    phase(j,Phase.Working)
+    for i in 0..j.items.count {
+        if !go_on(w) { return }
+        loop {
+            var name: [256]u8
+            var note: names.Path
+            var info: disk.Info
+            let dir = item_folder(w,j.items.at[i],&name)
+            var e = dir
+            if dir >= 0 {
+                e = disk.look(dir,&name,false,&info)
+                if e == 0 { e = trash.put_away(dir,w.from.text[..w.from.len],&name,&note) }
+                names.path_down(&w.from,name[..str_len(&name)])
+                disk.shut(dir)
+            }
+            if e >= 0 { note_step(w,Did.Trashed,&w.from,&note,&info); progress(w,1,0); break }
+            let a = trouble(w,&w.from,e)
+            if a == Answer.Stop { return }
+            if a == Answer.Skip { break }
+        }
+    }
+}
+fn all_back(w: *Worker) {
+    let j = w.j
+    set_total(w,j.items.count)
+    phase(j,Phase.Working)
+    for i in 0..j.items.count { if put_back(w,j.items.at[i]) == End.Stopped { return } }
+}
+fn put_back(w: *Worker, note: *const u8) -> End {
+    var c = trash.no_can()
+    var file: [256]u8
+    var name: [256]u8
+    var n: trash.Note
+    var folder: names.Path
+    w.top = false
+    loop {
+        var e = trash.can_of(note[..str_len(note)],&c,&file)
+        if e == 0 {
+            trash.read_note(&c,&file,&n)
+            let dir = trash.way_back(&c,&n,&name,&folder)
+            e = dir
+            if dir >= 0 {
+                w.to = folder
+                names.path_set(&w.from,c.root.text[..c.root.len])
+                names.path_down(&w.from,"files"[..])
+                let end = transfer(w,c.files,&file,dir,&name,true)
+                if end == End.Done { trash.forget_note(&c,&file) }
+                disk.shut(dir)
+                trash.close_can(&c)
+                return end
+            }
+            trash.close_can(&c)
+        }
+        names.path_set(&w.from,note[..str_len(note)])
+        let a = trouble(w,&w.from,e)
+        if a == Answer.Stop { return End.Stopped }
+        if a == Answer.Skip { return End.Skipped }
+    }
+}
+// The new one did not come after all, so the old one returns.
+fn take_back(w: *Worker, s: *Step) {
+    let quiet = w.quiet
+    let restoring = w.restoring
+    let from = w.from
+    let to = w.to
+    let steps = w.j.steps
+    let stop = w.j.stop
+    // A stop is no reason to leave it in the trash.
+    mutex_lock(&w.j.lock)
+    w.j.stop = false
+    mutex_unlock(&w.j.lock)
+    w.quiet = true
+    w.restoring = true
+    if put_back(w,s.to) == End.Done { s.back = true; w.j.steps = steps }
+    w.quiet = quiet
+    w.restoring = restoring
+    w.from = from
+    w.to = to
+    mutex_lock(&w.j.lock)
+    if stop { w.j.stop = true }
+    mutex_unlock(&w.j.lock)
+}
+
+// ---- Names and new ones ----
+
+fn rename(w: *Worker) {
+    let j = w.j
+    set_total(w,1)
+    phase(j,Phase.Working)
+    if j.items.count != 1 || !names.good_name(j.name[..str_len(j.name)]) { problem(j,j.name,-disk.BAD_NAME); return }
+    var name: [256]u8
+    let dir = item_folder(w,j.items.at[0],&name)
+    if dir < 0 { problem(j,j.items.at[0],dir); return }
+    defer disk.shut(dir)
+    if same_text(&name,j.name) { return }
+    var a: disk.Info
+    var b: disk.Info
+    w.to = w.from
+    names.path_down(&w.from,name[..str_len(&name)])
+    names.path_down(&w.to,j.name[..str_len(j.name)])
+    var e = disk.look(dir,&name,false,&a)
+    if e == 0 && w.to.cut { e = -disk.NAME_TOO_LONG }
+    if e == 0 && a.mounted { e = -disk.MOUNTED }
+    if e == 0 {
+        // Drives like FAT say that "a" is there when "A" is. It is the same file with one name.
+        let itself = disk.look(dir,j.name,false,&b) == 0 && disk.same_file(&a,&b) && (a.links == 1 || a.kind == disk.Kind.Folder)
+        if itself { e = disk.rename_over(dir,&name,dir,j.name) }
+        else { e = disk.rename_new(dir,&name,dir,j.name,a.kind == disk.Kind.Folder) }
+    }
+    if e < 0 { problem(j,&w.to.text,e); return }
+    note_step(w,Did.Moved,&w.from,&w.to,&a)
+    progress(w,1,0)
+}
+// The new one is in the first step. When the name is taken it gets a number.
+fn make(w: *Worker, folder: bool) {
+    let j = w.j
+    set_total(w,1)
+    phase(j,Phase.Working)
+    let n = str_len(j.name)
+    if !names.good_name(j.name[..n]) { problem(j,j.name,-disk.BAD_NAME); return }
+    let dir = disk.open_folder(disk.HERE,j.target,true)
+    if dir < 0 { problem(j,j.target,dir); return }
+    defer disk.shut(dir)
+    var name: [256]u8
+    mem_copy_bytes(&name,j.name,n+1)
+    var e = 0
+    for i in 0..100 {
+        if folder { e = disk.new_folder(dir,&name,0x1ff) }
+        else {
+            e = disk.new_file(dir,&name,0x1b6)
+            if e >= 0 { disk.shut(e); e = 0 }
+        }
+        if e != -disk.THERE || !free_name(dir,j.name,folder,&name) { break }
+    }
+    names.path_set(&w.to,j.target[..str_len(j.target)])
+    names.path_down(&w.to,name[..str_len(&name)])
+    if e < 0 { problem(j,&w.to.text,e); return }
+    var info: disk.Info
+    disk.look(dir,&name,false,&info)
+    note_step(w,Did.Made,&w.to,&w.to,&info)
+    progress(w,1,0)
+}
+
+// ---- Undo ----
+
+// Backwards. What is in the way stays, and what does not work is a problem and
+// can be tried again with another Undo.
+fn undo(w: *Worker) {
+    let j = w.j
+    w.quiet = true
+    var n = 0
+    var s = j.of.steps
+    while s != null { if !s.back { n += 1 }; s = s.next }
+    set_total(w,n)
+    phase(j,Phase.Working)
+    s = j.of.steps
+    while s != null && go_on(w) {
+        // It goes to a place that has to be empty by then.
+        if !s.back && in_the_way(w,s.from) { finish(w); phase(j,Phase.Working) }
+        if !s.back { s.back = undo_step(w,s) }
+        s = s.next
+    }
+}
+fn in_the_way(w: *Worker, path: *const u8) -> bool {
+    let p = path[..str_len(path)]
+    var l = w.left
+    var n = 0
+    while l != null {
+        let q = l.path[..str_len(l.path)]
+        n += 1
+        if n > 1000 || trash.inside(p,q) || trash.inside(q,p) { return true }
+        l = l.next
+    }
+    return false
+}
+fn undo_step(w: *Worker, s: *const Step) -> bool {
+    let j = w.j
+    var name: [256]u8
+    match s.did {
+        Did.Removed => {
+            let e = disk.new_folder(disk.HERE,s.from,0x1c0)
+            if e < 0 { problem(j,s.from,e); return e == -disk.THERE }
+            let fd = disk.open_folder(disk.HERE,s.from,false)
+            if fd >= 0 { disk.set_mode(fd,s.mode); disk.shut(fd) }
+            return true
+        }
+        Did.Trashed => {
+            w.restoring = true
+            let done = put_back(w,s.to) == End.Done
+            w.restoring = false
+            return done
+        }
+        Did.Made => {
+            let dir = item_folder(w,s.to,&name)
+            if dir < 0 { problem(j,s.to,dir); return false }
+            defer disk.shut(dir)
+            var info: disk.Info
+            var note: names.Path
+            var e = disk.look(dir,&name,false,&info)
+            if e == -disk.NOT_THERE { return true }
+            // Another file has this name now.
+            if e == 0 && (info.ino != s.ino || info.dev != s.dev) { e = -disk.CHANGED }
+            if e == 0 && info.kind == disk.Kind.Folder && disk.remove(dir,&name,true) == 0 { return true }
+            // Into the trash and not away: the original may be gone by now.
+            if e == 0 { e = trash.put_away(dir,w.from.text[..w.from.len],&name,&note) }
+            if e < 0 { problem(j,s.to,e); return false }
+            progress(w,1,0)
+            return true
+        }
+        Did.Moved => {
+            let from = item_folder(w,s.to,&name)
+            if from < 0 { problem(j,s.to,from); return false }
+            defer disk.shut(from)
+            var folder: names.Path
+            var old: [256]u8
+            if !names.split(s.from[..str_len(s.from)],&folder,&old) { return false }
+            let to = disk.open_folder(disk.HERE,&folder.text,true)
+            if to < 0 { problem(j,s.from,to); return false }
+            defer disk.shut(to)
+            w.to = folder
+            w.top = false
+            return transfer(w,from,&name,to,&old,true) == End.Done
+        }
+    }
+}

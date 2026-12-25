@@ -1,0 +1,65 @@
+// Many texts, each with a zero at the end. A text stays where it is until the
+// bag is closed. A cleared Bag is ready. One thread at a time.
+import std.math
+import std.mem
+
+const BLOCK = 65536
+const BAG_LIMIT = 16777216
+struct Block { next: *Block }
+struct Bag { at: **u8, count: i64, room: i64, blocks: *Block, used: i64, size: i64 }
+
+fn new_places(n: i64) -> **u8 {
+    if n < 1 || n > BAG_LIMIT { return null }
+    return heap_alloc_zeroed(n*sizeof(*u8)) as **u8
+}
+fn new_block(n: i64) -> *Block {
+    if n < 1 || n > 1 << 30 { return null }
+    return heap_alloc(n+sizeof(Block)) as *Block
+}
+fn bag_close(b: *Bag) {
+    var q = b.blocks
+    while q != null { let next = q.next; heap_free(q as *u8); q = next }
+    if b.at != null { heap_free(b.at as *u8) }
+    *b = Bag {}
+}
+// Room for n bytes, 8 bytes apart. Null without memory.
+fn bag_room(b: *Bag, n: i64) -> *u8 {
+    let need = (n+7) & ~7
+    if b.blocks == null || b.used+need > b.size {
+        let size = max_i64(BLOCK,need)
+        let q = new_block(size)
+        if q == null { return null }
+        q.next = b.blocks
+        b.blocks = q
+        b.size = size
+        b.used = 0
+    }
+    let p = (b.blocks as *u8)+sizeof(Block)+b.used
+    b.used += need
+    return p
+}
+fn bag_text(b: *Bag, s: []const u8) -> *u8 {
+    let p = bag_room(b,s.len+1)
+    if p == null { return null }
+    mem_copy_bytes(p,s.ptr,s.len)
+    p[s.len] = 0
+    return p
+}
+fn bag_add(b: *Bag, s: []const u8) -> bool {
+    if b.count == b.room {
+        let room = max_i64(64,b.room*2)
+        let p = new_places(room)
+        if p == null { return false }
+        if b.at != null {
+            mem_copy_bytes(p as *u8,b.at as *const u8,b.count*sizeof(*u8))
+            heap_free(b.at as *u8)
+        }
+        b.at = p
+        b.room = room
+    }
+    let t = bag_text(b,s)
+    if t == null { return false }
+    b.at[b.count] = t
+    b.count += 1
+    return true
+}

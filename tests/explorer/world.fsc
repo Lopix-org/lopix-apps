@@ -1,0 +1,175 @@
+// Folders for the tests, made and looked at with plain calls. Only in the
+// sandbox: /tmp is home, /other another drive, /small one with 4 MiB.
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.names as names
+import explorer.trash as trash
+import explorer.work as work
+import help.check as t
+import shared.bag
+import shared.text as txt
+
+extern "libc.so.6" fn chmod(@reads_cstr path: *const u8, mode: u32) -> i32
+extern "libc.so.6" fn symlink(@reads_cstr to: *const u8, @reads_cstr path: *const u8) -> i32
+extern "libc.so.6" fn link(@reads_cstr from: *const u8, @reads_cstr path: *const u8) -> i32
+
+fn safe() {
+    // Never outside of the sandbox.
+    if !fs_exists("/suite") || !fs_exists("/other") || fs_exists("/home") { io_eprintln("not in the sandbox"); os_exit(9) }
+}
+fn folder(path: *const u8) { t.check(fs_mkdir_p(path,0x1ed) == 0,path) }
+fn file(path: *const u8, text: *const u8) { bytes(path,text[..str_len(text)]) }
+fn bytes(path: *const u8, s: []const u8) {
+    let fd = os_open(path,OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+    t.check(fd >= 0 && io_write_all(fd,s.ptr,s.len) == 0,path)
+    let _ = os_close(fd)
+}
+fn has(path: *const u8, text: *const u8) -> bool {
+    let s = t.whole_file(path)
+    if s.ptr == null { return false }
+    let same = s.len == str_len(text) && mem_cmp_bytes(s.ptr,text,s.len) == 0
+    heap_free(s.ptr)
+    return same
+}
+fn there(path: *const u8) -> bool { var s: FsStat; return fs_lstat(path,&s) == 0 }
+// Takes away everything below, also what has no rights. Only for the tests.
+fn wipe(path: *const u8) {
+    chmod(path,0x1c0)
+    var d = fs_dir_open(path)
+    if d == null { return }
+    var e: FsDirEntry
+    var all: Bag
+    while fs_dir_next(d,&e) { let _ = bag_add(&all,e.name[..e.name_len]) }
+    fs_dir_close(d)
+    for i in 0..all.count {
+        var room: [4096]u8
+        var p = txt.Text { at:&room,room:4096 }
+        txt.add(&p,path); txt.add(&p,"/"); txt.add(&p,all.at[i])
+        var s: FsStat
+        if fs_lstat(&room,&s) != 0 { continue }
+        if s.kind == FS_KIND_DIR { wipe(&room); let _ = fs_rmdir(&room) } else { let _ = fs_unlink(&room) }
+    }
+    bag_close(&all)
+}
+fn fresh() {
+    safe()
+    wipe("/tmp/w"); wipe("/tmp/home"); wipe("/other"); wipe("/small")
+    folder("/tmp/w/a"); folder("/tmp/w/b")
+}
+// Every byte. The slow checkers of threads get only the beginning.
+fn content(c: []const u8) -> u64 {
+    when memory == "tsan" || memory == "full" { return hash_fnv1a(c.ptr,min_i64(c.len,256))+c.len as u64 }
+    else { return hash_fnv1a(c.ptr,c.len) }
+}
+// A number for all names, contents, rights and times below. The same number is
+// the same tree. Order does not matter.
+fn tree(path: *const u8) -> u64 {
+    var sum: u64
+    let d = fs_dir_open(path)
+    if d == null { return 1 }
+    var e: FsDirEntry
+    while fs_dir_next(d,&e) {
+        var room: [4096]u8
+        var p = txt.Text { at:&room,room:4096 }
+        txt.add(&p,path); txt.add(&p,"/"); txt.add_bytes(&p,e.name[..e.name_len])
+        var s: FsStat
+        if fs_lstat(&room,&s) != 0 { continue }
+        var one = hash_fnv1a(&e.name,e.name_len)*31+s.mode as u64
+        if s.kind == FS_KIND_DIR { one = one*31+tree(&room)*7 }
+        else if s.kind == FS_KIND_SYMLINK {
+            var to: [4096]u8
+            let n = disk.read_link(disk.HERE,&room,to[..])
+            one = one*31+hash_fnv1a(&to,n)
+        } else {
+            let c = t.whole_file(&room)
+            one = one*31+content(c)+s.mtime_ns as u64
+            if c.ptr != null { heap_free(c.ptr) }
+        }
+        sum += one*0x9e3779b97f4a7c15
+    }
+    fs_dir_close(d)
+    return sum
+}
+// How many names below hold .part or lie in a trash without a note.
+fn rest(path: *const u8) -> i64 {
+    var n = 0
+    let d = fs_dir_open(path)
+    if d == null { return 0 }
+    var e: FsDirEntry
+    while fs_dir_next(d,&e) {
+        if e.name_len == 28 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { n += 1 }
+        if e.kind != FS_KIND_DIR { continue }
+        var room: [4096]u8
+        var p = txt.Text { at:&room,room:4096 }
+        txt.add(&p,path); txt.add(&p,"/"); txt.add_bytes(&p,e.name[..e.name_len])
+        n += rest(&room)
+    }
+    fs_dir_close(d)
+    return n
+}
+
+// ---- Jobs ----
+
+var asked: i64
+var last: work.Question
+var answers: [16]work.Answer
+var answer_count: i64
+var for_all: bool
+// Started, answered and finished. Without an answer left it is stopped.
+fn finish(j: *work.Job) -> *work.Job {
+    var s: work.Seen
+    asked = 0
+    t.check(work.start_job(j),"starts")
+    let end = os_clock_ns()+20000000000
+    loop {
+        let phase = work.phase_of(j)
+        if phase == work.Phase.Done { break }
+        if os_clock_ns() > end { t.check(false,"it never ends"); os_exit(1) }
+        if phase != work.Phase.Asking { thread_yield(); continue }
+        work.look_at(j,&s)
+        last = s.question
+        var a = work.Answer.Stop
+        if asked < answer_count { a = answers[asked] }
+        asked += 1
+        work.answer(j,a,for_all)
+    }
+    answer_count = 0
+    for_all = false
+    return j
+}
+var jobs: [8]work.Job
+fn spare() -> *work.Job {
+    for i in 0..7 { if jobs[i].seen.phase == work.Phase.Ready && jobs[i].items.count == 0 && jobs[i].keep.blocks == null { return &jobs[i] } }
+    t.check(false,"jobs left open")
+    return &jobs[7]
+}
+fn reply(a: work.Answer) { answers[answer_count] = a; answer_count += 1 }
+fn job(kind: work.Work, item: *const u8, target: *const u8) -> *work.Job {
+    let j = spare()
+    j.work = kind
+    if item != null { t.check(work.add_item(j,item),"item") }
+    if target != null { t.check(work.set_target(j,target),"target") }
+    return j
+}
+fn go(kind: work.Work, item: *const u8, target: *const u8) -> *work.Job { return finish(job(kind,item,target)) }
+fn undone(j: *work.Job) -> i64 {
+    let u = spare()
+    u.work = work.Work.Undo
+    u.of = j
+    finish(u)
+    let n = u.seen.problems
+    if n > 0 { io_eprint("  undo: "); io_eprint(u.problems.path); io_eprint(" "); number(u.problems.error) }
+    work.end_job(u)
+    return n
+}
+fn number(n: i64) {
+    var room: [32]u8
+    var x = txt.Text { at:&room,room:32 }
+    txt.add_number(&x,n)
+    io_eprintln(&room)
+}

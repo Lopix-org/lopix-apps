@@ -1,0 +1,520 @@
+// The trash by the rules of freedesktop.org, version 1.0: the one of the
+// account, and one on every other drive. What lies in a trash of a drive is
+// untrusted, somebody else may have made it.
+import std.env
+import std.math
+import std.mem
+import std.os
+import explorer.disk as disk
+import explorer.names as names
+import shared.text as txt
+
+extern "libc.so.6" fn time(out: *i64) -> i64
+extern "libc.so.6" fn localtime_r(t: *const i64, out: *Clock) -> *Clock
+extern "libc.so.6" fn mktime(t: *Clock) -> i64
+extern "libc.so.6" fn getuid() -> u32
+struct Clock { sec: i32, min: i32, hour: i32, day: i32, month: i32, year: i32, week: i32, days: i32, summer: i32, pad: i32, off: i64, zone: *const u8 }
+
+const ENDING = ".trashinfo"
+const INFO_ROOM = 16384
+// Files and info are open folders. Top is where a drive begins, empty for the
+// trash of the account, whose paths are whole.
+struct Can { files: i64, info: i64, root: names.Path, top: names.Path }
+fn no_can() -> Can { return Can { files:-1,info:-1 } }
+fn close_can(c: *Can) {
+    disk.shut(c.files)
+    disk.shut(c.info)
+    c.files = -1
+    c.info = -1
+}
+
+// ---- Which one ----
+
+fn home_root(out: *names.Path) -> bool {
+    var b: [4096]u8
+    names.path_set(out,""[..])
+    let n = env_get("XDG_DATA_HOME",b[..])
+    if n > 0 && n < 4096 && b[0] == '/' { names.path_set(out,b[..n]) }
+    else {
+        let k = env_get("HOME",b[..])
+        if k <= 0 || k >= 4096 || b[0] != '/' { return false }
+        names.path_set(out,b[..k])
+        names.path_put(out,"/.local/share"[..])
+    }
+    names.path_put(out,"/Trash"[..])
+    return !out.cut
+}
+fn make_folders(path: *const names.Path) -> i64 {
+    var p: names.Path
+    names.path_set(&p,path.text[..path.len])
+    for i in 1..p.len+1 {
+        if i < p.len && p.text[i] != '/' { continue }
+        let b = p.text[i]
+        p.text[i] = 0
+        let r = disk.new_folder(disk.HERE,&p.text,0x1c0)
+        p.text[i] = b
+        if r < 0 && r != -disk.THERE && i == p.len { return r }
+    }
+    return 0
+}
+// Opens root/files and root/info, and makes them when make says so.
+fn open_can(c: *Can, make: bool) -> i64 {
+    let dir = disk.open_folder(disk.HERE,&c.root.text,c.top.len == 0)
+    if dir < 0 { return dir }
+    if make { disk.new_folder(dir,"files",0x1c0); disk.new_folder(dir,"info",0x1c0) }
+    c.files = disk.open_folder(dir,"files",false)
+    c.info = disk.open_folder(dir,"info",false)
+    disk.shut(dir)
+    if c.files < 0 || c.info < 0 { let r = min_i64(c.files,c.info); close_can(c); return r }
+    return 0
+}
+fn home_can(c: *Can, make: bool) -> i64 {
+    *c = no_can()
+    if !home_root(&c.root) { return -disk.NO_TRASH }
+    if make { let r = make_folders(&c.root); if r < 0 { return r } }
+    return open_can(c,make)
+}
+fn user_name(end: *const u8, out: *u8) {
+    var t = txt.Text { at:out,room:64 }
+    txt.add(&t,end)
+    txt.add_number(&t,getuid() as i64)
+}
+// The trash of the drive that begins at top: .Trash/1000 when the owner of the
+// drive prepared it, else .Trash-1000. Neither may be a link.
+fn drive_can(c: *Can, top: []const u8, shared: bool, make: bool) -> i64 {
+    var name: [64]u8
+    var info: disk.Info
+    *c = no_can()
+    names.path_set(&c.top,top)
+    names.path_set(&c.root,top)
+    if shared {
+        names.path_down(&c.root,".Trash"[..])
+        let r = disk.look(disk.HERE,&c.root.text,false,&info)
+        if r < 0 { return r }
+        if info.kind != disk.Kind.Folder || (info.mode & 0x200) == 0 { return -disk.BAD_TRASH }
+        user_name("",&name)
+    } else { user_name(".Trash-",&name) }
+    names.path_down(&c.root,name[..str_len(&name)])
+    if c.root.cut { return -disk.NAME_TOO_LONG }
+    if make { disk.new_folder(disk.HERE,&c.root.text,0x1c0) }
+    let r = disk.look(disk.HERE,&c.root.text,false,&info)
+    if r < 0 { return r }
+    if info.kind != disk.Kind.Folder || info.uid != getuid() { return -disk.BAD_TRASH }
+    return open_can(c,make)
+}
+// Where the drive of a folder begins.
+fn drive_top(folder: []const u8, out: *names.Path) -> bool {
+    var info: disk.Info
+    // Links on the way lead elsewhere, so ask the kernel for the real path.
+    let fd = disk.open_folder(disk.HERE,folder.ptr,true)
+    if fd < 0 { return false }
+    var link: [64]u8
+    var t = txt.Text { at:&link,room:64 }
+    txt.add(&t,"/proc/self/fd/")
+    txt.add_number(&t,fd)
+    var real: [4096]u8
+    let n = disk.read_link(disk.HERE,&link,real[..])
+    disk.shut(fd)
+    if n <= 0 || real[0] != '/' { return false }
+    names.path_set(out,real[..n])
+    loop {
+        if disk.look(disk.HERE,&out.text,false,&info) < 0 { return false }
+        if info.mounted || out.len == 1 { return true }
+        var i = out.len
+        while i > 0 && out.text[i-1] != '/' { i -= 1 }
+        names.path_up(out,max_i64(1,i-1))
+    }
+}
+
+// ---- Into the trash ----
+
+fn digits(t: *txt.Text, n: i64, least: i64) {
+    var size = 1
+    var k = n
+    while k >= 10 { k /= 10; size += 1 }
+    for i in size..least { txt.add_byte(t,'0') }
+    txt.add_number(t,n)
+}
+fn write_info(t: *txt.Text, path: []const u8) {
+    let hex = "0123456789ABCDEF"
+    txt.add(t,"[Trash Info]\nPath=")
+    for b in path {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~'
+        if plain { txt.add_byte(t,b); continue }
+        txt.add_byte(t,'%')
+        txt.add_byte(t,hex[(b >> 4) as i64])
+        txt.add_byte(t,hex[(b & 15) as i64])
+    }
+    var now: i64
+    var c: Clock
+    time(&now)
+    localtime_r(&now,&c)
+    txt.add(t,"\nDeletionDate=")
+    digits(t,c.year as i64+1900,4); txt.add(t,"-"); digits(t,c.month as i64+1,2); txt.add(t,"-"); digits(t,c.day as i64,2)
+    txt.add(t,"T"); digits(t,c.hour as i64,2); txt.add(t,":"); digits(t,c.min as i64,2); txt.add(t,":"); digits(t,c.sec as i64,2)
+    txt.add(t,"\n")
+}
+// Moves name out of the open folder dir. Folder is the path of dir. Note gets
+// the path of the info file, which is what restore needs.
+fn put_away(dir: i64, folder: []const u8, name: *const u8, note: *names.Path) -> i64 {
+    var info: disk.Info
+    let n = str_len(name)
+    let r = disk.look(dir,name,false,&info)
+    if r < 0 { return r }
+    if info.mounted { return -disk.MOUNTED }
+    let is_folder = info.kind == disk.Kind.Folder
+    let c = heap_alloc_zeroed(sizeof(Can)) as *Can
+    if c == null { return -disk.NO_MEMORY }
+    defer heap_free(c as *u8)
+    var whole: names.Path
+    names.path_set(&whole,folder)
+    names.path_down(&whole,name[..n])
+    if whole.cut { return -disk.NAME_TOO_LONG }
+    var home: names.Path
+    // The trash itself, what is in it and what it is in cannot go there.
+    if home_root(&home) && (inside(whole.text[..whole.len],home.text[..home.len]) || inside(home.text[..home.len],whole.text[..whole.len])) {
+        return -disk.NO_TRASH
+    }
+    if home_can(c,true) == 0 {
+        let done = into_can(c,dir,name,is_folder,whole.text[..whole.len],note)
+        close_can(c)
+        if done != -disk.OTHER_DRIVE { return done }
+    }
+    var top: names.Path
+    if !drive_top(folder,&top) { return -disk.NO_TRASH }
+    // Real paths, because the one we were given may go through links.
+    var real: names.Path
+    if !real_path(dir,&real) { return -disk.NO_TRASH }
+    names.path_down(&real,name[..n])
+    if real.cut || !inside(real.text[..real.len],top.text[..top.len]) { return -disk.NO_TRASH }
+    var from = top.len+1
+    if top.len == 1 { from = 1 }
+    for i in 0..2 {
+        if drive_can(c,top.text[..top.len],i == 0,true) < 0 { continue }
+        if inside(real.text[..real.len],c.root.text[..c.root.len]) { close_can(c); return -disk.NO_TRASH }
+        let done = into_can(c,dir,name,is_folder,real.text[from..real.len],note)
+        close_can(c)
+        return done
+    }
+    return -disk.NO_TRASH
+}
+fn real_path(fd: i64, out: *names.Path) -> bool {
+    var link: [64]u8
+    var t = txt.Text { at:&link,room:64 }
+    txt.add(&t,"/proc/self/fd/")
+    txt.add_number(&t,fd)
+    var b: [4096]u8
+    let n = disk.read_link(disk.HERE,&link,b[..])
+    if n <= 0 || b[0] != '/' { return false }
+    names.path_set(out,b[..n])
+    return true
+}
+// Whether path is folder or lies in it.
+fn inside(path: []const u8, folder: []const u8) -> bool {
+    if folder.len == 1 && folder[0] == '/' { return path.len > 0 && path[0] == '/' }
+    if path.len < folder.len || mem_cmp_bytes(path.ptr,folder.ptr,folder.len) != 0 { return false }
+    return path.len == folder.len || path[folder.len] == '/'
+}
+fn into_can(c: *Can, dir: i64, name: *const u8, folder: bool, path: []const u8, note: *names.Path) -> i64 {
+    let words = heap_alloc(INFO_ROOM)
+    if words == null { return -disk.NO_MEMORY }
+    defer heap_free(words)
+    var t = txt.Text { at:words,room:INFO_ROOM }
+    write_info(&t,path)
+    if t.cut { return -disk.NAME_TOO_LONG }
+    // Room for the number and for .trashinfo.
+    var stem = min_i64(str_len(name),220)
+    while stem > 0 && stem < str_len(name) && (name[stem] & 0xc0) == 0x80 { stem -= 1 }
+    for i in 1..1000 {
+        var room: [256]u8
+        var file: [256]u8
+        if i == 1 { mem_copy_bytes(&file,name,stem); file[stem] = 0 }
+        else if i < 100 { names.numbered(name[..stem],i,folder,&file) }
+        else { names.numbered(name[..stem],(disk.chance()%1000000000) as i64,folder,&file) }
+        var info = txt.Text { at:&room,room:256 }
+        txt.add(&info,&file)
+        txt.add(&info,ENDING)
+        // The note comes first, so that nothing ever lies there without one.
+        let fd = disk.new_file(c.info,&room,0x180)
+        if fd == -disk.THERE { continue }
+        if fd < 0 { return fd }
+        var r = 0
+        if os_write(fd,words,t.len) != t.len { r = -disk.FULL }
+        let shut = disk.shut(fd)
+        if r == 0 { r = shut }
+        if r == 0 { r = disk.rename_new(dir,name,c.files,&file,folder) }
+        if r == 0 {
+            names.path_set(note,c.root.text[..c.root.len])
+            names.path_put(note,"/info/"[..])
+            names.path_put(note,room[..info.len])
+            return 0
+        }
+        disk.remove(c.info,&room,false)
+        // Somebody left a file there without a note.
+        if r != -disk.THERE { return r }
+    }
+    return -disk.THERE
+}
+
+// ---- Out of the trash ----
+
+// What a note says. Path is whole, or below the drive when top is not empty.
+struct Note { file: [256]u8, path: names.Path, date: i64, known: bool }
+fn hex(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b-'0') as i64 }
+    if (b | 32) >= 'a' && (b | 32) <= 'f' { return ((b | 32)-'a') as i64+10 }
+    return -1
+}
+fn number(s: []const u8, at: i64, n: i64) -> i32 {
+    var v = 0
+    for i in at..at+n { if i >= s.len || s[i] < '0' || s[i] > '9' { return -1 }; v = v*10+(s[i]-'0') as i64 }
+    return v as i32
+}
+fn read_date(s: []const u8) -> i64 {
+    var c = Clock { year:number(s,0,4),month:number(s,5,2),day:number(s,8,2),hour:number(s,11,2),min:number(s,14,2),sec:number(s,17,2),summer:-1 }
+    if c.year < 1970 || c.month < 1 || c.day < 1 || c.hour < 0 || c.min < 0 || c.sec < 0 { return 0 }
+    c.year -= 1900
+    c.month -= 1
+    return mktime(&c)*1000000000
+}
+fn read_path(s: []const u8, drive: bool, out: *names.Path) -> bool {
+    var b: [4096]u8
+    var n = 0
+    var i = 0
+    while i < s.len {
+        var a = s[i] as i64
+        if a == '%' {
+            if i+2 >= s.len || hex(s[i+1]) < 0 || hex(s[i+2]) < 0 { return false }
+            a = hex(s[i+1])*16+hex(s[i+2])
+            i += 2
+        }
+        if a == 0 || n >= 4095 { return false }
+        b[n] = a as u8
+        n += 1
+        i += 1
+    }
+    if n == 0 || (b[0] == '/') == drive { return false }
+    // Never up, that would lead out of the drive.
+    var from = 0
+    for k in 0..n+1 {
+        if k < n && b[k] != '/' { continue }
+        if k-from == 2 && b[from] == '.' && b[from+1] == '.' { return false }
+        from = k+1
+    }
+    names.path_set(out,b[..n])
+    return true
+}
+// File is the name in files, the note is file.trashinfo.
+fn read_note(c: *const Can, file: *const u8, out: *Note) {
+    var room: [300]u8
+    var t = txt.Text { at:&room,room:300 }
+    *out = Note {}
+    names.path_set(&out.path,""[..])
+    var f = txt.Text { at:&out.file,room:256 }
+    txt.add(&f,file)
+    txt.add(&t,file)
+    txt.add(&t,ENDING)
+    let fd = disk.open_file(c.info,&room)
+    if fd < 0 { return }
+    let b = heap_alloc(INFO_ROOM)
+    var n = 0
+    while b != null && n < INFO_ROOM {
+        let k = os_read(fd,b+n,INFO_ROOM-n)
+        if k <= 0 { break }
+        n += k
+    }
+    disk.shut(fd)
+    if b == null { return }
+    defer heap_free(b)
+    var i = 0
+    var first = true
+    while i < n {
+        let from = i
+        while i < n && b[i] != 10 { i += 1 }
+        let line = b[from..i]
+        i += 1
+        if first { first = false; if line.len != 12 || mem_cmp_bytes(line.ptr,"[Trash Info]",12) != 0 { return }; continue }
+        if line.len > 5 && !out.known && mem_cmp_bytes(line.ptr,"Path=",5) == 0 { out.known = read_path(line[5..],c.top.len > 0,&out.path) }
+        if line.len > 13 && mem_cmp_bytes(line.ptr,"DeletionDate=",13) == 0 { out.date = read_date(line[13..]) }
+    }
+}
+// The trash that a path of a note belongs to, and the name of the file there.
+fn can_of(note: []const u8, c: *Can, file: *u8) -> i64 {
+    var info: names.Path
+    var root: names.Path
+    var home: names.Path
+    var name: [256]u8
+    *c = no_can()
+    if !names.split(note,&info,&name) || !names.split(info.text[..info.len],&root,file) { return -disk.BAD_TRASH }
+    let n = str_len(&name)-ENDING[..].len
+    if n <= 0 || mem_cmp_bytes(&name[n],ENDING,ENDING[..].len) != 0 { return -disk.BAD_TRASH }
+    mem_copy_bytes(file,&name,n)
+    file[n] = 0
+    c.root = root
+    if !(home_root(&home) && home.len == root.len && mem_cmp_bytes(&home.text,&root.text,root.len) == 0) {
+        var up: names.Path
+        var last: [256]u8
+        if !names.split(root.text[..root.len],&up,&last) { return -disk.BAD_TRASH }
+        if last[0] == '.' { c.top = up }
+        else if !names.split(up.text[..up.len],&c.top,&last) { return -disk.BAD_TRASH }
+    }
+    return open_can(c,false)
+}
+// Where a file goes back to: the open folder, or an error. Folders that are gone
+// are made again. Name and path get the rest.
+fn way_back(c: *const Can, n: *const Note, name: *u8, folder: *names.Path) -> i64 {
+    if !n.known { return -disk.BAD_TRASH }
+    var whole: names.Path
+    names.path_set(&whole,""[..])
+    if c.top.len > 0 { names.path_set(&whole,c.top.text[..c.top.len]); names.path_down(&whole,n.path.text[..n.path.len]) }
+    else { names.path_set(&whole,n.path.text[..n.path.len]) }
+    if whole.cut || !names.split(whole.text[..whole.len],folder,name) { return -disk.BAD_TRASH }
+    if c.top.len == 0 {
+        make_folders(folder)
+        return disk.open_folder(disk.HERE,&folder.text,true)
+    }
+    // A drive of somebody else may have links that lead to the files of the user.
+    let top = disk.open_folder(disk.HERE,&c.top.text,true)
+    if top < 0 { return top }
+    var at = c.top.len
+    if at == 1 { at = 0 }
+    var below = "."
+    if folder.len > at+1 { below = (&folder.text) as *const u8+at+1 }
+    var r = disk.open_beneath(top,below)
+    if r == -disk.NOT_THERE {
+        let end = str_len(below)
+        var part: names.Path
+        names.path_set(&part,below[..end])
+        for i in 1..end+1 {
+            if i < end && part.text[i] != '/' { continue }
+            let b = part.text[i]
+            part.text[i] = 0
+            var cut = i
+            while cut > 0 && part.text[cut-1] != '/' { cut -= 1 }
+            var dir = top
+            if cut > 0 { part.text[cut-1] = 0; dir = disk.open_beneath(top,&part.text); part.text[cut-1] = '/' }
+            if dir >= 0 { disk.new_folder(dir,&part.text[cut],0x1ed); if dir != top { disk.shut(dir) } }
+            part.text[i] = b
+        }
+        r = disk.open_beneath(top,below)
+    }
+    disk.shut(top)
+    return r
+}
+fn forget_note(c: *const Can, file: *const u8) {
+    var room: [300]u8
+    var t = txt.Text { at:&room,room:300 }
+    txt.add(&t,file)
+    txt.add(&t,ENDING)
+    disk.remove(c.info,&room,false)
+}
+
+// ---- What is in it ----
+
+// Tells every file in the trash of the account and in those of all drives. Note
+// is the path for restoring. It may take long, so never in the thread of a window.
+type Tell = fn(*void, *const u8, *const Note, *const disk.Info, []const u8) -> bool
+fn each(tell: Tell, data: *void) {
+    let c = heap_alloc_zeroed(sizeof(Can)) as *Can
+    if c == null { return }
+    defer heap_free(c as *u8)
+    if home_can(c,false) == 0 { let on = each_in(c,tell,data); close_can(c); if !on { return } }
+    var tops: Tops
+    if !read_tops(&tops) { return }
+    defer heap_free(tops.text)
+    var top: names.Path
+    while next_top(&tops,&top) {
+        for i in 0..2 {
+            if drive_can(c,top.text[..top.len],i == 0,false) < 0 { continue }
+            let on = each_in(c,tell,data)
+            close_can(c)
+            if !on { return }
+        }
+    }
+}
+fn each_in(c: *Can, tell: Tell, data: *void) -> bool {
+    var r: disk.Reader
+    var on = true
+    if !disk.start_reading(&r,c.files) { return true }
+    var n: Note
+    while on {
+        let name = disk.next_name(&r)
+        if name == null { break }
+        var info: disk.Info
+        if disk.look(c.files,name,false,&info) < 0 { continue }
+        read_note(c,name,&n)
+        var note: names.Path
+        names.path_set(&note,c.root.text[..c.root.len])
+        names.path_put(&note,"/info/"[..])
+        names.path_put(&note,name[..str_len(name)])
+        names.path_put(&note,ENDING[..])
+        if !note.cut { on = tell(data,name,&n,&info,note.text[..note.len]) }
+    }
+    disk.end_reading(&r)
+    return on
+}
+// Drives of this computer from /proc/self/mountinfo. Text is for heap_free.
+struct Tops { text: *u8, len: i64, at: i64 }
+const TOPS_ROOM = 1048576
+fn read_tops(t: *Tops) -> bool {
+    let b = heap_alloc(TOPS_ROOM)
+    *t = Tops { text:b }
+    if b == null { return false }
+    let fd = disk.open_file(disk.HERE,"/proc/self/mountinfo")
+    while fd >= 0 && t.len < TOPS_ROOM {
+        let n = os_read(fd,b+t.len,TOPS_ROOM-t.len)
+        if n <= 0 { break }
+        t.len += n
+    }
+    disk.shut(fd)
+    return true
+}
+// Not those that are no drives, or that may wait for a computer which is gone.
+const QUIET = " proc sysfs cgroup cgroup2 devpts devtmpfs mqueue debugfs tracefs securityfs pstore bpf configfs fusectl hugetlbfs efivarfs binfmt_misc autofs ramfs rpc_pipefs nsfs nfs nfs4 cifs smb3 fuse.sshfs fuse.gvfsd-fuse fuse.portal overlay squashfs "
+fn next_top(t: *Tops, out: *names.Path) -> bool {
+    while t.at < t.len {
+        let from = t.at
+        while t.at < t.len && t.text[t.at] != 10 { t.at += 1 }
+        let line = t.text[from..t.at]
+        t.at += 1
+        // 36 35 98:0 /root /place rw,noatime master:1 - ext4 /dev/sda rw
+        var field = 0
+        var i = 0
+        var place: []const u8
+        var kind: []const u8
+        var after = -1
+        while i < line.len {
+            let start = i
+            while i < line.len && line[i] != ' ' { i += 1 }
+            let word = line[start..i]
+            i += 1
+            if field == 4 { place = word }
+            if after == 0 { kind = word; break }
+            if word.len == 1 && word[0] == '-' && field > 5 { after = 0 }
+            field += 1
+        }
+        if place.len == 0 || kind.len == 0 || is_quiet(kind) { continue }
+        names.path_set(out,""[..])
+        var k = 0
+        while k < place.len {
+            // Spaces and others are written as three octal digits.
+            if place[k] == '\\' && k+3 < place.len {
+                let one = [((place[k+1] & 7) as i64*64+(place[k+2] & 7) as i64*8+(place[k+3] & 7) as i64) as u8]
+                names.path_put(out,one[..])
+                k += 4
+                continue
+            }
+            names.path_put(out,place[k..k+1])
+            k += 1
+        }
+        if !out.cut { return true }
+    }
+    return false
+}
+fn is_quiet(kind: []const u8) -> bool {
+    let all = QUIET[..]
+    for i in 0..all.len-kind.len-1 {
+        if all[i] == ' ' && all[i+1+kind.len] == ' ' && mem_cmp_bytes(all.ptr+i+1,kind.ptr,kind.len) == 0 { return true }
+    }
+    return false
+}

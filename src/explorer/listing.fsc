@@ -1,0 +1,270 @@
+// What is in a folder: names, sizes, times, in an order. A thread of the caller
+// reads it, then it belongs to the window. No file is opened.
+import std.math
+import std.mem
+import std.os
+import explorer.disk as disk
+import explorer.names as names
+import explorer.trash as trash
+import shared.bag
+
+extern "libglib-2.0.so.0" fn g_utf8_collate_key_for_filename(@reads_cstr s: *const u8, len: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_utf8_casefold(@reads_cstr s: *const u8, len: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+const ENTRY_LIMIT = 500000
+// Shown is for the eye, name is for the work. Folder is also true for a link to
+// one. In a search name is a path below the folder, in the trash it is a note.
+struct Entry {
+    name: *const u8, shown: *const u8, from: *const u8,
+    size: i64, changed: i64, mode: u32, kind: disk.Kind, folder: bool, hidden: bool, broken: bool,
+    key: *const u8, first: u64, ending: *const u8,
+}
+enum Order { Name, Size, Kind, Changed }
+struct Listing {
+    keep: Bag, at: *Entry, count: i64, room: i64, error: i64, cut: bool,
+    // Rows as they are shown: places in at.
+    rows: *i32, row_count: i64, order: Order, back: bool, hidden: bool,
+}
+fn new_entries(n: i64) -> *Entry {
+    if n < 1 || n > 2*ENTRY_LIMIT { return null }
+    return heap_alloc_zeroed(n*sizeof(Entry)) as *Entry
+}
+fn new_rows(n: i64) -> *i32 {
+    if n < 1 || n > 2*ENTRY_LIMIT { return null }
+    return heap_alloc_zeroed(n*sizeof(i32)) as *i32
+}
+fn close_listing(l: *Listing) {
+    bag_close(&l.keep)
+    if l.at != null { heap_free(l.at as *u8) }
+    if l.rows != null { heap_free(l.rows as *u8) }
+    *l = Listing {}
+}
+// The entry of a row.
+fn row(l: *const Listing, n: i64) -> *const Entry { return l.at+l.rows[n] as i64 }
+
+// ---- Reading ----
+
+fn add_entry(l: *Listing) -> *Entry {
+    if l.count >= ENTRY_LIMIT { l.cut = true; return null }
+    if l.count == l.room {
+        let room = max_i64(256,l.room*2)
+        let p = new_entries(room)
+        if p == null { l.error = disk.NO_MEMORY; return null }
+        if l.at != null {
+            mem_copy_bytes(p as *u8,l.at as *const u8,l.count*sizeof(Entry))
+            heap_free(l.at as *u8)
+        }
+        l.at = p
+        l.room = room
+    }
+    l.count += 1
+    let e = l.at+l.count-1
+    *e = Entry {}
+    return e
+}
+fn fill(l: *Listing, e: *Entry, dir: i64, file: *const u8, name: []const u8, i: *const disk.Info) -> bool {
+    e.size = i.size
+    e.changed = i.changed
+    e.mode = i.mode
+    e.kind = i.kind
+    e.folder = i.kind == disk.Kind.Folder
+    if i.kind == disk.Kind.Link {
+        var to: disk.Info
+        if disk.look(dir,file,true,&to) == 0 { e.folder = to.kind == disk.Kind.Folder; e.size = to.size }
+        else { e.broken = true }
+    }
+    e.name = bag_text(&l.keep,name)
+    e.shown = e.name
+    return e.name != null
+}
+// The name for the eye, and what sorting needs. Last is the last part of name.
+fn show(l: *Listing, e: *Entry, last: []const u8) -> bool {
+    var room: [1024]u8
+    let n = names.shown(last,room[..])
+    if n != last.len || mem_cmp_bytes(&room,last.ptr,n) != 0 || e.shown[n] != 0 || e.shown != e.name { e.shown = bag_text(&l.keep,room[..n]) }
+    if e.shown == null { return false }
+    e.hidden = last.len > 0 && last[0] == '.'
+    e.ending = e.shown+names.ending(e.shown[..str_len(e.shown)])
+    let fold = g_utf8_casefold(e.shown,-1)
+    if fold == null { return false }
+    let key = g_utf8_collate_key_for_filename(fold,-1)
+    g_free(fold as *void)
+    if key == null { return false }
+    e.key = bag_text(&l.keep,key[..str_len(key)])
+    g_free(key as *void)
+    if e.key == null { return false }
+    for i in 0..8 { e.first = e.first << 8 | e.key[i] as u64; if e.key[i] == 0 { e.first = e.first << (56-8*i); break } }
+    return true
+}
+// Stop may become true in another thread. Error is 0 or the number of the error.
+fn read_folder(l: *Listing, path: *const u8, stop: *const bool) {
+    *l = Listing {}
+    let dir = disk.open_folder(disk.HERE,path,true)
+    if dir < 0 { l.error = -dir; return }
+    var r: disk.Reader
+    if disk.start_reading(&r,dir) {
+        loop {
+            let n = disk.next_name(&r)
+            if n == null || @atomic_load(stop,relaxed) { break }
+            var i: disk.Info
+            // Gone again, or on a drive that does not answer for this one.
+            let e = disk.look(dir,n,false,&i)
+            if e == -disk.NOT_THERE { continue }
+            let q = add_entry(l)
+            if q == null { break }
+            let s = n[..str_len(n)]
+            if !fill(l,q,dir,n,s,&i) || !show(l,q,s) { l.count -= 1; l.error = disk.NO_MEMORY; break }
+        }
+        disk.end_reading(&r)
+    }
+    if r.bad < 0 { l.error = -r.bad }
+    disk.shut(dir)
+}
+// Everything in the trashes. Name is the note for Work.Restore and Work.Forget,
+// from is where it was, changed is when it was deleted.
+fn read_trash(l: *Listing) {
+    *l = Listing {}
+    trash.each(one_trashed,l as *void)
+}
+fn one_trashed(data: *void, file: *const u8, n: *const trash.Note, i: *const disk.Info, note: []const u8) -> bool {
+    let l = data as *Listing
+    let e = add_entry(l)
+    if e == null { return false }
+    e.size = i.size
+    e.mode = i.mode
+    e.kind = i.kind
+    e.folder = i.kind == disk.Kind.Folder
+    e.changed = n.date
+    e.name = bag_text(&l.keep,note)
+    e.shown = e.name
+    var last = file[..str_len(file)]
+    if n.known {
+        var at = n.path.len
+        while at > 0 && n.path.text[at-1] != '/' { at -= 1 }
+        last = n.path.text[at..n.path.len]
+        var room: [4096]u8
+        let k = names.shown(n.path.text[..max_i64(at-1,0)],room[..])
+        e.from = bag_text(&l.keep,room[..k])
+    }
+    if e.name == null || !show(l,e,last) { l.count -= 1; l.error = disk.NO_MEMORY; return false }
+    e.hidden = false
+    return true
+}
+
+// ---- Order ----
+
+fn compare_names(a: *const Entry, b: *const Entry) -> i64 {
+    if a.first != b.first { if a.first < b.first { return -1 }; return 1 }
+    var i = 0
+    while a.key[i] == b.key[i] && a.key[i] != 0 { i += 1 }
+    if a.key[i] != b.key[i] { return a.key[i] as i64-b.key[i] as i64 }
+    // "a" and "A", so that the order is always the same.
+    i = 0
+    while a.name[i] == b.name[i] && a.name[i] != 0 { i += 1 }
+    return a.name[i] as i64-b.name[i] as i64
+}
+fn compare_endings(a: *const u8, b: *const u8) -> i64 {
+    var i = 0
+    loop {
+        var x = a[i]
+        var y = b[i]
+        if x >= 'A' && x <= 'Z' { x += 32 }
+        if y >= 'A' && y <= 'Z' { y += 32 }
+        if x != y { return x as i64-y as i64 }
+        if x == 0 { return 0 }
+        i += 1
+    }
+}
+fn sign(a: i64, b: i64) -> i64 { if a < b { return -1 }; if a > b { return 1 }; return 0 }
+// Folders are always first. Names decide when the rest is the same.
+fn compare(l: *const Listing, x: i32, y: i32) -> i64 {
+    let a = l.at+x as i64
+    let b = l.at+y as i64
+    if a.folder != b.folder { if a.folder { return -1 }; return 1 }
+    var r = 0
+    match l.order {
+        Order.Name => {}
+        Order.Size => { if !a.folder { r = sign(a.size,b.size) } }
+        Order.Kind => { if !a.folder { r = compare_endings(a.ending,b.ending) } }
+        Order.Changed => { r = sign(a.changed,b.changed) }
+    }
+    if r == 0 { r = compare_names(a,b); if l.order != Order.Name { return r } }
+    if l.back { return -r }
+    return r
+}
+// Which rows there are and in what order. False without memory, then the old
+// order stays.
+fn arrange(l: *Listing, order: Order, back: bool, hidden: bool) -> bool {
+    let n = max_i64(1,l.count)
+    // Two halves: from one into the other and back.
+    let both = new_rows(2*n)
+    if both == null { return false }
+    var a = both
+    var b = both+n
+    l.order = order
+    l.back = back
+    l.hidden = hidden
+    var count = 0
+    for i in 0..l.count { if hidden || !l.at[i].hidden { a[count] = i as i32; count += 1 } }
+    var width = 1
+    while width < count {
+        var i = 0
+        while i < count {
+            let mid = min_i64(i+width,count)
+            let end = min_i64(i+2*width,count)
+            var x = i
+            var y = mid
+            var k = i
+            // Often it is in order already.
+            if mid < end && compare(l,a[mid-1],a[mid]) <= 0 { mem_copy_bytes((b+i) as *u8,(a+i) as *const u8,(end-i)*sizeof(i32)); i = end; continue }
+            while x < mid && y < end {
+                if compare(l,a[y],a[x]) < 0 { b[k] = a[y]; y += 1 } else { b[k] = a[x]; x += 1 }
+                k += 1
+            }
+            while x < mid { b[k] = a[x]; x += 1; k += 1 }
+            while y < end { b[k] = a[y]; y += 1; k += 1 }
+            i = end
+        }
+        let t = a
+        a = b
+        b = t
+        width *= 2
+    }
+    if a != both { mem_copy_bytes(both as *u8,a as *const u8,count*sizeof(i32)) }
+    if l.rows != null { heap_free(l.rows as *u8) }
+    l.rows = both
+    l.row_count = count
+    return true
+}
+// Where each row of old is in new, or -1: for long_reordered of the library, so
+// that the selection stays. Out has room for all rows of old.
+fn new_places_of(old: *const Listing, new: *const Listing, out: *i64) -> bool {
+    var room = 16
+    while room < new.row_count*2 { room *= 2 }
+    let table = new_rows(room)
+    if table == null { return false }
+    for i in 0..new.row_count {
+        var h = hash(row(new,i).name) & (room-1)
+        while table[h] != 0 { h = (h+1) & (room-1) }
+        table[h] = (i+1) as i32
+    }
+    for i in 0..old.row_count {
+        let name = row(old,i).name
+        var h = hash(name) & (room-1)
+        out[i] = -1
+        while table[h] != 0 {
+            let k = table[h] as i64-1
+            if str_equal(row(new,k).name,name) { out[i] = k; break }
+            h = (h+1) & (room-1)
+        }
+    }
+    heap_free(table as *u8)
+    return true
+}
+fn hash(s: *const u8) -> i64 { return (hash_fnv1a(s,str_len(s)) >> 8) as i64 }
+// The row with this name, or -1.
+fn row_of(l: *const Listing, name: *const u8) -> i64 {
+    for i in 0..l.row_count { if str_equal(row(l,i).name,name) { return i } }
+    return -1
+}

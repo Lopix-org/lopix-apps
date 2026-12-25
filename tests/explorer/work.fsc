@@ -1,0 +1,365 @@
+// Every rule of the file work, one by one. Each test makes its own folders.
+import std.fs
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.names as names
+import explorer.trash as trash
+import explorer.work as work
+import help.check as t
+import explorer.world as w
+
+fn clean(j: *work.Job, name: *const u8) { t.check(j.seen.problems == 0 && w.asked == 0,name) }
+
+fn copying() {
+    w.fresh()
+    w.folder("/tmp/w/a/d/e")
+    w.file("/tmp/w/a/d/one","1"); w.file("/tmp/w/a/d/e/two","22"); w.file("/tmp/w/a/d/\xff\xfe name","no letters")
+    w.symlink("../nowhere","/tmp/w/a/d/broken"); w.symlink("..","/tmp/w/a/d/circle"); w.symlink("one","/tmp/w/a/d/link")
+    w.chmod("/tmp/w/a/d/one",0x1e8); w.chmod("/tmp/w/a/d/e",0x16d)
+    let before = w.tree("/tmp/w/a")
+    for to in ["/tmp/w/b","/other"] {
+        let j = w.go(work.Work.Copy,"/tmp/w/a/d",to)
+        clean(j,"copies")
+        t.check(j.seen.files == 6 && j.seen.files_all == 6 && j.seen.bytes == j.seen.bytes_all,"counts right")
+        t.check(w.tree(to) == before,"the copy is the same, with links, rights, times and odd names")
+        t.check(w.tree("/tmp/w/a") == before,"the original did not change")
+        t.check(w.undone(j) == 0,"undo")
+        t.check(!w.there("/tmp/w/b/d") && !w.there("/other/d"),"the copy is gone")
+        work.end_job(j)
+    }
+    // Beside itself, twice.
+    var j = w.go(work.Work.Copy,"/tmp/w/a/d/one","/tmp/w/a/d")
+    clean(j,"beside itself"); t.check(w.has("/tmp/w/a/d/one (2)","1"),"with a number"); work.end_job(j)
+    j = w.go(work.Work.Copy,"/tmp/w/a/d/one (2)","/tmp/w/a/d")
+    t.check(w.has("/tmp/w/a/d/one (3)","1"),"and the next number"); work.end_job(j)
+    // Into itself.
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Copy,"/tmp/w/a","/tmp/w/a/d")
+    t.check(w.last.error == disk.INTO_ITSELF && !w.there("/tmp/w/a/d/a"),"never into itself"); work.end_job(j)
+    w.symlink("/tmp/w/a/d/e","/tmp/w/b/way")
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Move,"/tmp/w/a","/tmp/w/b/way")
+    t.check(w.last.error == disk.INTO_ITSELF && w.there("/tmp/w/a/d/one"),"also not over a link"); work.end_job(j)
+    t.check(w.rest("/tmp/w")+w.rest("/other") == 0,"nothing of ours is left")
+}
+fn moving() {
+    for to in ["/tmp/w/b","/other"] {
+        w.fresh()
+        w.folder("/tmp/w/a/d/e")
+        w.file("/tmp/w/a/d/one","1"); w.file("/tmp/w/a/d/e/two","22"); w.link("/tmp/w/a/d/one","/tmp/w/a/d/same"); w.symlink("one","/tmp/w/a/d/link")
+        w.chmod("/tmp/w/a/d/one",0x9ed)
+        let before = w.tree("/tmp/w/a")
+        let j = w.go(work.Work.Move,"/tmp/w/a/d",to)
+        clean(j,"moves")
+        t.check(w.tree(to) == before,"the same at the new place")
+        t.check(!w.there("/tmp/w/a/d"),"and gone at the old one")
+        t.check(w.undone(j) == 0 && w.tree("/tmp/w/a") == before && !w.there("/other/d") && !w.there("/tmp/w/b/d"),"undo of a move")
+        t.check(!work.can_undo(j),"only once")
+        work.end_job(j)
+    }
+    let j = w.go(work.Work.Move,"/tmp/w/a/d","/tmp/w/a")
+    clean(j,"a move to where it is does nothing"); t.check(w.there("/tmp/w/a/d/one"),"it is still there"); work.end_job(j)
+}
+fn taken() {
+    for to in ["/tmp/w/b","/other"] { for kind in [work.Work.Copy,work.Work.Move] {
+        let moving = kind == work.Work.Move
+        let other = to[1] == 'o'
+        let place = "/other/x.txt"
+        var old = "/tmp/w/b/x.txt"
+        var second = "/tmp/w/b/x (2).txt"
+        if other { old = place; second = "/other/x (2).txt" }
+        for a in [work.Answer.Skip,work.Answer.Both,work.Answer.Replace,work.Answer.Stop] {
+            w.fresh()
+            w.file("/tmp/w/a/x.txt","new one"); w.file(old,"old")
+            let first = w.tree("/tmp/w/a")
+            let there = w.tree(to)
+            w.reply(a)
+            let j = w.go(kind,"/tmp/w/a/x.txt",to)
+            t.check(w.asked == 1 && w.last.ask == work.Ask.Exists && w.last.from.size == 7 && w.last.there.size == 3 && w.last.more == 0,"asks first")
+            t.check(j.seen.problems == 0,"no problem")
+            let came = a == work.Answer.Both || a == work.Answer.Replace
+            t.check(w.there("/tmp/w/a/x.txt") == !(moving && came),"the original")
+            if a == work.Answer.Replace { t.check(w.has(old,"new one"),"replaced") } else { t.check(w.has(old,"old"),"the old one stays") }
+            t.check(w.has(second,"new one") == (a == work.Answer.Both),"both")
+            t.check(w.undone(j) == 0,"undo")
+            t.check(w.tree("/tmp/w/a") == first && w.has(old,"old") && !w.there(second),"everything is as before")
+            if !other { t.check(w.tree(to) == there,"also the times") }
+            t.check(w.rest("/tmp/w")+w.rest("/other") == 0,"nothing of ours is left")
+            work.end_job(j)
+        }
+    } }
+    // One answer for all, and how many more there are.
+    w.fresh()
+    let j = w.job(work.Work.Copy,"/tmp/w/a/1","/tmp/w/b")
+    w.file("/tmp/w/a/1","a1"); w.file("/tmp/w/a/2","a2"); w.file("/tmp/w/a/3","a3"); w.file("/tmp/w/b/1","b1"); w.file("/tmp/w/b/3","b3")
+    work.add_item(j,"/tmp/w/a/2"); work.add_item(j,"/tmp/w/a/3")
+    w.reply(work.Answer.Replace); w.for_all = true
+    w.finish(j)
+    t.check(w.asked == 1 && w.last.more == 1 && w.has("/tmp/w/b/3","a3"),"one answer for all")
+    t.check(w.undone(j) == 0 && w.has("/tmp/w/b/1","b1") && w.has("/tmp/w/b/3","b3") && !w.there("/tmp/w/b/2"),"undo of all")
+    work.end_job(j)
+}
+fn merging() {
+    for to in ["/tmp/w/b","/other"] { for kind in [work.Work.Copy,work.Work.Move] {
+        w.fresh()
+        w.folder("/tmp/w/a/d/e"); w.file("/tmp/w/a/d/one","new"); w.file("/tmp/w/a/d/e/two","2")
+        var d = "/tmp/w/b/d"
+        var one = "/tmp/w/b/d/one"
+        var two = "/tmp/w/b/d/e/two"
+        var own = "/tmp/w/b/d/own"
+        if to[1] == 'o' { d = "/other/d"; one = "/other/d/one"; two = "/other/d/e/two"; own = "/other/d/own" }
+        w.folder(d); w.file(one,"old"); w.file(own,"own")
+        let before = w.tree("/tmp/w/a")
+        let there = w.tree(d)
+        w.reply(work.Answer.Merge); w.reply(work.Answer.Replace)
+        let j = w.go(kind,"/tmp/w/a/d",to)
+        t.check(w.asked == 2 && j.seen.problems == 0,"asks for the folder and for the file in it")
+        t.check(w.has(one,"new") && w.has(two,"2") && w.has(own,"own"),"both in one folder")
+        t.check(w.there("/tmp/w/a/d") == (kind == work.Work.Copy),"the old folder")
+        t.check(w.undone(j) == 0 && w.tree("/tmp/w/a") == before && w.tree(d) == there,"undo of a merge")
+        work.end_job(j)
+        // A folder in the place of a file, and the other way round.
+        w.fresh()
+        w.folder("/tmp/w/a/x"); w.file("/tmp/w/a/x/in","in"); w.file("/tmp/w/b/x","file")
+        w.reply(work.Answer.Replace)
+        let k = w.go(kind,"/tmp/w/a/x","/tmp/w/b")
+        t.check(!w.last.folders && w.has("/tmp/w/b/x/in","in"),"a folder for a file")
+        t.check(w.undone(k) == 0 && w.has("/tmp/w/b/x","file") && w.has("/tmp/w/a/x/in","in"),"and back")
+        work.end_job(k)
+    } }
+    // Not into a folder of the same name in itself, and that without a question.
+    w.fresh()
+    w.folder("/tmp/w/a/d/d"); w.file("/tmp/w/a/d/x","x")
+    w.reply(work.Answer.Skip)
+    let i = w.go(work.Work.Move,"/tmp/w/a/d","/tmp/w/a/d")
+    t.check(w.asked == 1 && w.last.error == disk.INTO_ITSELF && w.has("/tmp/w/a/d/x","x"),"no folder into itself by joining"); work.end_job(i)
+    // The folder to replace is around the one that comes.
+    w.fresh()
+    w.folder("/tmp/w/a/x/x"); w.file("/tmp/w/a/x/x/in","in")
+    w.reply(work.Answer.Replace); w.reply(work.Answer.Skip)
+    let j = w.go(work.Work.Move,"/tmp/w/a/x/x","/tmp/w/a")
+    t.check(w.asked == 2 && w.last.error == disk.INTO_ITSELF && w.has("/tmp/w/a/x/x/in","in"),"does not throw away what it moves")
+    work.end_job(j)
+}
+fn trouble() {
+    // A full drive.
+    w.fresh()
+    let mega = heap_alloc_zeroed(3145728)
+    if mega == null { return }
+    mem_set_bytes(mega,'x',3145728)
+    w.bytes("/tmp/w/a/1",mega[..3145728]); w.bytes("/tmp/w/a/2",mega[..3145728])
+    heap_free(mega)
+    var j = w.job(work.Work.Move,"/tmp/w/a/1","/small")
+    work.add_item(j,"/tmp/w/a/2")
+    w.reply(work.Answer.Skip); w.reply(work.Answer.Go); w.reply(work.Answer.Skip)
+    w.finish(j)
+    t.check(w.asked == 3 && w.last.ask == work.Ask.Full && w.last.missing > 2000000 && w.last.missing < 3145728,"says how much is missing")
+    t.check(w.there("/small/1") && !w.there("/tmp/w/a/1") && w.there("/tmp/w/a/2") && !w.there("/small/2") && w.rest("/small") == 0,"what fits is moved, the rest stays")
+    t.check(w.undone(j) == 0 && w.there("/tmp/w/a/1") && !w.there("/small/1"),"and comes back")
+    work.end_job(j)
+    // Replacing on a full drive keeps the old one.
+    w.bytes("/small/1","old"[..])
+    w.bytes("/small/2",""[..])
+    let fill = os_open("/small/2",OS_O_WRONLY,0)
+    t.check(@syscall(285,fill,0,0,2097152) == 0,"half full")
+    let _ = os_close(fill)
+    w.reply(work.Answer.Skip); w.reply(work.Answer.Replace); w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Copy,"/tmp/w/a/1","/small")
+    t.check(w.asked == 3 && w.has("/small/1","old") && w.rest("/small") == 0,"replacing without room keeps the old one")
+    work.end_job(j)
+    // Not allowed.
+    w.fresh()
+    w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/closed","c"); w.file("/tmp/w/a/d/open","o"); w.chmod("/tmp/w/a/d/closed",0)
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Move,"/tmp/w/a/d","/other")
+    t.check(w.asked == 1 && w.last.error == disk.DENIED && j.seen.problems > 0,"says what may not be read")
+    t.check(w.has("/other/d/open","o") && !w.there("/tmp/w/a/d/open") && w.there("/tmp/w/a/d/closed") && !w.there("/other/d/closed"),"and leaves it where it is")
+    t.check(w.undone(j) == 0 && w.has("/tmp/w/a/d/open","o") && w.there("/tmp/w/a/d/closed") && !w.there("/other/d"),"undo joins them again")
+    work.end_job(j)
+    w.chmod("/tmp/w/b",0x16d)
+    w.reply(work.Answer.Stop)
+    j = w.go(work.Work.Copy,"/tmp/w/a/d/open","/tmp/w/b")
+    t.check(w.last.error == disk.DENIED && w.has("/tmp/w/a/d/open","o"),"a folder without rights"); work.end_job(j)
+    w.chmod("/tmp/w/b",0x1ed)
+    // The old one is in the trash already when the new one cannot leave its folder.
+    w.file("/tmp/w/b/open","old"); w.chmod("/tmp/w/a/d",0x16d)
+    w.reply(work.Answer.Replace); w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Move,"/tmp/w/a/d/open","/tmp/w/b")
+    t.check(w.asked == 2 && w.last.error == disk.DENIED && w.has("/tmp/w/b/open","old") && w.has("/tmp/w/a/d/open","o") && !work.can_undo(j),"then the old one returns")
+    work.end_job(j); w.chmod("/tmp/w/a/d",0x1ed)
+    // No file at all, a pipe, and something that is gone.
+    disk.new_folder(disk.HERE,"/tmp/w/a/p",0x1ed)
+    t.check(@syscall(259,disk.HERE,"/tmp/w/a/p/pipe",0x11a4,0) == 0,"a pipe")
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Copy,"/tmp/w/a/p","/tmp/w/b")
+    t.check(w.last.error == disk.SPECIAL && w.there("/tmp/w/b/p") && !w.there("/tmp/w/b/p/pipe"),"a pipe does not stop it for ever"); work.end_job(j)
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Copy,"/tmp/w/a/gone","/tmp/w/b")
+    t.check(w.last.error == disk.NOT_THERE,"gone"); work.end_job(j)
+    // What is not empty in between and a drive that is mounted in it.
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Trash,"/other",null)
+    t.check(w.last.error == disk.MOUNTED,"a drive is not trash"); work.end_job(j)
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Delete,"/other",null)
+    t.check(w.last.error == disk.MOUNTED,"and not deleted"); work.end_job(j)
+    // A file with a hole of 1 GB takes no gigabyte.
+    let fd = os_open("/tmp/w/a/hole",OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+    t.check(@syscall(18,fd,"end",3,1073741824) == 3,"a hole")
+    let _ = os_close(fd)
+    w.reply(work.Answer.Skip)
+    j = w.go(work.Work.Copy,"/tmp/w/a/hole","/small")
+    var s: disk.Info
+    t.check(disk.look(disk.HERE,"/small/hole",false,&s) == 0 && s.size == 1073741827 && s.blocks < 100,"holes stay holes"); work.end_job(j)
+}
+fn throwing() {
+    for where in ["/tmp/w/a","/other"] {
+        w.fresh()
+        var x = "/tmp/w/a/old \xc3\xb6 100%.txt"
+        var d = "/tmp/w/a/d"
+        var can = "/tmp/home/.local/share/Trash"
+        if where[1] == 'o' { x = "/other/old \xc3\xb6 100%.txt"; d = "/other/d"; can = "/other/.Trash-" }
+        w.file(x,"x"); w.folder(d); w.symlink("/tmp/home","/tmp/w/b/l")
+        let before = w.tree(d)
+        let j = w.job(work.Work.Trash,x,null)
+        work.add_item(j,d); work.add_item(j,"/tmp/w/b/l")
+        w.finish(j)
+        clean(j,"into the trash"); t.check(!w.there(x) && !w.there(d) && !w.there("/tmp/w/b/l") && w.there("/tmp/home"),"gone, but not what a link leads to")
+        t.check(mem_cmp_bytes(j.steps.next.to,can,str_len(can)) == 0,"in the right trash")
+        // The same name again.
+        w.file(x,"y")
+        let k = w.go(work.Work.Trash,x,null)
+        clean(k,"the same name twice")
+        t.check(w.undone(k) == 0 && w.has(x,"y"),"the second one is back")
+        let n = w.undone(j)
+        t.check(n == 1 && w.has(x,"y"),"undo replaces nothing")
+        t.check(w.tree(d) == before && w.there("/tmp/w/b/l") && work.can_undo(j),"the others are back")
+        let _ = fs_unlink(x)
+        t.check(w.undone(j) == 0 && w.has(x,"x"),"and the last one later")
+        work.end_job(j); work.end_job(k)
+    }
+    // The folder is gone when it comes back. Restoring asks like copying.
+    w.fresh()
+    w.folder("/tmp/w/a/deep/er"); w.file("/tmp/w/a/deep/er/x","x")
+    let j = w.go(work.Work.Trash,"/tmp/w/a/deep/er/x",null)
+    w.wipe("/tmp/w/a")
+    t.check(w.undone(j) == 0 && w.has("/tmp/w/a/deep/er/x","x"),"makes the folders again")
+    work.end_job(j)
+    let k = w.go(work.Work.Trash,"/tmp/w/a/deep/er/x",null)
+    w.file("/tmp/w/a/deep/er/x","other")
+    w.reply(work.Answer.Both)
+    let r = w.go(work.Work.Restore,k.steps.to,null)
+    t.check(w.asked == 1 && w.has("/tmp/w/a/deep/er/x (2)","x") && w.has("/tmp/w/a/deep/er/x","other"),"restoring asks when the name is taken")
+    t.check(!w.there(k.steps.to),"no note is left")
+    t.check(w.undone(r) == 0 && !w.there("/tmp/w/a/deep/er/x (2)"),"undo of restoring")
+    work.end_job(k); work.end_job(r)
+    // The trash itself, what is in it and what it is in.
+    for p in ["/tmp/home/.local/share/Trash","/tmp/home/.local","/tmp/home/.local/share/Trash/files"] {
+        w.reply(work.Answer.Skip)
+        let q = w.go(work.Work.Trash,p,null)
+        t.check(w.asked == 1 && w.there(p),"the trash is no trash"); work.end_job(q)
+    }
+}
+fn deleting() {
+    w.fresh()
+    w.folder("/tmp/w/a/d/e"); w.file("/tmp/w/a/d/e/x","x"); w.file("/tmp/w/b/keep","k")
+    w.symlink("/tmp/w/b","/tmp/w/a/d/link"); w.symlink("/tmp/w/b","/tmp/w/a/link")
+    let j = w.job(work.Work.Delete,"/tmp/w/a/d",null)
+    work.add_item(j,"/tmp/w/a/link")
+    w.finish(j)
+    clean(j,"deletes"); t.check(!w.there("/tmp/w/a/d") && !w.there("/tmp/w/a/link") && w.has("/tmp/w/b/keep","k"),"never what a link leads to")
+    t.check(!work.can_undo(j),"no undo"); work.end_job(j)
+    // From the trash, and a note by itself is only a file.
+    let a = w.go(work.Work.Trash,"/tmp/w/b/keep",null)
+    let k = w.go(work.Work.Forget,a.steps.to,null)
+    clean(k,"out of the trash"); t.check(!w.there(a.steps.to) && !w.there("/tmp/home/.local/share/Trash/files/keep"),"for good")
+    work.end_job(a); work.end_job(k)
+    w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/x","x"); w.chmod("/tmp/w/a/d",0x16d)
+    w.reply(work.Answer.Skip)
+    let c = w.go(work.Work.Delete,"/tmp/w/a/d",null)
+    t.check(w.last.error == disk.DENIED && w.has("/tmp/w/a/d/x","x"),"what may not be deleted stays"); work.end_job(c)
+}
+fn naming() {
+    w.fresh()
+    w.file("/tmp/w/a/x","x"); w.file("/tmp/w/a/y","y")
+    let names: [6]*const u8 = ["y","","..","a/b",".","\xffz"]
+    for i, n in names {
+        let j = w.job(work.Work.Rename,"/tmp/w/a/x",null)
+        work.set_name(j,n)
+        w.finish(j)
+        t.check((j.seen.problems == 0) == (i == 5) && w.has("/tmp/w/a/y","y"),"only good names that are free")
+        if i == 5 { t.check(w.has("/tmp/w/a/\xffz","x") && w.undone(j) == 0 && w.has("/tmp/w/a/x","x"),"and back") }
+        work.end_job(j)
+    }
+    for kind in [work.Work.Folder,work.Work.File] {
+        let j = w.job(kind,null,"/tmp/w/b")
+        let k = w.job(kind,null,"/tmp/w/b")
+        work.set_name(j,"New"); work.set_name(k,"New")
+        w.finish(j); w.finish(k)
+        t.check(str_equal(j.steps.to,"/tmp/w/b/New") && str_equal(k.steps.to,"/tmp/w/b/New (2)"),"a new one never replaces")
+        t.check(w.undone(k) == 0 && w.undone(j) == 0 && !w.there("/tmp/w/b/New") && !w.there("/tmp/w/b/New (2)"),"undo of a new one")
+        work.end_job(j); work.end_job(k)
+    }
+}
+// Another program changes files while we copy them.
+var stop_writing: bool
+fn writer(x: *i64) {
+    let fd = os_open("/tmp/w/a/log",OS_O_WRONLY | OS_O_APPEND,0)
+    while !@atomic_load(&stop_writing,relaxed) { let _ = os_write(fd,"line\n",5); x[0] += 1 }
+    let _ = os_close(fd)
+}
+fn meanwhile() {
+    w.fresh()
+    let b = heap_alloc_zeroed(16777216)
+    if b == null { return }
+    w.bytes("/tmp/w/a/log",b[..16777216]); heap_free(b)
+    var x: i64
+    stop_writing = false
+    var th = thread_spawn(writer,&x)
+    // First it changes all the time, so it is not moved.
+    w.reply(work.Answer.Skip)
+    let j = w.go(work.Work.Move,"/tmp/w/a/log","/other")
+    if w.asked > 0 { t.check(w.last.error == disk.CHANGED && w.there("/tmp/w/a/log") && !w.there("/other/log"),"a file that is written to is not moved away") }
+    else { t.check(w.there("/tmp/w/a/log"),"what changed after the copy stays"); t.check(j.seen.problems > 0,"and is told") }
+    @atomic_store(&stop_writing,true,relaxed)
+    let _ = thread_join(&th)
+    work.end_job(j)
+    // Undo leaves alone what somebody made anew.
+    w.file("/tmp/w/a/x","x")
+    let k = w.go(work.Work.Copy,"/tmp/w/a/x","/tmp/w/b")
+    w.file("/tmp/w/b/z","mine"); let _ = fs_rename("/tmp/w/b/z","/tmp/w/b/x")
+    t.check(w.undone(k) == 1 && w.has("/tmp/w/b/x","mine"),"undo leaves a new file alone")
+    work.end_job(k)
+}
+// exFAT, NFS and others cannot say "only when the name is free".
+fn simple_drives() {
+    disk.plain_rename = true
+    moving(); taken(); merging(); throwing()
+    disk.plain_rename = false
+    w.fresh()
+    w.file("/tmp/w/a/x","x"); w.file("/tmp/w/b/x","y"); w.folder("/tmp/w/a/d"); w.folder("/tmp/w/b/d")
+    let a = disk.open_folder(disk.HERE,"/tmp/w/a",false)
+    let b = disk.open_folder(disk.HERE,"/tmp/w/b",false)
+    for plain in [false,true] {
+        disk.plain_rename = plain
+        t.check(disk.rename_new(a,"x",b,"x",false) == -disk.THERE && w.has("/tmp/w/b/x","y"),"a file is never replaced")
+        t.check(disk.rename_new(a,"d",b,"d",true) == -disk.THERE,"also no empty folder")
+    }
+    disk.plain_rename = false
+    disk.shut(a); disk.shut(b)
+}
+fn main() -> i64 {
+    copying()
+    moving()
+    taken()
+    merging()
+    trouble()
+    throwing()
+    deleting()
+    naming()
+    meanwhile()
+    simple_drives()
+    return t.result()
+}

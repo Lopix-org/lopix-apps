@@ -1,0 +1,198 @@
+// The calls of the kernel that the file work needs, all in one place. A result
+// below 0 is the number of the error, for example -2 for "not there".
+// Folders are open files, names are looked up in them: so nobody can swap a
+// folder on the way for a link while we work. Numbers are those of x86-64.
+import std.mem
+import std.os
+
+const HERE = -100
+const NOT_THERE = 2
+const DENIED = 13
+const NOT_ALLOWED = 1
+const THERE = 17
+const OTHER_DRIVE = 18
+const NO_FOLDER = 20
+const INVALID = 22
+const FULL = 28
+const READ_ONLY = 30
+const NAME_TOO_LONG = 36
+const NOT_EMPTY = 39
+const LOOP = 40
+const QUOTA = 122
+// Our own, above those of the kernel.
+const INTO_ITSELF = 1001
+const NO_TRASH = 1002
+const CHANGED = 1003
+const SPECIAL = 1004
+const TOO_DEEP = 1005
+const MOUNTED = 1006
+const NO_MEMORY = 12
+const BAD_NAME = 1007
+const BAD_TRASH = 1008
+
+enum Kind: u8 { Other, File, Folder, Link }
+// Times are nanoseconds since 1970. Mounted: another drive begins here.
+struct Info {
+    kind: Kind, mounted: bool, mode: u32, uid: u32, gid: u32, links: u32, dev: u64, ino: u64, mount: u64,
+    size: i64, blocks: i64, changed: i64, read: i64, touched: i64,
+}
+struct Statx {
+    mask: u32, blksize: u32, attributes: u64, nlink: u32, uid: u32, gid: u32, mode: u16, pad: u16, ino: u64, size: u64,
+    blocks: u64, attributes_mask: u64, atime: Stamp, btime: Stamp, ctime: Stamp, mtime: Stamp,
+    rdev_major: u32, rdev_minor: u32, dev_major: u32, dev_minor: u32, mount: u64, rest: [13]u64,
+}
+struct Stamp { sec: i64, nsec: u32, pad: u32 }
+struct Pair { sec: i64, nsec: i64 }
+struct FsInfo { kind: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, rest: [10]i64 }
+
+fn nanos(t: Stamp) -> i64 { return t.sec*1000000000+t.nsec as i64 }
+// Name in the folder dir. Follow says what a link leads to. An empty name is dir itself.
+fn look(dir: i64, name: *const u8, follow: bool, out: *Info) -> i64 {
+    var s: Statx
+    var flags = 0x1000
+    if !follow { flags |= 0x100 }
+    let r = @syscall(332,dir,name,flags,0x1fff,&s)
+    *out = Info {}
+    if r < 0 { return r }
+    var kind = Kind.Other
+    match (s.mode & 0xf000) as i64 {
+        0x8000 => { kind = Kind.File }
+        0x4000 => { kind = Kind.Folder }
+        0xa000 => { kind = Kind.Link }
+        _ => {}
+    }
+    *out = Info { kind:kind,mounted:(s.attributes & 0x2000) != 0,mode:(s.mode & 0xfff) as u32,uid:s.uid,gid:s.gid,links:s.nlink,
+        dev:(s.dev_major as u64) << 32 | s.dev_minor as u64,ino:s.ino,mount:s.mount,size:s.size as i64,blocks:s.blocks as i64,
+        changed:nanos(s.mtime),read:nanos(s.atime),touched:nanos(s.ctime) }
+    return 0
+}
+fn same_file(a: *const Info, b: *const Info) -> bool { return a.ino == b.ino && a.dev == b.dev }
+
+// ---- Open ----
+
+// A folder to look names up in. Its own name may not be a link unless follow.
+fn open_folder(dir: i64, name: *const u8, follow: bool) -> i64 {
+    var flags = 0x90000
+    if !follow { flags |= 0x20000 }
+    return @syscall(257,dir,name,flags,0)
+}
+// Never waits for the other end of a pipe, never follows a link.
+fn open_file(dir: i64, name: *const u8) -> i64 { return @syscall(257,dir,name,0xa0800,0) }
+// Fails when the name is there already.
+fn new_file(dir: i64, name: *const u8, mode: i64) -> i64 { return @syscall(257,dir,name,0x800c1,mode) }
+fn new_folder(dir: i64, name: *const u8, mode: i64) -> i64 { return @syscall(258,dir,name,mode) }
+fn new_link(to: *const u8, dir: i64, name: *const u8) -> i64 { return @syscall(266,to,dir,name) }
+fn shut(fd: i64) -> i64 {
+    if fd < 0 { return 0 }
+    return @syscall(3,fd)
+}
+// Only to keep hold of it, whatever it is.
+fn hold(dir: i64, name: *const u8) -> i64 { return @syscall(257,dir,name,0x2a0000,0) }
+// A folder below dir, never outside of it, whatever links there are.
+fn open_beneath(dir: i64, path: *const u8) -> i64 {
+    let how: [3]u64 = [0x90000,0,0x0a]
+    return @syscall(437,dir,path,&how,24)
+}
+
+// ---- Change ----
+
+fn remove(dir: i64, name: *const u8, folder: bool) -> i64 {
+    if folder { return @syscall(263,dir,name,0x200) }
+    return @syscall(263,dir,name,0)
+}
+fn rename_over(from: i64, name: *const u8, to: i64, new: *const u8) -> i64 { return @syscall(316,from,name,to,new,0) }
+// Tests switch this on for drives whose kernel part cannot do it, like exFAT and NFS.
+var plain_rename: bool
+// Never replaces anything, also when somebody makes the new name at this moment.
+fn rename_new(from: i64, name: *const u8, to: i64, new: *const u8, folder: bool) -> i64 {
+    var r = -INVALID
+    if !plain_rename { r = @syscall(316,from,name,to,new,1) }
+    if r != -INVALID && r != -38 && r != -95 { return r }
+    // INVALID also stands for a folder that would go into itself, the plain call says so again.
+    if folder { r = new_folder(to,new,0x1c0) }
+    else {
+        r = new_file(to,new,0x180)
+        if r >= 0 { shut(r); r = 0 }
+    }
+    if r < 0 { return r }
+    // The name is ours now, and empty. Only this may be replaced.
+    r = rename_over(from,name,to,new)
+    if r < 0 { remove(to,new,folder) }
+    return r
+}
+fn set_mode(fd: i64, mode: u32) -> i64 { return @syscall(91,fd,mode as i64) }
+fn set_owner(fd: i64, uid: u32, gid: u32) -> i64 { return @syscall(93,fd,uid as i64,gid as i64) }
+fn set_times(dir: i64, name: *const u8, read: i64, changed: i64) -> i64 {
+    let t = [pair(read),pair(changed)]
+    if name == null { return @syscall(280,dir,0,&t,0) }
+    return @syscall(280,dir,name,&t,0x100)
+}
+fn pair(ns: i64) -> Pair {
+    var p = Pair { sec:ns/1000000000,nsec:ns%1000000000 }
+    if p.nsec < 0 { p.nsec += 1000000000; p.sec -= 1 }
+    return p
+}
+fn read_link(dir: i64, name: *const u8, out: []u8) -> i64 {
+    let n = @syscall(267,dir,name,out.ptr,out.len-1)
+    if n < 0 { return n }
+    if n >= out.len-1 { return -NAME_TOO_LONG }
+    out[n] = 0
+    return n
+}
+// Until everything written to the drive of fd is on it.
+fn settle_drive(fd: i64) -> i64 { return @syscall(306,fd) }
+fn settle_file(fd: i64) -> i64 { return @syscall(74,fd) }
+fn free_bytes(fd: i64) -> i64 {
+    var s: FsInfo
+    if @syscall(138,fd,&s) < 0 { return -1 }
+    return s.bavail as i64*s.bsize
+}
+fn drive_kind(fd: i64) -> i64 {
+    var s: FsInfo
+    if @syscall(138,fd,&s) < 0 { return 0 }
+    return s.kind
+}
+fn chance() -> u64 {
+    var n: u64
+    @syscall(318,&n,8,0)
+    return n
+}
+
+// ---- Names in a folder ----
+
+const READ_ROOM = 65536
+struct Reader { fd: i64, room: *u8, at: i64, len: i64, bad: i64 }
+struct Dirent { ino: u64, off: i64, size: u16, kind: u8 }
+fn start_reading(r: *Reader, dir: i64) -> bool {
+    *r = Reader { fd:-1 }
+    // Its own open file, so that two can read the same folder.
+    let fd = @syscall(257,dir,".",0x90000,0)
+    if fd < 0 { r.bad = fd; return false }
+    r.fd = fd
+    r.room = heap_alloc(READ_ROOM)
+    if r.room == null { r.bad = -NO_MEMORY; end_reading(r); return false }
+    return true
+}
+// Null at the end. Bad is then below 0 when it ended because of an error.
+fn next_name(r: *Reader) -> *u8 {
+    if r.room == null { return null }
+    loop {
+        if r.at >= r.len {
+            let n = @syscall(217,r.fd,r.room,READ_ROOM)
+            if n <= 0 { r.bad = n; return null }
+            r.at = 0
+            r.len = n
+        }
+        let d = (r.room+r.at) as *const Dirent
+        let name = r.room+r.at+19
+        r.at += d.size as i64
+        if name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)) { continue }
+        return name
+    }
+}
+fn end_reading(r: *Reader) {
+    if r.room != null { heap_free(r.room) }
+    if r.fd >= 0 { shut(r.fd) }
+    r.room = null
+    r.fd = -1
+}

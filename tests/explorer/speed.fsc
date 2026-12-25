@@ -1,0 +1,65 @@
+// 100000 files: list, sort, find, copy, trash. Not a quick test: make -f quick.mk speed
+import std.io
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.listing as list
+import explorer.search as search
+import explorer.work as work
+import help.check as t
+import explorer.world as w
+import shared.text as txt
+
+extern "libc.so.6" fn setlocale(what: i32, @reads_cstr name: *const u8) -> *u8
+const COUNT = 100000
+var from: i64
+var never: bool
+var l: list.Listing
+fn start() { from = os_clock_ns() }
+fn tell(name: *const u8) { let ms = (os_clock_ns()-from)/100000; io_print(name); io_print(": "); io_print_i64(ms/10); io_print("."); io_print_i64(ms%10); io_println(" ms") }
+fn quiet(x: *void) {}
+fn job(kind: work.Work, name: *const u8, target: *const u8) {
+    let j = w.job(kind,"/work/many",target)
+    start()
+    w.finish(j)
+    tell(name)
+    t.check(j.seen.problems == 0,name)
+    if kind != work.Work.Delete { start(); t.check(w.undone(j) == 0,"undo"); tell("  and undone") }
+    work.end_job(j)
+}
+fn main() -> i64 {
+    setlocale(6,"C.UTF-8")
+    w.safe()
+    w.folder("/work/many")
+    let dir = disk.open_folder(disk.HERE,"/work/many",false)
+    let endings: [4]*const u8 = [".txt",".jpg",".c",""]
+    for i in 0..COUNT {
+        var room: [128]u8
+        var p = txt.Text { at:&room,room:128 }
+        txt.add(&p,"Picture "); txt.add_number(&p,i*7919%COUNT); txt.add(&p," of the harbour"); txt.add(&p,endings[i%4])
+        let fd = disk.new_file(dir,&room,0x1a4)
+        let _ = os_write(fd,&room,(i%100)+1)
+        disk.shut(fd)
+    }
+    disk.shut(dir)
+    start(); list.read_folder(&l,"/work/many",&never); tell("read 100000 names, sizes and times")
+    t.check(l.count == COUNT && l.error == 0,"all")
+    start(); list.arrange(&l,list.Order.Name,false,false); tell("sort by name")
+    t.check(str_equal(list.row(&l,12).name,"Picture 12 of the harbour.txt") || str_equal(list.row(&l,12).name,"Picture 12 of the harbour"),"in order")
+    start(); list.arrange(&l,list.Order.Size,false,false); tell("sort by size")
+    start(); list.arrange(&l,list.Order.Kind,false,false); tell("sort by kind")
+    start(); list.arrange(&l,list.Order.Changed,true,false); tell("sort by date")
+    list.close_listing(&l)
+    start()
+    let s = search.start_search("/work","harbour.c",false,quiet,null)
+    if s == null { return 1 }
+    while search.take_found(s,&l) { os_sleep_ms(1) }
+    tell("look for a name in all of them")
+    search.close_search(s); list.close_listing(&l)
+    job(work.Work.Copy,"copy 100000 small files","/work2")
+    job(work.Work.Move,"move them on the same drive","/work/2")
+    job(work.Work.Move,"move them to another drive","/other")
+    job(work.Work.Delete,"delete them",null)
+    return t.result()
+}

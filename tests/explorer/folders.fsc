@@ -1,0 +1,179 @@
+// Listing, order, watching, searching, names, and notes of the trash by others.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.listing as list
+import explorer.names as names
+import explorer.search as search
+import explorer.trash as trash
+import explorer.watch as watch
+import explorer.work as work
+import help.check as t
+import explorer.world as w
+import shared.text as txt
+
+extern "libc.so.6" fn setlocale(what: i32, @reads_cstr name: *const u8) -> *u8
+var l: list.Listing
+var never: bool
+fn order(want: *const u8, name: *const u8) {
+    var room: [1024]u8
+    var p = txt.Text { at:&room,room:1024 }
+    for i in 0..l.row_count { if i > 0 { txt.add(&p," ") }; txt.add(&p,list.row(&l,i).shown) }
+    t.same(room[..p.len],want,name)
+}
+fn listing() {
+    w.fresh()
+    w.file("/tmp/w/a/file10.txt","1234567890"); w.file("/tmp/w/a/File2.txt","22"); w.file("/tmp/w/a/file1.txt",""); w.file("/tmp/w/a/y\xc3\xa4rger.c","c")
+    w.file("/tmp/w/a/zebra","z"); w.file("/tmp/w/a/.hidden","h"); w.folder("/tmp/w/a/Zoo"); w.folder("/tmp/w/a/box")
+    w.symlink("box","/tmp/w/a/link"); w.symlink("gone","/tmp/w/a/broken")
+    list.read_folder(&l,"/tmp/w/a",&never)
+    t.check(l.error == 0 && l.count == 10,"reads")
+    list.arrange(&l,list.Order.Name,false,false)
+    order("box link Zoo broken file1.txt File2.txt file10.txt y\xc3\xa4rger.c zebra","names as people sort them, folders first")
+    list.arrange(&l,list.Order.Name,true,true)
+    t.check(l.row_count == 10 && str_equal(list.row(&l,0).name,"Zoo") && str_equal(list.row(&l,3).name,"zebra"),"backwards, folders still first")
+    list.arrange(&l,list.Order.Size,true,false)
+    t.check(str_equal(list.row(&l,3).name,"file10.txt"),"by size")
+    list.arrange(&l,list.Order.Kind,false,false)
+    order("box link Zoo broken zebra y\xc3\xa4rger.c file1.txt File2.txt file10.txt","by kind")
+    let n = list.row_of(&l,"link")
+    t.check(n == 1 && list.row(&l,n).folder && list.row(&l,n).kind == disk.Kind.Link && list.row(&l,list.row_of(&l,"broken")).broken,"links")
+    // Another time: the places of the rows of before.
+    var old = l
+    l = list.Listing {}
+    list.arrange(&old,list.Order.Name,false,false)
+    let _ = fs_unlink("/tmp/w/a/file1.txt"); w.file("/tmp/w/a/aaa","a")
+    list.read_folder(&l,"/tmp/w/a",&never); list.arrange(&l,list.Order.Name,false,false)
+    var to: [16]i64
+    t.check(list.new_places_of(&old,&l,&to) && to[0] == 0 && to[4] == -1 && to[8] == 8 && to[3] == 4,"the places of the old rows")
+    list.close_listing(&old); list.close_listing(&l)
+    // Names that are no text, or that lie.
+    w.file("/tmp/w/b/a\xffb","1"); w.file("/tmp/w/b/exe\xe2\x80\xaetxt.sh","2"); w.file("/tmp/w/b/two\nlines","3")
+    list.read_folder(&l,"/tmp/w/b",&never); list.arrange(&l,list.Order.Name,false,false)
+    order("a\xef\xbf\xbdb exe\xef\xbf\xbdtxt.sh two\xef\xbf\xbdlines","shown without harm")
+    t.check(list.row_of(&l,"a\xffb") == 0,"and the name for the work is the real one")
+    list.close_listing(&l)
+    list.read_folder(&l,"/tmp/w/none",&never); t.check(l.error == disk.NOT_THERE,"not there"); list.close_listing(&l)
+    w.chmod("/tmp/w/b",0); list.read_folder(&l,"/tmp/w/b",&never); t.check(l.error == disk.DENIED,"not allowed"); list.close_listing(&l)
+    w.chmod("/tmp/w/b",0x1ed)
+    list.read_folder(&l,"/proc/self",&never); t.check(l.count > 20 && l.error == 0,"odd folders"); list.close_listing(&l)
+}
+fn naming() {
+    var b: [256]u8
+    let cases: [16]*const u8 = ["a.txt","a (2).txt","a","a (2)","a (2).txt","a (2).txt","x.tar.gz","x (2).tar.gz",".profile",".profile (2)","Mr. Smith","Mr. Smith (2)","(1)","(1) (2)","a.b","a (2).b"]
+    for i in 0..8 { names.numbered(cases[2*i][..str_len(cases[2*i])],2,false,&b); t.same(b[..str_len(&b)],cases[2*i+1],"a number") }
+    var long: [255]u8
+    for &x in long { *x = 'a' }
+    long[250] = 0xc3; long[251] = 0xb6; long[252] = '.'; long[253] = 'c'; long[254] = 'c'
+    names.numbered(long[..],12,false,&b)
+    t.check(str_len(&b) <= 255 && names.good_name(b[..str_len(&b)]) && str_equal(&b[str_len(&b)-8]," (12).cc"),"a long name stays a name")
+}
+fn quiet(x: *void) {}
+fn watching() {
+    w.fresh()
+    var c = watch.new_watch()
+    t.check(watch.watch_folder(&c,"/tmp/w/a") && watch.changes(&c) == watch.Change.None,"nothing yet")
+    w.file("/tmp/w/a/x","x"); t.check(watch.changes(&c) == watch.Change.Some && watch.changes(&c) == watch.Change.None,"a new file")
+    let _ = fs_unlink("/tmp/w/a/x"); t.check(watch.changes(&c) == watch.Change.Some,"gone again")
+    for i in 0..20000 { w.file("/tmp/w/a/x","x") }
+    t.check(watch.changes(&c) == watch.Change.Some,"too many to keep")
+    w.wipe("/tmp/w/a"); let _ = fs_rmdir("/tmp/w/a"); t.check(watch.changes(&c) == watch.Change.Gone,"the folder went")
+    watch.close_watch(&c)
+    t.check(!watch.watch_folder(&c,"/tmp/w/none"),"not there")
+}
+fn searching() {
+    w.fresh()
+    w.folder("/tmp/w/a/one/two/three"); w.file("/tmp/w/a/one/two/three/Notes.TXT","n"); w.file("/tmp/w/a/my notes","n"); w.file("/tmp/w/a/.notes","n"); w.symlink("..","/tmp/w/a/one/notes-link")
+    let s = search.start_search("/tmp/w/a","nOTes",false,quiet,null)
+    if s == null { t.check(false,"starts"); return }
+    let end = os_clock_ns()+5000000000
+    while search.take_found(s,&l) && os_clock_ns() < end { thread_yield() }
+    search.close_search(s)
+    t.check(l.count == 3,"finds")
+    if l.count == 3 { t.check(str_equal(l.at[0].name,"my notes") && str_equal(l.at[2].name,"one/two/three/Notes.TXT") && str_equal(l.at[2].shown,"Notes.TXT"),"the nearest first, every folder once") }
+    list.close_listing(&l)
+    // Everything of the system, stopped at once.
+    let all = search.start_search("/","zzzz",true,quiet,null)
+    if all == null { return }
+    os_sleep_ms(20)
+    let from = os_clock_ns()
+    search.close_search(all)
+    t.check(os_clock_ns()-from < 500000000,"stops at once")
+}
+fn restore(note: *const u8) -> i64 {
+    w.reply(work.Answer.Skip)
+    let j = w.go(work.Work.Restore,note,null)
+    let n = j.seen.problems
+    work.end_job(j)
+    return n
+}
+// A drive that somebody else prepared.
+fn foreign_trash() {
+    w.fresh()
+    // The one of this drive, then notes by hand.
+    w.file("/other/x","x")
+    let j = w.go(work.Work.Trash,"/other/x",null)
+    var info: names.Path
+    var last: [256]u8
+    names.split(j.steps.to[..str_len(j.steps.to)],&info,&last)
+    work.end_job(j)
+    w.symlink("/tmp/home","/other/out")
+    let paths: [6]*const u8 = ["../tmp/home/evil1","/tmp/home/evil2","out/evil3","a/../../tmp/home/evil4","%2e%2e/evil5","in/good"]
+    for i, p in paths {
+        var note: [512]u8
+        var file: [512]u8
+        var n = txt.Text { at:&note,room:512 }
+        var f = txt.Text { at:&file,room:512 }
+        txt.add(&n,&info.text); txt.add(&n,"/bad"); txt.add_number(&n,i); txt.add(&n,".trashinfo")
+        txt.add_bytes(&f,info.text[..info.len-4]); txt.add(&f,"files/bad"); txt.add_number(&f,i)
+        var text: [256]u8
+        var x = txt.Text { at:&text,room:256 }
+        txt.add(&x,"[Trash Info]\nPath="); txt.add(&x,p); txt.add(&x,"\nDeletionDate=2026-12-24T10:41:00\n")
+        w.file(&note,&text); w.file(&file,"evil")
+        t.check((restore(&note) == 0) == (i == 5),"only to its own drive")
+    }
+    t.check(w.has("/other/in/good","evil"),"a good note works")
+    let d = fs_dir_open("/tmp/home")
+    var e: FsDirEntry
+    var n = 0
+    while d != null && fs_dir_next(d,&e) { if e.name[0] == 'e' { n += 1 } }
+    if d != null { fs_dir_close(d) }
+    t.check(n == 0,"nothing came out of the drive")
+    // What the window shows.
+    list.read_trash(&l); list.arrange(&l,list.Order.Name,false,false)
+    t.check(l.count == 6,"all drives, also bad notes")
+    let k = list.row_of(&l,&info.text)
+    var seen = false
+    for i in 0..l.row_count { let q = list.row(&l,i); if str_equal(q.shown,"x") { seen = q.from != null && str_equal(q.from,"") && q.changed > 1700000000000000000 } }
+    t.check(k == -1 && seen,"name, place and date")
+    list.close_listing(&l)
+    // A link in the place of the trash.
+    w.fresh()
+    var root: [64]u8
+    trash.user_name("/other/.Trash-",&root)
+    w.symlink("/tmp/home",&root)
+    w.file("/other/x","x")
+    w.reply(work.Answer.Skip)
+    let q = w.go(work.Work.Trash,"/other/x",null)
+    t.check(w.last.error == disk.NO_TRASH && w.has("/other/x","x") && !w.there("/tmp/home/files"),"no trash through a link")
+    work.end_job(q)
+    // The other kind, which the owner of the drive prepares.
+    w.fresh()
+    w.folder("/other/.Trash"); w.chmod("/other/.Trash",0x3ff)
+    w.file("/other/x","x")
+    let s = w.go(work.Work.Trash,"/other/x",null)
+    t.check(s.steps != null && mem_cmp_bytes(s.steps.to,"/other/.Trash/",14) == 0 && w.undone(s) == 0 && w.has("/other/x","x"),"the shared one")
+    work.end_job(s)
+}
+fn main() -> i64 {
+    setlocale(6,"C.UTF-8")
+    listing()
+    naming()
+    watching()
+    searching()
+    foreign_trash()
+    return t.result()
+}

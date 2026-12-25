@@ -1,0 +1,141 @@
+// Looks for names below a folder, in a thread. The nearest come first. Links are
+// not followed, so there are no circles.
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.listing as listing
+import explorer.names as names
+import shared.bag
+
+extern "libglib-2.0.so.0" fn g_utf8_casefold(@reads_cstr s: *const u8, len: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+const FOUND_LIMIT = 10000
+type Tell = fn(*void)
+struct Search {
+    tell: Tell, data: *void, keep: Bag, folder: *const u8, word: *u8, hidden: bool,
+    lock: Mutex, thread: Thread, stop: bool, done: bool, looked: i64,
+    // Take them with take_found. Name is the path below the folder.
+    found: listing.Listing, told: i64,
+}
+// Also a part of a name, and capitals do not matter.
+fn start_search(folder: *const u8, word: *const u8, hidden: bool, tell: Tell, data: *void) -> *Search {
+    let s = heap_alloc_zeroed(sizeof(Search)) as *Search
+    if s == null { return null }
+    s.tell = tell
+    s.data = data
+    s.hidden = hidden
+    s.folder = bag_text(&s.keep,folder[..str_len(folder)])
+    var b: [1024]u8
+    names.shown(word[..str_len(word)],b[..])
+    let fold = g_utf8_casefold(&b,-1)
+    if fold != null { s.word = bag_text(&s.keep,fold[..str_len(fold)]); g_free(fold as *void) }
+    if s.folder != null && s.word != null { s.thread = thread_spawn(search_through,s) }
+    if !thread_valid(s.thread) { bag_close(&s.keep); heap_free(s as *u8); return null }
+    return s
+}
+fn close_search(s: *Search) {
+    @atomic_store(&s.stop,true,relaxed)
+    let _ = thread_join(&s.thread)
+    listing.close_listing(&s.found)
+    bag_close(&s.keep)
+    heap_free(s as *u8)
+}
+// What was found since the last time goes to the end of into. False at the end
+// of the search, when nothing comes any more.
+fn take_found(s: *Search, into: *listing.Listing) -> bool {
+    mutex_lock(&s.lock)
+    let done = s.done
+    for i in 0..s.found.count {
+        let from = s.found.at+i
+        let e = listing.add_entry(into)
+        if e == null { break }
+        *e = *from
+        let name = from.name[..str_len(from.name)]
+        e.name = bag_text(&into.keep,name)
+        e.shown = e.name
+        e.first = 0
+        if e.name == null || !listing.show(into,e,last_part(name)) { into.count -= 1; break }
+    }
+    listing.close_listing(&s.found)
+    mutex_unlock(&s.lock)
+    return !done
+}
+fn last_part(s: []const u8) -> []const u8 {
+    var at = s.len
+    while at > 0 && s[at-1] != '/' { at -= 1 }
+    return s[at..]
+}
+// Folders of the kernel have no files of anybody.
+fn is_kernels(dir: i64) -> bool {
+    match disk.drive_kind(dir) {
+        0x9fa0,0x62656572,0x63677270,0x27e0eb,0x64626720,0x74726163,0x1cd1,0x73636673,0x187,0xcafe4a11,0x6165676c => { return true }
+        _ => { return false }
+    }
+}
+fn contains(name: *const u8, word: *const u8) -> bool {
+    var b: [1024]u8
+    names.shown(name[..str_len(name)],b[..])
+    let fold = g_utf8_casefold(&b,-1)
+    if fold == null { return false }
+    let n = str_len(fold)
+    let k = str_len(word)
+    var yes = false
+    for i in 0..n-k+1 { if mem_cmp_bytes(fold+i,word,k) == 0 { yes = true; break } }
+    g_free(fold as *void)
+    return yes
+}
+fn search_through(s: *Search) {
+    // Folders that wait, as paths below the first one.
+    var wait: Bag
+    let root = disk.open_folder(disk.HERE,s.folder,true)
+    var total = 0
+    var next = 0
+    if root >= 0 && bag_add(&wait,"."[..]) {
+        while next < wait.count && total < FOUND_LIMIT && !@atomic_load(&s.stop,relaxed) {
+            let here = wait.at[next]
+            next += 1
+            let dir = disk.open_folder(root,here,false)
+            if dir < 0 { continue }
+            if is_kernels(dir) { disk.shut(dir); continue }
+            var r: disk.Reader
+            if disk.start_reading(&r,dir) {
+                loop {
+                    let n = disk.next_name(&r)
+                    if n == null || total >= FOUND_LIMIT || @atomic_load(&s.stop,relaxed) { break }
+                    if n[0] == '.' && !s.hidden { continue }
+                    var i: disk.Info
+                    if disk.look(dir,n,false,&i) < 0 { continue }
+                    var p: names.Path
+                    if next == 1 { names.path_set(&p,n[..str_len(n)]) }
+                    else { names.path_set(&p,here[..str_len(here)]); names.path_down(&p,n[..str_len(n)]) }
+                    if p.cut { continue }
+                    if i.kind == disk.Kind.Folder { let _ = bag_add(&wait,p.text[..p.len]) }
+                    if !contains(n,s.word) { continue }
+                    mutex_lock(&s.lock)
+                    let e = listing.add_entry(&s.found)
+                    if e != null && !listing.fill(&s.found,e,dir,n,p.text[..p.len],&i) { s.found.count -= 1 }
+                    mutex_unlock(&s.lock)
+                    total += 1
+                    tell_now(s,false)
+                }
+                disk.end_reading(&r)
+            }
+            disk.shut(dir)
+        }
+    }
+    disk.shut(root)
+    bag_close(&wait)
+    mutex_lock(&s.lock)
+    s.done = true
+    s.found.cut = total >= FOUND_LIMIT
+    mutex_unlock(&s.lock)
+    tell_now(s,true)
+}
+fn tell_now(s: *Search, last: bool) {
+    let now = os_clock_ns()
+    if s.data == null || (!last && now-s.told < 100000000) { return }
+    s.told = now
+    s.tell(s.data)
+}

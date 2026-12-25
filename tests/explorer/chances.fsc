@@ -1,0 +1,161 @@
+// Thousands of jobs by chance: any answer, stopped at any moment, then undone.
+// No file may ever be lost, and Undo without a problem gives the same tree.
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+import explorer.disk as disk
+import explorer.work as work
+import help.check as t
+import explorer.world as w
+import shared.text as txt
+
+const FILES = 24
+var r: Rng64
+fn pick(n: i64) -> i64 { return (rng_next(&r) >> 1) as i64%n }
+var found: [FILES]bool
+// Every file has its number as the first byte, and its length and end say that it is whole.
+fn size_of(n: i64) -> i64 { return 10+n*n*n*40 }
+fn collect(path: *const u8, trashed: bool) {
+    let d = fs_dir_open(path)
+    if d == null { return }
+    var e: FsDirEntry
+    while fs_dir_next(d,&e) {
+        var room: [4096]u8
+        var p = txt.Text { at:&room,room:4096 }
+        txt.add(&p,path); txt.add(&p,"/"); txt.add_bytes(&p,e.name[..e.name_len])
+        if e.name_len == 28 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { t.check(false,"an incomplete copy is left") }
+        if e.kind == FS_KIND_DIR { collect(&room,trashed); continue }
+        if e.kind != FS_KIND_FILE || e.name_len > 10 && mem_cmp_bytes(&e.name[e.name_len-10],".trashinfo",10) == 0 { continue }
+        let c = t.whole_file(&room)
+        if c.len == 0 { t.check(false,"an empty file"); continue }
+        let n = c[0] as i64
+        if n >= FILES || c.len != size_of(n) || c[c.len-1] != 'e' { t.check(false,"half a file"); io_eprintln(&room) } else { found[n] = true }
+        heap_free(c.ptr)
+    }
+    fs_dir_close(d)
+}
+fn place(i: i64) -> *const u8 { return ["/tmp/w/a","/tmp/w/b","/other","/tmp/w/a/d","/other/d","/tmp/w/b/d"][i] }
+fn name(i: i64) -> *const u8 { return ["d","x","y.txt","e"][i] }
+fn some_path(out: *u8) {
+    var p = txt.Text { at:out,room:256 }
+    txt.add(&p,place(pick(6))); txt.add(&p,"/"); txt.add(&p,name(pick(4)))
+}
+fn build() {
+    w.fresh()
+    w.folder("/other/d"); w.folder("/tmp/w/a/d/e"); w.folder("/tmp/w/b/d")
+    var b: [524288]u8
+    var n = 0
+    while n < FILES {
+        var path: [256]u8
+        some_path(&path)
+        if pick(3) == 0 { var p = txt.Text { at:&path,room:256,len:str_len(&path) }; txt.add(&p,"/"); txt.add(&p,name(pick(4))) }
+        if w.there(&path) { n += 1; continue }
+        var up: [256]u8
+        mem_copy_bytes(&up,&path,256)
+        for i in 0..256 rev { if up[i] == '/' { up[i] = 0; break } }
+        if fs_mkdir_p(&up,0x1ed) != 0 { n += 1; continue }
+        mem_set_bytes(&b,n as u8,size_of(n))
+        b[size_of(n)-1] = 'e'
+        w.bytes(&path,b[..size_of(n)])
+        n += 1
+    }
+}
+fn trees() -> u64 { return w.tree("/tmp/w")*3+other_tree() }
+// Without the trash on that drive.
+fn other_tree() -> u64 {
+    var sum: u64
+    for k in 0..4 {
+        let n = name(k)
+        var room: [64]u8
+        var p = txt.Text { at:&room,room:64 }
+        txt.add(&p,"/other/"); txt.add(&p,n)
+        if !w.there(&room) { continue }
+        var c = t.whole_file(&room)
+        sum = sum*31+hash_fnv1a(&room,p.len)+w.tree(&room)
+        if c.ptr != null { sum += w.content(c); heap_free(c.ptr) }
+    }
+    for i in 2..30 {
+        for k in 0..4 {
+        let n = name(k)
+            var room: [64]u8
+            var p = txt.Text { at:&room,room:64 }
+            txt.add(&p,"/other/"); txt.add(&p,n); txt.add(&p," ("); txt.add_number(&p,i); txt.add(&p,")")
+            if w.there(&room) { sum += 1 }
+        }
+    }
+    return sum
+}
+var undone: i64
+var stopped: i64
+var asked: i64
+fn one(seed: i64) {
+    rng_init(&r,seed as u64)
+    build()
+    mem_set_bytes((&found) as *u8,0,FILES)
+    collect("/tmp/w",false); collect("/other",false)
+    let first = found
+    let before = trees()
+    let kinds = [work.Work.Copy,work.Work.Move,work.Work.Move,work.Work.Trash]
+    let j = w.job(kinds[pick(4)],null,place(pick(6)))
+    for i in 0..1+pick(3) { var p: [256]u8; some_path(&p); work.add_item(j,&p) }
+    let stop = pick(3) == 0
+    let after = pick(60)*pick(60)*100
+    let from = os_clock_ns()
+    t.check(work.start_job(j),"starts")
+    var s: work.Seen
+    var did_stop = false
+    loop {
+        let phase = work.phase_of(j)
+        if phase == work.Phase.Done { break }
+        if os_clock_ns()-from > 20000000000 { t.check(false,"it never ends"); os_exit(1) }
+        if stop && !did_stop && os_clock_ns()-from > after { work.stop(j); did_stop = true; stopped += 1 }
+        if phase == work.Phase.Asking {
+            work.look_at(j,&s)
+            asked += 1
+            var a = [work.Answer.Skip,work.Answer.Both,work.Answer.Replace,work.Answer.Merge,work.Answer.Stop][pick(5)]
+            if s.question.ask != work.Ask.Exists { a = work.Answer.Skip }
+            work.answer(j,a,pick(4) == 0)
+        }
+        thread_yield()
+    }
+    mem_set_bytes((&found) as *u8,0,FILES)
+    collect("/tmp/w",false); collect("/other",false); collect("/tmp/home/.local/share/Trash",true)
+    for i in 0..FILES { if first[i] && !found[i] { t.check(false,"a file is lost"); w.number(seed); break } }
+    if w.undone(j) == 0 {
+        undone += 1
+        if trees() != before { t.check(false,"undo gives another tree"); w.number(seed); steps(j) }
+    }
+    mem_set_bytes((&found) as *u8,0,FILES)
+    collect("/tmp/w",false); collect("/other",false); collect("/tmp/home/.local/share/Trash",true)
+    for i in 0..FILES { if first[i] && !found[i] { t.check(false,"a file is lost by undo"); w.number(seed); break } }
+    work.end_job(j)
+}
+fn steps(j: *const work.Job) {
+    let words: [4]*const u8 = ["made ","moved ","trashed ","removed "]
+    io_eprint(["copy","move","trash"][j.work as i64]); io_eprint(" to "); io_eprintln(j.target)
+    for i in 0..j.items.count { io_eprint(" item "); io_eprintln(j.items.at[i]) }
+    var s = j.steps
+    while s != null {
+        io_eprint(" "); io_eprint(words[s.did as i64]); io_eprint(s.from); io_eprint(" -> ")
+        if s.to != null { io_eprint(s.to) }
+        io_eprintln("")
+        s = s.next
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    var end = os_clock_ns()+5000000000
+    if argc > 1 { end += 20000000000 }
+    // Others by the command line: make -f quick.mk chances
+    var seed = 1
+    if argc > 1 { for b in argv[1][..str_len(argv[1])] { seed = seed*10+(b-'0') as i64 } }
+    let first = seed
+    while seed < first+3000 && os_clock_ns() < end && t.failures < 5 { disk.plain_rename = seed%4 == 0; one(seed); seed += 1 }
+    io_print_i64(seed-first); io_print(" jobs, "); io_print_i64(undone); io_print(" undone, "); io_print_i64(stopped); io_print(" stopped, "); io_print_i64(asked); io_println(" questions")
+    var least = 100
+    when memory == "tsan" || memory == "full" { least = 10 }
+    t.check(seed-first > least && undone > (seed-first)/2 && stopped*5 > least && asked > least,"enough of everything")
+    return t.result()
+}
