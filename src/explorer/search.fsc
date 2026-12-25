@@ -3,9 +3,9 @@
 import std.mem
 import std.os
 import std.sync
-import explorer.disk as disk
+import shared.disk as disk
 import explorer.listing as listing
-import explorer.names as names
+import shared.names as names
 import shared.bag
 
 extern "libglib-2.0.so.0" fn g_utf8_casefold(@reads_cstr s: *const u8, len: i64) -> *u8

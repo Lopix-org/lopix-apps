@@ -1,0 +1,78 @@
+// Encodings and line ends: named texts, and thousands by chance that have to
+// come back byte for byte.
+import std.mem
+import help.check as t
+import lopad.codec as c
+
+fn is(s: []const u8, e: c.Encoding, mark: bool, text: *const u8, name: *const u8) {
+    var f: c.Form
+    t.check(c.detect(s,&f),name)
+    t.check(f.encoding == e && f.mark == mark,name)
+    var a = c.decode(s,f)
+    t.same(a.at[..a.len],text,name)
+    var wrong: i64
+    var b = c.encode(a.at[..a.len],f,&wrong)
+    t.check(b.len == s.len && mem_cmp_bytes(b.at,s.ptr,s.len) == 0,name)
+    c.free_bytes(&a)
+    c.free_bytes(&b)
+}
+fn no(s: []const u8, name: *const u8) { var f: c.Form; t.check(!c.detect(s,&f),name) }
+fn ends(s: *const u8, want: c.Lines) { t.check(c.line_ends(s[..str_len(s)]) == want,s) }
+fn turned(s: *const u8, to: c.Lines, want: *const u8) { var a = c.with_lines(s[..str_len(s)],to); t.same(a.at[..a.len],want,"other line ends"); c.free_bytes(&a) }
+
+var seed: u64 = 7
+fn dice(n: i64) -> i64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return ((seed >> 8) % n as u64) as i64 }
+fn by_chance() {
+    var s: [400]u8
+    let some = ["a","\n","\r\n","\xc3\xa4","\xe2\x82\xac","\xf0\x9f\x98\x80","\xff","\x80","\xed\xa0\x80"," ","\t","\xc3"]
+    for round in 0..20000 {
+        var n = 0
+        let kinds = 1+dice(some[..].len)
+        for i in 0..dice(60) { let one = some[dice(kinds)]; mem_copy_bytes(&s[n],one,str_len(one)); n += str_len(one) }
+        for e in 0..4 {
+            let f = c.Form { encoding:e as c.Encoding,mark:e != 3 && dice(2) == 0 }
+            var wrong: i64
+            var raw = c.encode(s[..n],f,&wrong)
+            if raw.at == null { t.check(wrong >= 0 && wrong < n && e != 0,"says where"); continue }
+            var back = c.decode(raw.at[..raw.len],f)
+            if back.len != n || mem_cmp_bytes(back.at,&s,n) != 0 { t.check(false,"a text by chance"); return }
+            c.free_bytes(&raw)
+            c.free_bytes(&back)
+        }
+        // Whatever it is taken for, saving gives the same bytes.
+        var f: c.Form
+        if c.detect(s[..n],&f) {
+            var a = c.decode(s[..n],f)
+            var wrong: i64
+            var b = c.encode(a.at[..a.len],f,&wrong)
+            if b.len != n || mem_cmp_bytes(b.at,&s,n) != 0 { t.check(false,"bytes by chance"); t.show(s[..n]); return }
+            c.free_bytes(&a)
+            c.free_bytes(&b)
+        }
+    }
+}
+fn main() -> i64 {
+    is(""[..],c.Encoding.Utf8,false,"","nothing")
+    is("gr\xc3\xbc\xc3\x9fe"[..],c.Encoding.Utf8,false,"gr\xc3\xbc\xc3\x9fe","UTF-8")
+    is("\xef\xbb\xbfhi"[..],c.Encoding.Utf8,true,"hi","with a mark")
+    is("gr\xfc\xdfe \x80 5"[..],c.Encoding.Windows,false,"gr\xc3\xbc\xc3\x9fe \xe2\x82\xac 5","Windows")
+    is("\xff\xfeh\0\xac\x20"[..],c.Encoding.Utf16Little,true,"h\xe2\x82\xac","UTF-16")
+    is("\xfe\xff\0h\xd8\x3d\xde\0"[..],c.Encoding.Utf16Big,true,"h\xf0\x9f\x98\x80","UTF-16 the other way")
+    is("h\0e\0y\0"[..],c.Encoding.Utf16Little,false,"hey","UTF-16 without a mark")
+    // One broken letter in good UTF-8 stays what it is.
+    is("\xc3\xa4\xc3\xb6\xff"[..],c.Encoding.Utf8,false,"\xc3\xa4\xc3\xb6\xff","one broken letter")
+    no("\x7fELF\x02\x01\x01\0\0\0"[..],"a program")
+    no("\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],"a picture")
+    no("fLaC\0\0\0\x22\x10"[..],"music")
+    no("\xff\xfe\0\xd8a\0"[..],"half a letter in UTF-16")
+    var f = c.Form { encoding:c.Encoding.Windows }
+    var wrong: i64
+    var a = c.encode("ab\xd0\x96"[..],f,&wrong)
+    t.check(a.at == null && wrong == 2,"a letter that Windows-1252 does not have")
+    ends("abc",c.Lines.None); ends("a\nb\n",c.Lines.Linux); ends("a\r\nb",c.Lines.Windows); ends("a\rb",c.Lines.OldMac); ends("a\r\nb\n",c.Lines.Mixed)
+    turned("a\r\nb\nc\rd\n\n",c.Lines.Linux,"a\nb\nc\nd\n\n")
+    turned("a\r\nb\nc\rd",c.Lines.Windows,"a\r\nb\r\nc\r\nd")
+    turned("a\r\nb\n",c.Lines.Mixed,"a\r\nb\n")
+    by_chance()
+    return t.result()
+}

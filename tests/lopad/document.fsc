@@ -1,0 +1,214 @@
+// Opening and saving real files in the sandbox: links, rights, a full drive,
+// other programs, and texts that come back after a crash.
+import std.env
+import std.mem
+import std.os
+import explorer.world as w
+import help.check as t
+import lopad.codec as codec
+import lopad.document as doc
+import lopad.rescue as rescue
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import shared.disk as disk
+
+extern "libc.so.6" fn setxattr(@reads_cstr path: *const u8, @reads_cstr name: *const u8, value: *const void, size: u64, flags: i32) -> i32
+extern "libc.so.6" fn getxattr(@reads_cstr path: *const u8, @reads_cstr name: *const u8, value: *void, size: u64) -> i64
+extern "libc.so.6" fn mkfifo(@reads_cstr path: *const u8, mode: u32) -> i32
+var d: doc.Document
+var s: TextState
+
+fn info(path: *const u8) -> disk.Info { var i: disk.Info; disk.look(disk.HERE,path,false,&i); return i }
+fn open(path: *const u8) -> i64 { return doc.open(&d,&s,path) }
+fn say(text: *const u8) { text_select_all(&s); t.check(text_type(&s,text[..str_len(text)]),"typed") }
+fn holds(want: *const u8, name: *const u8) { var a = doc.whole(&s); t.same(a.at[..a.len],want,name); codec.free_bytes(&a) }
+fn alone(path: *const u8, count: i64, name: *const u8) {
+    // Nothing of ours stays behind.
+    let dir = disk.open_folder(disk.HERE,path,true)
+    var r: disk.Reader
+    var n = 0
+    if disk.start_reading(&r,dir) { while disk.next_name(&r) != null { n += 1 } }
+    disk.end_reading(&r)
+    disk.shut(dir)
+    t.check(n == count,name)
+}
+
+fn usual() {
+    w.fresh()
+    w.file("/tmp/w/a/note.txt","one\r\ntwo\r\n")
+    w.chmod("/tmp/w/a/note.txt",0x1a0)
+    t.check(setxattr("/tmp/w/a/note.txt","user.color","blue" as *const void,4,0) == 0,"a note of the user")
+    let before = info("/tmp/w/a/note.txt")
+    t.check(open("/tmp/w/a/note.txt") == 0 && d.lines == codec.Lines.Windows && !text_unsaved(&s) && !d.locked,"opens")
+    text_go_to(&s,3,1)
+    text_type(&s,"three"[..])
+    t.check(text_unsaved(&s) && doc.save(&d,&s,false) == 0 && !text_unsaved(&s),"saves")
+    t.check(w.has("/tmp/w/a/note.txt","one\r\ntwo\r\nthree"),"the new text")
+    let after = info("/tmp/w/a/note.txt")
+    t.check(after.mode == before.mode && after.ino != before.ino,"a new file with the old rights")
+    var value: [8]u8
+    t.check(getxattr("/tmp/w/a/note.txt","user.color",(&value) as *void,8) == 4,"the note stays")
+    alone("/tmp/w/a",1,"no leftovers")
+    t.check(doc.news(&d) == doc.News.Same,"our own saving is no news")
+}
+fn links() {
+    w.fresh()
+    w.file("/tmp/w/b/real.txt","old")
+    w.symlink("../b/real.txt","/tmp/w/a/link"); w.symlink("link","/tmp/w/a/second")
+    t.check(open("/tmp/w/a/second") == 0,"opens through links")
+    t.same((&d.real)[..str_len(&d.real)],"/tmp/w/a/../b/real.txt","the file behind them")
+    say("new"); t.check(doc.save(&d,&s,false) == 0,"saves through links")
+    t.check(w.has("/tmp/w/b/real.txt","new") && info("/tmp/w/a/second").kind == disk.Kind.Link && info("/tmp/w/a/link").kind == disk.Kind.Link,"the links stay links")
+    // Two names for one file.
+    w.link("/tmp/w/b/real.txt","/tmp/w/a/twin")
+    t.check(open("/tmp/w/a/twin") == 0,"opens a twin")
+    say("both"); t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/b/real.txt","both") && info("/tmp/w/a/twin").links == 2,"both names keep one file")
+    say("x"); t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/b/real.txt","x"),"also when it gets shorter")
+    say("longer than it was"); doc.break_after = 5
+    t.check(doc.save(&d,&s,false) == 5 && w.has("/tmp/w/b/real.txt","x") && text_unsaved(&s),"a drive that fails in the middle gets the old text back")
+    doc.break_after = -1
+    w.symlink("nothing.txt","/tmp/w/a/ahead")
+    t.check(doc.save_as(&d,&s,"/tmp/w/a/ahead",false) == 0 && w.has("/tmp/w/a/nothing.txt","longer than it was"),"a link to a new file")
+    w.symlink("round","/tmp/w/a/round")
+    t.check(open("/tmp/w/a/round") == disk.LOOP,"a link to itself")
+}
+fn rights() {
+    w.fresh()
+    w.file("/tmp/w/a/locked","keep"); w.chmod("/tmp/w/a/locked",0x124)
+    t.check(open("/tmp/w/a/locked") == 0 && d.locked,"it says that it cannot be written")
+    say("no"); t.check(doc.save(&d,&s,false) == disk.DENIED && w.has("/tmp/w/a/locked","keep") && text_unsaved(&s),"a file without the right to write")
+    alone("/tmp/w/a",1,"no leftovers of that")
+    w.file("/tmp/w/a/secret","s"); w.chmod("/tmp/w/a/secret",0)
+    t.check(open("/tmp/w/a/secret") == disk.DENIED,"a file without the right to read")
+    holds("no","the old text stays after an error")
+    w.file("/tmp/w/b/inside","in"); w.chmod("/tmp/w/b",0x16d)
+    t.check(open("/tmp/w/b/inside") == 0,"a folder without the right to write")
+    say("still works"); t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/b/inside","still works"),"writes into the file then")
+    t.check(doc.save_as(&d,&s,"/tmp/w/b/new",false) == disk.DENIED,"but makes no new one")
+    w.chmod("/tmp/w/b",0x1ed)
+    t.check(open("/etc/passwd") == 0,"a file of the system opens")
+    t.check(doc.save(&d,&s,true) != 0,"and is not written")
+    t.check(open("/tmp/w/a") == 21 && open("/tmp/w/a/not") == disk.NOT_THERE && open("no") == disk.BAD_NAME,"what does not open")
+    mkfifo("/tmp/w/a/pipe",0x180)
+    t.check(open("/tmp/w/a/pipe") == disk.SPECIAL && open("/dev/zero") == disk.SPECIAL,"neither pipes nor devices")
+}
+fn meanwhile() { w.file("/tmp/w/a/note.txt","of another program") }
+fn others() {
+    w.fresh()
+    w.file("/tmp/w/a/note.txt","mine"); t.check(open("/tmp/w/a/note.txt") == 0,"opens")
+    os_sleep_ms(5); w.file("/tmp/w/a/note.txt","mine")
+    t.check(doc.news(&d) == doc.News.Same,"written again with the same text")
+    say("new"); meanwhile()
+    t.check(doc.news(&d) == doc.News.Changed && doc.save(&d,&s,false) == disk.CHANGED && w.has("/tmp/w/a/note.txt","of another program"),"another program changed it")
+    t.check(doc.save(&d,&s,true) == 0 && w.has("/tmp/w/a/note.txt","new"),"Keep mine")
+    say("newer"); doc.before_rename = meanwhile
+    t.check(doc.save(&d,&s,false) == disk.CHANGED && w.has("/tmp/w/a/note.txt","of another program"),"changed at the last moment")
+    doc.before_rename = null
+    alone("/tmp/w/a",1,"no leftovers of that")
+    disk.remove(disk.HERE,"/tmp/w/a/note.txt",false)
+    t.check(doc.news(&d) == doc.News.Gone && doc.save(&d,&s,false) == 0 && w.has("/tmp/w/a/note.txt","newer"),"deleted, and saved again")
+    w.file("/tmp/w/a/there","there")
+    t.check(doc.save_as(&d,&s,"/tmp/w/a/there",false) == disk.THERE && w.has("/tmp/w/a/there","there"),"nothing is replaced without asking")
+    t.same((&d.path)[..str_len(&d.path)],"/tmp/w/a/note.txt","and the name stays")
+    t.check(doc.save_as(&d,&s,"/tmp/w/a/there",true) == 0 && w.has("/tmp/w/a/there","newer"),"but after asking")
+    // A letter that the encoding does not have.
+    w.file("/tmp/w/a/west","caf\xe9 au lait"); t.check(open("/tmp/w/a/west") == 0 && d.form.encoding == codec.Encoding.Windows,"Windows")
+    say("ab\xd0\x96"); t.check(doc.save(&d,&s,false) == disk.UNFIT && d.wrong == 2 && w.has("/tmp/w/a/west","caf\xe9 au lait"),"a letter that does not fit")
+    d.form = codec.Form {}
+    t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/a/west","ab\xd0\x96"),"as UTF-8 it does")
+}
+fn new_big(n: i64) -> *u8 { if n < 1 || n > 1 << 27 { return null }; return heap_alloc(n) }
+fn large() {
+    w.fresh()
+    let n = STORE_LIMIT
+    let big = new_big(n+1)
+    if big == null { t.check(false,"memory"); return }
+    for i in 0..n+1 { big[i] = ('a'+i%26) as u8; if i%80 == 79 { big[i] = 10 } }
+    w.bytes("/tmp/w/a/big",big[..n])
+    let start = os_clock_ns()
+    t.check(open("/tmp/w/a/big") == 0 && text_size(&s) == n,"64 MB open")
+    text_go_to(&s,1,1); text_delete(&s,false,false); text_type(&s,"X"[..])
+    t.check(doc.save(&d,&s,false) == 0 && info("/tmp/w/a/big").size == n,"and are saved")
+    t.check(os_clock_ns()-start < 5000000000,"in a moment")
+    w.bytes("/tmp/w/a/big",big[..n+1])
+    t.check(open("/tmp/w/a/big") == disk.TOO_LARGE,"one more byte is too many")
+    big[5] = 0
+    w.bytes("/tmp/w/a/bin",big[..5000])
+    t.check(open("/tmp/w/a/bin") == disk.NOT_TEXT,"a file that is no text")
+    // A drive with 4 MiB.
+    big[5] = 'x'
+    w.file("/small/note","old"); t.check(open("/small/note") == 0,"on the small drive")
+    w.bytes("/small/filler",big[..3000000])
+    text_select_all(&s); text_paste(&s,big[..3000000])
+    t.check(doc.save(&d,&s,false) == disk.FULL && w.has("/small/note","old") && text_unsaved(&s),"a full drive")
+    alone("/small",2,"no leftovers on it")
+    w.link("/small/note","/small/twin")
+    t.check(doc.save(&d,&s,false) == disk.FULL && w.has("/small/twin","old"),"a full drive and two names")
+    disk.remove(disk.HERE,"/small/filler",false)
+    t.check(doc.save(&d,&s,false) == 0 && info("/small/twin").size == 3000000,"with room again")
+    for name in ["/small/twin","/small/note"] { disk.remove(disk.HERE,name,false) }
+    heap_free(big)
+}
+fn after_a_crash() {
+    w.fresh()
+    let _ = env_set("XDG_STATE_HOME","/tmp/w/state")
+    var c: rescue.Copy
+    var all: [8]rescue.Left
+    t.check(rescue.left(all[..]) == 0,"nothing was left")
+    w.file("/tmp/w/a/note.txt","\xef\xbb\xbfold\r\n"); t.check(open("/tmp/w/a/note.txt") == 0,"opens")
+    say("not saved\xff\n")
+    t.check(rescue.keep(&c,&d,&s) == 0,"a copy")
+    t.check(rescue.left(all[..]) == 0,"while it runs it is not left")
+    say("not saved, again\xff\n"); t.check(rescue.keep(&c,&d,&s) == 0,"a newer copy")
+    let state = info("/tmp/w/state/org.lopix.Lopad/unsaved")
+    t.check(state.mode == 0x1c0,"only for this person")
+    // The crash: the lock goes with the process.
+    disk.shut(c.lock)
+    c = rescue.Copy {}
+    text_close(&s)
+    d = doc.Document {}
+    t.check(rescue.left(all[..]) == 1 && str_equal(&all[0].path,"/tmp/w/a/note.txt") && all[0].at > 1700000000,"it is found")
+    t.check(rescue.bring_back(&all[0],&c,&d,&s) == 0 && text_unsaved(&s) && d.form.mark,"it comes back")
+    holds("not saved, again\xff\n","the text")
+    t.check(doc.news(&d) == doc.News.Same,"the file is the one of before")
+    t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/a/note.txt","\xef\xbb\xbfnot saved, again\xff\n"),"saved at last")
+    rescue.drop(&c)
+    alone("/tmp/w/state/org.lopix.Lopad/unsaved",0,"nothing is left then")
+    // Without a file, and the file changed after the crash.
+    text_close(&s); d = doc.Document {}
+    say("never had a name"); t.check(rescue.keep(&c,&d,&s) == 0,"a text without a file")
+    disk.shut(c.lock); c = rescue.Copy {}
+    t.check(rescue.left(all[..]) == 1 && rescue.bring_back(&all[0],&c,&d,&s) == 0 && !doc.has_file(&d) && doc.save(&d,&s,false) == disk.BAD_NAME,"comes back, too")
+    rescue.drop(&c)
+    t.check(open("/tmp/w/a/note.txt") == 0,"opens"); say("mine"); t.check(rescue.keep(&c,&d,&s) == 0,"a copy")
+    disk.shut(c.lock)
+    meanwhile()
+    t.check(rescue.left(all[..]) == 1 && rescue.bring_back(&all[0],&c,&d,&s) == 0 && doc.save(&d,&s,false) == disk.CHANGED,"a file that changed after the crash is not overwritten")
+    // A damaged copy.
+    disk.shut(c.lock); c = rescue.Copy {}
+    var path: [200]u8
+    mem_copy_bytes(&path,"/tmp/w/state/org.lopix.Lopad/unsaved/",37)
+    rescue.file_name(&all[0].name,".copy",&path[37])
+    let fd = @syscall(2,&path,1,0)
+    @syscall(18,fd,"?",1,sizeof(rescue.Head)+1)
+    disk.shut(fd)
+    holds("mine","before")
+    t.check(rescue.left(all[..]) == 1 && rescue.bring_back(&all[0],&c,&d,&s) == disk.DAMAGED,"a damaged copy is refused")
+    w.file(&path,"garbage"); t.check(rescue.left(all[..]) == 0,"and garbage is no copy")
+    // No room for a copy: the older one stays.
+    let _ = env_set("XDG_STATE_HOME","/small")
+    c = rescue.Copy {}
+    say("small"); t.check(rescue.keep(&c,&d,&s) == 0,"a copy on the small drive")
+    let big = new_big(5000000)
+    if big != null { mem_set_bytes(big,'z',5000000); text_paste(&s,big[..5000000]); heap_free(big) }
+    t.check(rescue.keep(&c,&d,&s) == disk.FULL,"no room for the next one")
+    disk.shut(c.lock); c = rescue.Copy {}
+    t.check(rescue.left(all[..]) == 1 && rescue.bring_back(&all[0],&c,&d,&s) == 0,"the older one is still whole")
+    holds("small","the older text")
+    rescue.drop(&c)
+}
+fn main() -> i64 {
+    usual(); links(); rights(); others(); large(); after_a_crash()
+    text_close(&s)
+    return t.result()
+}

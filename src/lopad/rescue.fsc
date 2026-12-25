@@ -1,0 +1,210 @@
+// Copies of texts that are not saved yet, so that they come back after a crash.
+// Each is one file in ~/.local/state/org.lopix.Lopad/unsaved, only for this
+// person. While Lopad runs it holds a lock on it: a copy without one was left.
+import std.env
+import std.math
+import std.mem
+import std.os
+import lopad.codec as codec
+import lopad.document as doc
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import shared.disk as disk
+import shared.text as txt
+
+// Lock is the open lock file, 0 when there is no copy.
+struct Copy { lock: i64, name: [32]u8 }
+struct Head {
+    magic: [8]u8, size: i64, len: i64, sum: u64,
+    // Seconds since 1970 of the copy.
+    at: i64,
+    known: disk.Info, mark: u64, form: codec.Form, path: [doc.PATH]u8,
+}
+struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8 }
+
+// The folder, made when it is not there. Below 0 is an error.
+fn folder() -> i64 {
+    var path: [doc.PATH]u8
+    var t = txt.Text { at:&path,room:doc.PATH }
+    var base: [doc.PATH]u8
+    var n = env_get("XDG_STATE_HOME",base[..])
+    if n > 0 && n < doc.PATH && base[0] == '/' { txt.add(&t,&base) }
+    else {
+        n = env_get("HOME",base[..])
+        if n <= 0 || n >= doc.PATH || base[0] != '/' { return -disk.NOT_THERE }
+        txt.add(&t,&base); txt.add(&t,"/.local/state")
+    }
+    for part in ["","/org.lopix.Lopad","/unsaved"] {
+        txt.add(&t,part)
+        if t.cut { return -disk.NAME_TOO_LONG }
+        // Everything on the way, and the usual rights only for us.
+        for i in 1..t.len { if path[i] == '/' { path[i] = 0; disk.new_folder(disk.HERE,&path,0x1c0); path[i] = '/' } }
+        disk.new_folder(disk.HERE,&path,0x1c0)
+    }
+    return disk.open_folder(disk.HERE,&path,true)
+}
+fn file_name(name: *const u8, end: *const u8, out: *u8) {
+    var t = txt.Text { at:out,room:48 }
+    txt.add(&t,name)
+    txt.add(&t,end)
+}
+fn take_lock(dir: i64, name: *const u8, make: bool) -> i64 {
+    var lock: [48]u8
+    file_name(name,".lock",&lock)
+    var flags = 0xa0002
+    if make { flags |= 0x40 }
+    let fd = @syscall(257,dir,&lock,flags,0x180)
+    if fd < 0 { return fd }
+    let r = @syscall(73,fd,6)
+    if r < 0 { disk.shut(fd); return r }
+    return fd
+}
+
+// Keeps the text as it is now. Replaces the copy of before only when it is complete.
+fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
+    let dir = folder()
+    if dir < 0 { return -dir }
+    defer { let _ = disk.shut(dir) }
+    if c.lock == 0 {
+        doc.hidden(&c.name)
+        // Not hidden here: a person may look for it.
+        mem_copy_bytes(&c.name,"text-",5)
+        c.name[22] = 0
+        let fd = take_lock(dir,&c.name,true)
+        if fd < 0 { return -fd }
+        c.lock = fd
+    }
+    var text = doc.whole(t)
+    if text.at == null { return disk.NO_MEMORY }
+    var h = Head { size:sizeof(Head),len:text.len,sum:codec.mark_of(text.at[..text.len]),at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
+    mem_copy_bytes(&h.magic,"lopad 1\n",8)
+    var part: [48]u8
+    var name: [48]u8
+    file_name(&c.name,".part",&part)
+    file_name(&c.name,".copy",&name)
+    disk.remove(dir,&part,false)
+    let fd = disk.new_file(dir,&part,0x180)
+    var e = 0
+    if fd < 0 { e = -fd }
+    else {
+        e = whole_write(fd,((&h) as *const u8)[..sizeof(Head)])
+        if e == 0 { e = whole_write(fd,text.at[..text.len]) }
+        if e == 0 { e = -disk.settle_file(fd) }
+        disk.shut(fd)
+        if e == 0 { e = -disk.rename_over(dir,&part,dir,&name) }
+        if e != 0 { disk.remove(dir,&part,false) }
+    }
+    codec.free_bytes(&text)
+    return e
+}
+fn now() -> i64 { var p: disk.Pair; @syscall(228,0,&p); return p.sec }
+fn whole_write(fd: i64, s: []const u8) -> i64 {
+    var n = 0
+    while n < s.len {
+        let r = @syscall(1,fd,s.ptr+n,s.len-n)
+        if r == -4 { continue }
+        if r <= 0 { if r == 0 { return disk.FULL }; return -r }
+        n += r
+    }
+    return 0
+}
+// After saving, or when the person does not want it any more.
+fn drop(c: *Copy) {
+    if c.lock == 0 { return }
+    let dir = folder()
+    if dir >= 0 {
+        for end in [".copy",".part",".lock"] {
+            var name: [48]u8
+            file_name(&c.name,end,&name)
+            disk.remove(dir,&name,false)
+        }
+        disk.shut(dir)
+    }
+    disk.shut(c.lock)
+    *c = Copy {}
+}
+
+// ---- After a crash ----
+
+// Copies that no running Lopad holds, at most out.len. Returns how many.
+fn left(out: []Left) -> i64 {
+    let dir = folder()
+    if dir < 0 { return 0 }
+    defer { let _ = disk.shut(dir) }
+    var r: disk.Reader
+    if !disk.start_reading(&r,dir) { return 0 }
+    var n = 0
+    loop {
+        let name = disk.next_name(&r)
+        if name == null || n == out.len { break }
+        let k = str_len(name)
+        if k != 27 || !str_equal(name+22,".copy") { continue }
+        var q = Left {}
+        mem_copy_bytes(&q.name,name,22)
+        // Only a look: the lock goes back at once.
+        let lock = take_lock(dir,&q.name,true)
+        if lock < 0 { continue }
+        var h: Head
+        let fd = disk.open_file(dir,name)
+        if fd >= 0 {
+            if read_head(fd,&h) { q.at = h.at; q.path = h.path; out[n] = q; n += 1 }
+            disk.shut(fd)
+        }
+        disk.shut(lock)
+    }
+    disk.end_reading(&r)
+    return n
+}
+fn read_head(fd: i64, h: *Head) -> bool {
+    var s: disk.Info
+    if @syscall(17,fd,h,sizeof(Head),0) != sizeof(Head) || mem_cmp_bytes(&h.magic,"lopad 1\n",8) != 0 { return false }
+    h.path[doc.PATH-1] = 0
+    return h.size == sizeof(Head) && h.len >= 0 && h.len <= STORE_LIMIT && h.form.encoding as i64 >= 0 && h.form.encoding as i64 <= 3 &&
+        disk.look_at(fd,&s) == 0 && s.kind == disk.Kind.File && s.size == sizeof(Head)+h.len && (h.path[0] == 0 || h.path[0] == '/')
+}
+// The text of such a copy, unsaved, and the document it belongs to. The copy
+// stays until drop. DAMAGED when it is not what was written.
+fn bring_back(q: *const Left, c: *Copy, d: *doc.Document, t: *TextState) -> i64 {
+    let dir = folder()
+    if dir < 0 { return -dir }
+    defer { let _ = disk.shut(dir) }
+    let lock = take_lock(dir,&q.name,true)
+    if lock < 0 { return -lock }
+    let e = load(dir,q,d,t)
+    if e != 0 { disk.shut(lock); return e }
+    c.lock = lock
+    c.name = q.name
+    return 0
+}
+fn new_text(n: i64) -> *u8 {
+    if n < 1 || n > STORE_LIMIT+1 { return null }
+    return heap_alloc(n)
+}
+fn load(dir: i64, q: *const Left, d: *doc.Document, t: *TextState) -> i64 {
+    var name: [48]u8
+    file_name(&q.name,".copy",&name)
+    let fd = disk.open_file(dir,&name)
+    if fd < 0 { return -fd }
+    defer { let _ = disk.shut(fd) }
+    var h: Head
+    if !read_head(fd,&h) { return disk.DAMAGED }
+    let at = new_text(h.len+1)
+    if at == null { return disk.NO_MEMORY }
+    defer heap_free(at)
+    var n = 0
+    while n < h.len {
+        let r = @syscall(17,fd,at+n,h.len-n,sizeof(Head)+n)
+        if r <= 0 { break }
+        n += r
+    }
+    if n != h.len || codec.mark_of(at[..n]) != h.sum { return disk.DAMAGED }
+    if !text_load(t,at[..n]) { return disk.NO_MEMORY }
+    // It is not what the file has.
+    t.saved = -1
+    *d = doc.Document { path:h.path,known:h.known,mark:h.mark,form:h.form,lines:codec.line_ends(at[..n]),wrong:-1 }
+    if d.path[0] != 0 {
+        if doc.behind(&d.path,&d.real) != 0 { d.real = d.path }
+        d.locked = @syscall(269,disk.HERE,&d.real,2) == -disk.DENIED
+    }
+    return 0
+}

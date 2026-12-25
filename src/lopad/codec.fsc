@@ -1,0 +1,270 @@
+// Bytes of a file as text in UTF-8, and back. What a file has comes back the
+// same as long as nobody changes it. No files and no window.
+import std.mem
+import lopix.ui.text_store
+
+// Windows is code page 1252, which has all of Latin-1.
+enum Encoding { Utf8, Utf16Little, Utf16Big, Windows }
+enum Lines { None, Linux, Windows, OldMac, Mixed }
+// Mark: the file begins with a byte order mark.
+struct Form { encoding: Encoding, mark: bool }
+// Memory for heap_free, null when there is none.
+struct Bytes { at: *u8, len: i64 }
+
+const ROOM = 3*STORE_LIMIT+16
+fn new_bytes(n: i64) -> *u8 {
+    if n < 1 || n > ROOM { return null }
+    return heap_alloc(n)
+}
+fn free_bytes(b: *Bytes) {
+    if b.at != null { heap_free(b.at) }
+    *b = Bytes {}
+}
+
+// ---- What it is ----
+
+// The length of the letter at i, 0 when this is no UTF-8.
+fn letter(s: []const u8, i: i64) -> i64 {
+    let a = s[i]
+    if a < 0x80 { return 1 }
+    var n = 0
+    var least = 0x80u8
+    var most = 0xbfu8
+    if a >= 0xc2 && a < 0xe0 { n = 2 }
+    else if a >= 0xe0 && a < 0xf0 { n = 3; if a == 0xe0 { least = 0xa0 }; if a == 0xed { most = 0x9f } }
+    else if a >= 0xf0 && a < 0xf5 { n = 4; if a == 0xf0 { least = 0x90 }; if a == 0xf4 { most = 0x8f } }
+    if n == 0 || i+n > s.len || s[i+1] < least || s[i+1] > most { return 0 }
+    for k in 2..n { if (s[i+k] & 0xc0) != 0x80 { return 0 } }
+    return n
+}
+// False when this is no text: music, a picture, a program.
+fn detect(s: []const u8, out: *Form) -> bool {
+    *out = Form {}
+    if s.len >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { out.mark = true }
+    else if s.len >= 2 && s.len%2 == 0 && s[0] == 0xff && s[1] == 0xfe { *out = Form { encoding:Encoding.Utf16Little,mark:true }; return wide(s,out.encoding) }
+    else if s.len >= 2 && s.len%2 == 0 && s[0] == 0xfe && s[1] == 0xff { *out = Form { encoding:Encoding.Utf16Big,mark:true }; return wide(s,out.encoding) }
+    // Two kinds of zeros: in every other byte of UTF-16, and in what is no text.
+    var zeros: [2]i64
+    var controls = 0
+    var good = 0
+    var bad = 0
+    var i = 0
+    while i < s.len {
+        let b = s[i]
+        if b < 32 {
+            if b == 0 { zeros[i%2] += 1 }
+            else if b != 9 && b != 10 && b != 12 && b != 13 && b != 27 { controls += 1 }
+        }
+        if b < 0x80 { i += 1; continue }
+        let n = letter(s,i)
+        if n == 0 { bad += 1; i += 1 } else { good += 1; i += n }
+    }
+    if zeros[0]+zeros[1] > 0 {
+        if s.len%2 != 0 || out.mark { return false }
+        if zeros[0] == 0 && zeros[1]*4 > s.len { out.encoding = Encoding.Utf16Little; return wide(s,out.encoding) }
+        if zeros[1] == 0 && zeros[0]*4 > s.len { out.encoding = Encoding.Utf16Big; return wide(s,out.encoding) }
+        return false
+    }
+    if controls*20 > s.len { return false }
+    // A few broken letters stay as they are in a text that otherwise is UTF-8.
+    if bad > good && !out.mark { out.encoding = Encoding.Windows; return bad*2 <= s.len }
+    return true
+}
+fn unit(s: []const u8, i: i64, big: bool) -> u32 {
+    if big { return (s[i] as u32) << 8 | s[i+1] as u32 }
+    return (s[i+1] as u32) << 8 | s[i] as u32
+}
+// Whether this is UTF-16 without zeros and halves of letters.
+fn wide(s: []const u8, e: Encoding) -> bool {
+    let big = e == Encoding.Utf16Big
+    var i = 0
+    while i < s.len {
+        let u = unit(s,i,big)
+        i += 2
+        if u == 0 || (u >= 0xdc00 && u < 0xe000) { return false }
+        if u >= 0xd800 && u < 0xdc00 {
+            if i >= s.len { return false }
+            let low = unit(s,i,big)
+            if low < 0xdc00 || low > 0xdfff { return false }
+            i += 2
+        }
+    }
+    return true
+}
+fn line_ends(s: []const u8) -> Lines {
+    var kinds: [3]i64
+    for i, b in s {
+        if b == 10 { if i > 0 && s[i-1] == 13 { kinds[1] += 1 } else { kinds[0] += 1 } }
+        else if b == 13 && !(i+1 < s.len && s[i+1] == 10) { kinds[2] += 1 }
+    }
+    if kinds[0]+kinds[1]+kinds[2] == 0 { return Lines.None }
+    if kinds[1]+kinds[2] == 0 { return Lines.Linux }
+    if kinds[0]+kinds[2] == 0 { return Lines.Windows }
+    if kinds[0]+kinds[1] == 0 { return Lines.OldMac }
+    return Lines.Mixed
+}
+
+// ---- Letters ----
+
+// 0x80 to 0x9f of code page 1252. The five that it does not have keep their number.
+const UPPER: [32]u32 = [0x20ac,0x81,0x201a,0x192,0x201e,0x2026,0x2020,0x2021,0x2c6,0x2030,0x160,0x2039,0x152,0x8d,0x17d,0x8f,
+    0x90,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x2dc,0x2122,0x161,0x203a,0x153,0x9d,0x17e,0x178]
+fn put(out: *u8, c: u32) -> i64 {
+    if c < 0x80 { out[0] = c as u8; return 1 }
+    if c < 0x800 { out[0] = (0xc0 | c >> 6) as u8; out[1] = (0x80 | (c & 63)) as u8; return 2 }
+    if c < 0x10000 { out[0] = (0xe0 | c >> 12) as u8; out[1] = (0x80 | (c >> 6 & 63)) as u8; out[2] = (0x80 | (c & 63)) as u8; return 3 }
+    out[0] = (0xf0 | c >> 18) as u8
+    out[1] = (0x80 | (c >> 12 & 63)) as u8
+    out[2] = (0x80 | (c >> 6 & 63)) as u8
+    out[3] = (0x80 | (c & 63)) as u8
+    return 4
+}
+// A whole letter of n bytes.
+fn number(s: []const u8, i: i64, n: i64) -> u32 {
+    if n == 1 { return s[i] as u32 }
+    if n == 2 { return (s[i] as u32 & 31) << 6 | s[i+1] as u32 & 63 }
+    if n == 3 { return (s[i] as u32 & 15) << 12 | (s[i+1] as u32 & 63) << 6 | s[i+2] as u32 & 63 }
+    return (s[i] as u32 & 7) << 18 | (s[i+1] as u32 & 63) << 12 | (s[i+2] as u32 & 63) << 6 | s[i+3] as u32 & 63
+}
+
+// ---- There and back ----
+
+// The text without the mark. At is null without memory.
+fn decode(s: []const u8, f: Form) -> Bytes {
+    var out = new_bytes(max_room(s.len,f.encoding))
+    if out == null { return Bytes {} }
+    var from = 0
+    var n = 0
+    match f.encoding {
+        Encoding.Utf8 => {
+            if f.mark { from = 3 }
+            n = s.len-from
+            mem_copy_bytes(out,s.ptr+from,n)
+        }
+        Encoding.Windows => {
+            for b in s {
+                var c = b as u32
+                if b >= 0x80 && b < 0xa0 { c = UPPER[b as i64-0x80] }
+                n += put(out+n,c)
+            }
+        }
+        _ => {
+            let big = f.encoding == Encoding.Utf16Big
+            if f.mark { from = 2 }
+            while from+1 < s.len {
+                var c = unit(s,from,big)
+                from += 2
+                if c >= 0xd800 && c < 0xdc00 && from+1 < s.len { c = 0x10000+((c-0xd800) << 10)+(unit(s,from,big)-0xdc00); from += 2 }
+                n += put(out+n,c)
+            }
+        }
+    }
+    return Bytes { at:out,len:n }
+}
+fn max_room(n: i64, e: Encoding) -> i64 {
+    if n > STORE_LIMIT { return 0 }
+    if e == Encoding.Utf8 { return n+4 }
+    return 3*n+4
+}
+// The bytes for a file. When the encoding does not have a letter, at is null
+// and wrong its place in the text. Without memory wrong is -1.
+fn encode(s: []const u8, f: Form, wrong: *i64) -> Bytes {
+    *wrong = -1
+    var room = s.len+4
+    let big = f.encoding == Encoding.Utf16Big
+    let both = big || f.encoding == Encoding.Utf16Little
+    if both { room = 2*s.len+4 }
+    let out = new_bytes(room)
+    if out == null { return Bytes {} }
+    var n = 0
+    if f.mark {
+        match f.encoding {
+            Encoding.Utf8 => { mem_copy_bytes(out,"\xef\xbb\xbf",3); n = 3 }
+            Encoding.Utf16Little => { out[0] = 0xff; out[1] = 0xfe; n = 2 }
+            Encoding.Utf16Big => { out[0] = 0xfe; out[1] = 0xff; n = 2 }
+            _ => {}
+        }
+    }
+    if f.encoding == Encoding.Utf8 {
+        mem_copy_bytes(out+n,s.ptr,s.len)
+        return Bytes { at:out,len:n+s.len }
+    }
+    var i = 0
+    while i < s.len {
+        let k = letter(s,i)
+        if k == 0 { heap_free(out); *wrong = i; return Bytes {} }
+        var c = number(s,i,k)
+        if both {
+            if c >= 0x10000 {
+                c -= 0x10000
+                put_unit(out+n,0xd800 | c >> 10,big)
+                n += 2
+                c = 0xdc00 | c & 0x3ff
+            }
+            put_unit(out+n,c,big)
+            n += 2
+        } else {
+            let b = in_windows(c)
+            if b < 0 { heap_free(out); *wrong = i; return Bytes {} }
+            out[n] = b as u8
+            n += 1
+        }
+        i += k
+    }
+    return Bytes { at:out,len:n }
+}
+fn put_unit(out: *u8, u: u32, big: bool) {
+    if big { out[0] = (u >> 8) as u8; out[1] = u as u8 } else { out[0] = u as u8; out[1] = (u >> 8) as u8 }
+}
+fn in_windows(c: u32) -> i64 {
+    if c < 0x80 || (c >= 0xa0 && c < 0x100) { return c as i64 }
+    for i, u in UPPER { if u == c { return 0x80+i } }
+    return -1
+}
+// The same text with other line ends. Mixed and None change nothing.
+fn with_lines(s: []const u8, to: Lines) -> Bytes {
+    if s.len > STORE_LIMIT { return Bytes {} }
+    let out = new_bytes(2*s.len+1)
+    if out == null { return Bytes {} }
+    var n = 0
+    var i = 0
+    while i < s.len {
+        let b = s[i]
+        i += 1
+        if (b != 10 && b != 13) || to == Lines.Mixed || to == Lines.None { out[n] = b; n += 1; continue }
+        if b == 13 && i < s.len && s[i] == 10 { i += 1 }
+        if to != Lines.Linux { out[n] = 13; n += 1 }
+        if to != Lines.OldMac { out[n] = 10; n += 1 }
+    }
+    return Bytes { at:out,len:n }
+}
+fn encoding_name(f: Form) -> *const u8 {
+    match f.encoding {
+        Encoding.Utf8 => { if f.mark { return "UTF-8 with mark" }; return "UTF-8" }
+        Encoding.Utf16Little => { return "UTF-16 LE" }
+        Encoding.Utf16Big => { return "UTF-16 BE" }
+        Encoding.Windows => { return "Windows-1252" }
+    }
+}
+fn lines_name(l: Lines) -> *const u8 {
+    match l {
+        Lines.Windows => { return "Windows line endings" }
+        Lines.OldMac => { return "Old Mac line endings" }
+        Lines.Mixed => { return "Mixed line endings" }
+        _ => { return "Linux line endings" }
+    }
+}
+// Two files with the same number are the same for all that matters here.
+fn mark_of(s: []const u8) -> u64 {
+    var h = 0x9e3779b97f4a7c15u64 ^ s.len as u64
+    var i = 0
+    while i+8 <= s.len {
+        var v: u64
+        mem_copy_bytes((&v) as *u8,s.ptr+i,8)
+        h = (h ^ v)*0xff51afd7ed558ccd
+        h ^= h >> 32
+        i += 8
+    }
+    while i < s.len { h = (h ^ s[i] as u64)*0x100000001b3; h ^= h >> 29; i += 1 }
+    return h
+}

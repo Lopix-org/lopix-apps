@@ -4,9 +4,9 @@ import std.io
 import std.mem
 import std.os
 import std.sync
-import explorer.disk as disk
+import shared.disk as disk
 import explorer.listing as list
-import explorer.names as names
+import shared.names as names
 import explorer.search as search
 import explorer.trash as trash
 import explorer.watch as watch

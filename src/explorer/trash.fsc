@@ -5,8 +5,8 @@ import std.env
 import std.math
 import std.mem
 import std.os
-import explorer.disk as disk
-import explorer.names as names
+import shared.disk as disk
+import shared.names as names
 import shared.text as txt
 
 extern "libc.so.6" fn time(out: *i64) -> i64

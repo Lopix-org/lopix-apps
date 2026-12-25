@@ -29,6 +29,10 @@ const MOUNTED = 1006
 const NO_MEMORY = 12
 const BAD_NAME = 1007
 const BAD_TRASH = 1008
+const TOO_LARGE = 1009
+const NOT_TEXT = 1010
+const UNFIT = 1011
+const DAMAGED = 1012
 
 enum Kind: u8 { Other, File, Folder, Link }
 // Times are nanoseconds since 1970. Mounted: another drive begins here.
@@ -48,9 +52,14 @@ struct FsInfo { kind: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, res
 fn nanos(t: Stamp) -> i64 { return t.sec*1000000000+t.nsec as i64 }
 // Name in the folder dir. Follow says what a link leads to. An empty name is dir itself.
 fn look(dir: i64, name: *const u8, follow: bool, out: *Info) -> i64 {
-    var s: Statx
     var flags = 0x1000
     if !follow { flags |= 0x100 }
+    return look_with(dir,name,flags,out)
+}
+// An open file.
+fn look_at(fd: i64, out: *Info) -> i64 { return look_with(fd,"",0x1000,out) }
+fn look_with(dir: i64, name: *const u8, flags: i64, out: *Info) -> i64 {
+    var s: Statx
     let r = @syscall(332,dir,name,flags,0x1fff,&s)
     *out = Info {}
     if r < 0 { return r }
@@ -156,6 +165,30 @@ fn chance() -> u64 {
     var n: u64
     @syscall(318,&n,8,0)
     return n
+}
+
+// ---- Rights ----
+
+// Rights, access lists and notes of the user from file a to file b. With owner
+// also whose it is, where that is allowed.
+fn copy_rights(a: i64, b: i64, s: *const Info, owner: bool) {
+    var list: [4096]u8
+    let n = @syscall(196,a,&list,4096)
+    var i = 0
+    while i < n {
+        let key = (&list) as *u8+i
+        let k = str_len(key)
+        i += k+1
+        let ours = k > 5 && mem_cmp_bytes(key,"user.",5) == 0
+        if !ours && !str_equal(key,"system.posix_acl_access") && !str_equal(key,"system.posix_acl_default") { continue }
+        var value: [4096]u8
+        let size = @syscall(193,a,key,&value,4096)
+        if size >= 0 { @syscall(190,b,key,&value,size,0) }
+    }
+    var mode = s.mode & 0x1ff
+    // Programs that run as their owner keep that only when the owner is the same.
+    if owner && set_owner(b,s.uid,s.gid) == 0 { mode = s.mode }
+    set_mode(b,mode)
 }
 
 // ---- Names in a folder ----

@@ -4,8 +4,8 @@ import std.math
 import std.mem
 import std.os
 import std.sync
-import explorer.disk as disk
-import explorer.names as names
+import shared.disk as disk
+import shared.names as names
 import explorer.trash as trash
 import shared.bag
 
@@ -716,23 +716,7 @@ fn copy_span(w: *Worker, a: i64, b: i64, from: i64, to: i64) -> i64 {
 }
 // Rights, times and what programs keep beside a file. Some drives have none of it.
 fn copy_extras(a: i64, b: i64, s: *const disk.Info, moving: bool) {
-    var list: [4096]u8
-    let n = @syscall(196,a,&list,4096)
-    var i = 0
-    while i < n {
-        let key = (&list) as *u8+i
-        let k = str_len(key)
-        i += k+1
-        let ours = k > 5 && mem_cmp_bytes(key,"user.",5) == 0
-        if !ours && !same_text(key,"system.posix_acl_access") && !same_text(key,"system.posix_acl_default") { continue }
-        var value: [4096]u8
-        let size = @syscall(193,a,key,&value,4096)
-        if size >= 0 { @syscall(190,b,key,&value,size,0) }
-    }
-    var mode = s.mode & 0x1ff
-    // Programs that run as their owner keep that only when the owner is the same.
-    if moving && disk.set_owner(b,s.uid,s.gid) == 0 { mode = s.mode }
-    disk.set_mode(b,mode)
+    disk.copy_rights(a,b,s,moving)
     disk.set_times(b,null,s.read,s.changed)
 }
 

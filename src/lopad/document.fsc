@@ -1,0 +1,328 @@
+// The file of a text: opening, saving, and whether another program changed it.
+// No window. Results are 0 or one of the numbers in shared.disk.
+//
+// Saving writes a new file beside the old one and puts it in its place when it
+// is complete and on the disk, so a power cut leaves the old or the new file.
+// Where that would change more than the text, it writes into the old file: when
+// the file has a second name, belongs to somebody else, or its folder takes no
+// new files. Then the caller has a copy, see lopad.rescue.
+import std.math
+import std.mem
+import std.os
+import lopad.codec as codec
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import shared.disk as disk
+import shared.names as names
+
+const PATH = 4096
+struct Document {
+    // As it was asked for, and the file behind all links. Empty: never saved.
+    path: [PATH]u8, real: [PATH]u8,
+    // What the file was when it was read or written last.
+    known: disk.Info, mark: u64,
+    form: codec.Form, lines: codec.Lines,
+    // It cannot be written.
+    locked: bool,
+    // The letter that the encoding does not have, after UNFIT.
+    wrong: i64,
+}
+// Tests: another program writes just before the new file goes to its place, and
+// a drive that breaks while the old file is written.
+var before_rename: fn()
+var break_after: i64 = -1
+
+fn has_file(d: *const Document) -> bool { return d.path[0] != 0 }
+fn set_path(out: *u8, path: *const u8) -> bool {
+    let n = str_len(path)
+    if n == 0 || n >= PATH || path[0] != '/' { return false }
+    mem_copy_bytes(out,path,n+1)
+    return true
+}
+// The file behind links. A link to a file that is not there yet counts, too.
+fn behind(path: *const u8, out: *u8) -> i64 {
+    var now: [PATH]u8
+    if !set_path(&now,path) { return disk.BAD_NAME }
+    for i in 0..40 {
+        var s: disk.Info
+        let r = disk.look(disk.HERE,&now,false,&s)
+        if (r < 0 && r != -disk.NOT_THERE) || s.kind != disk.Kind.Link { set_path(out,&now); if r < 0 && r != -disk.NOT_THERE { return -r }; return 0 }
+        var to: [PATH]u8
+        let n = disk.read_link(disk.HERE,&now,to[..])
+        if n < 0 { return -n }
+        if to[0] == '/' { set_path(&now,&to); continue }
+        var folder: names.Path
+        var name: [256]u8
+        if !names.split(now[..str_len(&now)],&folder,&name) { return disk.BAD_NAME }
+        names.path_down(&folder,to[..n])
+        if folder.cut { return disk.NAME_TOO_LONG }
+        set_path(&now,&folder.text)
+    }
+    return disk.LOOP
+}
+
+// ---- Reading ----
+
+fn new_file_room(n: i64) -> *u8 {
+    if n < 1 || n > STORE_LIMIT+1 { return null }
+    return heap_alloc(n)
+}
+// All bytes of an open file, and what it was while it was read.
+fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
+    *out = codec.Bytes {}
+    for round in 0..4 {
+        let e = disk.look_at(fd,s)
+        if e < 0 { return -e }
+        if s.kind == disk.Kind.Folder { return 21 }
+        if s.kind != disk.Kind.File { return disk.SPECIAL }
+        if s.size > STORE_LIMIT { return disk.TOO_LARGE }
+        // Files of /proc say zero and have something.
+        let room = max_i64(65536,s.size+1)
+        let at = new_file_room(min_i64(room,STORE_LIMIT+1))
+        if at == null { return disk.NO_MEMORY }
+        var n = 0
+        var r = 0
+        while n < min_i64(room,STORE_LIMIT+1) {
+            r = @syscall(17,fd,at+n,min_i64(room,STORE_LIMIT+1)-n,n)
+            if r == -4 { continue }
+            if r <= 0 { break }
+            n += r
+        }
+        var after: disk.Info
+        if r < 0 { heap_free(at); return -r }
+        // Somebody writes it at this moment. Then once more.
+        if disk.look_at(fd,&after) == 0 && s.size > 0 && (after.changed != s.changed || after.size != s.size || n != s.size) && round < 3 {
+            heap_free(at)
+            os_sleep_ms(20)
+            continue
+        }
+        *s = after
+        if n > STORE_LIMIT { heap_free(at); return disk.TOO_LARGE }
+        out.at = at
+        out.len = n
+        return 0
+    }
+    return disk.CHANGED
+}
+// Loads the file into the text. After an error the text and d are as before.
+fn open(d: *Document, t: *TextState, path: *const u8) -> i64 {
+    var next = Document { wrong:-1 }
+    if !set_path(&next.path,path) { return disk.BAD_NAME }
+    var e = behind(path,&next.real)
+    if e != 0 { return e }
+    // This does not follow links, so it is the file that we found.
+    let fd = disk.open_file(disk.HERE,&next.real)
+    if fd < 0 { return -fd }
+    var raw: codec.Bytes
+    e = read_all(fd,&raw,&next.known)
+    disk.shut(fd)
+    if e != 0 { return e }
+    e = take(&next,t,raw.at[..raw.len])
+    codec.free_bytes(&raw)
+    if e != 0 { return e }
+    next.locked = @syscall(269,disk.HERE,&next.real,2) != 0
+    *d = next
+    return 0
+}
+fn take(d: *Document, t: *TextState, raw: []const u8) -> i64 {
+    if !codec.detect(raw,&d.form) { return disk.NOT_TEXT }
+    d.mark = codec.mark_of(raw)
+    var text = codec.decode(raw,d.form)
+    if text.at == null { return disk.NO_MEMORY }
+    d.lines = codec.line_ends(text.at[..text.len])
+    var e = 0
+    if text.len > STORE_LIMIT { e = disk.TOO_LARGE }
+    else if !text_load(t,text.at[..text.len]) { e = disk.NO_MEMORY }
+    codec.free_bytes(&text)
+    return e
+}
+
+// ---- What another program did ----
+
+enum News { Same, Changed, Gone }
+fn news(d: *Document) -> News {
+    if !has_file(d) { return News.Same }
+    var s: disk.Info
+    let r = disk.look(disk.HERE,&d.path,true,&s)
+    if r == -disk.NOT_THERE || r == -disk.NO_FOLDER { if d.known.ino == 0 { return News.Same }; return News.Gone }
+    if r < 0 { return News.Same }
+    if disk.same_file(&s,&d.known) && s.size == d.known.size && s.changed == d.known.changed { return News.Same }
+    if s.kind != disk.Kind.File { return News.Changed }
+    // Another time, or another file with the same contents, is no news.
+    var real: [PATH]u8
+    if behind(&d.path,&real) != 0 { return News.Changed }
+    let fd = disk.open_file(disk.HERE,&real)
+    if fd < 0 { return News.Changed }
+    var raw: codec.Bytes
+    let e = read_all(fd,&raw,&s)
+    disk.shut(fd)
+    if e != 0 { return News.Changed }
+    let same = codec.mark_of(raw.at[..raw.len]) == d.mark
+    codec.free_bytes(&raw)
+    if !same { return News.Changed }
+    d.known = s
+    return News.Same
+}
+
+// ---- Saving ----
+
+// The whole text, for codec.free_bytes.
+fn whole(t: *const TextState) -> codec.Bytes {
+    let n = text_size(t)
+    let at = codec.new_bytes(n+1)
+    if at == null { return codec.Bytes {} }
+    text_read(t,0,n,at)
+    return codec.Bytes { at:at,len:n }
+}
+// Saves where it came from. CHANGED when another program wrote there meanwhile,
+// unless the person chose to put this text over it.
+fn save(d: *Document, t: *TextState, over: bool) -> i64 {
+    if !has_file(d) { return disk.BAD_NAME }
+    if !over && news(d) == News.Changed { return disk.CHANGED }
+    return write(d,t,&d.path,true,over)
+}
+// Saves under another name, which is the one of the document from then on. A file
+// that is there is THERE, unless the person chose to replace it. It keeps its rights.
+fn save_as(d: *Document, t: *TextState, path: *const u8, replace: bool) -> i64 { return write(d,t,path,replace,true) }
+
+fn write(d: *Document, t: *TextState, path: *const u8, replace: bool, over: bool) -> i64 {
+    var next = *d
+    next.wrong = -1
+    d.wrong = -1
+    if !set_path(&next.path,path) { return disk.BAD_NAME }
+    let e = behind(&next.path,&next.real)
+    if e != 0 { return e }
+    var text = whole(t)
+    if text.at == null { return disk.NO_MEMORY }
+    next.lines = codec.line_ends(text.at[..text.len])
+    var raw = codec.encode(text.at[..text.len],d.form,&d.wrong)
+    codec.free_bytes(&text)
+    if raw.at == null {
+        if d.wrong >= 0 { return disk.UNFIT }
+        return disk.NO_MEMORY
+    }
+    let r = put(&next,raw.at[..raw.len],replace,over)
+    next.mark = codec.mark_of(raw.at[..raw.len])
+    codec.free_bytes(&raw)
+    if r != 0 { return r }
+    next.locked = false
+    *d = next
+    text_saved(t)
+    return 0
+}
+fn put(d: *Document, s: []const u8, replace: bool, over: bool) -> i64 {
+    var folder: names.Path
+    var name: [256]u8
+    if !names.split((&d.real)[..str_len(&d.real)],&folder,&name) { return disk.BAD_NAME }
+    let dir = disk.open_folder(disk.HERE,&folder.text,true)
+    if dir < 0 { return -dir }
+    defer { let _ = disk.shut(dir) }
+    // No link any more, and nobody can put one there: this does not follow.
+    var now: disk.Info
+    let r = disk.look(dir,&name,false,&now)
+    if r == -disk.NOT_THERE { return put_new(d,dir,&name,s) }
+    if r < 0 { return -r }
+    if !replace { return disk.THERE }
+    if now.kind == disk.Kind.Folder { return 21 }
+    if now.kind != disk.Kind.File { return disk.SPECIAL }
+    // Whether it may be written at all. Also says "read only" and "a running program".
+    let old = @syscall(257,dir,&name,0xa0002,0)
+    if old < 0 { return -old }
+    defer { let _ = disk.shut(old) }
+    var e = disk.look_at(old,&now)
+    if e < 0 { return -e }
+    let mine = now.uid as i64 == @syscall(107)
+    if now.links == 1 && mine {
+        e = put_beside(d,dir,&name,s,old,&now,over)
+        // The folder takes no new file, or this drive cannot do it.
+        if e != disk.DENIED && e != disk.NOT_ALLOWED && e != disk.READ_ONLY { return e }
+    }
+    return put_into(d,s,old,&now)
+}
+fn write_all(fd: i64, s: []const u8) -> i64 {
+    var n = 0
+    while n < s.len {
+        let r = @syscall(18,fd,s.ptr+n,min_i64(s.len-n,1 << 26),n)
+        if r == -4 { continue }
+        if r < 0 { return -r }
+        if r == 0 { return disk.FULL }
+        n += r
+    }
+    return 0
+}
+fn hidden(out: *u8) {
+    let digits = "0123456789abcdef"
+    mem_copy_bytes(out,".lopad-",7)
+    var n = disk.chance()
+    for i in 0..16 { out[7+i] = digits[(n & 15) as i64]; n >>= 4 }
+    out[23] = 0
+}
+fn put_new(d: *Document, dir: i64, name: *const u8, s: []const u8) -> i64 {
+    var other: [32]u8
+    hidden(&other)
+    let fd = disk.new_file(dir,&other,0x1b6)
+    if fd < 0 { return -fd }
+    var e = write_all(fd,s)
+    if e == 0 { e = -disk.settle_file(fd) }
+    if e == 0 { e = -disk.rename_new(dir,&other,dir,name,false) }
+    if e != 0 { disk.remove(dir,&other,false); disk.shut(fd); return e }
+    disk.settle_file(dir)
+    disk.look_at(fd,&d.known)
+    disk.shut(fd)
+    return 0
+}
+fn put_beside(d: *Document, dir: i64, name: *const u8, s: []const u8, old: i64, was: *const disk.Info, over: bool) -> i64 {
+    var other: [32]u8
+    hidden(&other)
+    let fd = disk.new_file(dir,&other,0x180)
+    if fd < 0 { return -fd }
+    var e = write_all(fd,s)
+    if e == 0 {
+        // Its group, too. When that is not ours to give, the old file has to stay.
+        if disk.set_owner(fd,was.uid,was.gid) != 0 { e = disk.NOT_ALLOWED } else { disk.copy_rights(old,fd,was,true) }
+    }
+    if e == 0 { e = -disk.settle_file(fd) }
+    if e == 0 && before_rename != null { before_rename() }
+    var now: disk.Info
+    if e == 0 && !over {
+        let r = disk.look(dir,name,false,&now)
+        if r < 0 || !disk.same_file(&now,was) || now.changed != was.changed || now.size != was.size { e = disk.CHANGED }
+    }
+    if e == 0 { e = -disk.rename_over(dir,&other,dir,name) }
+    if e != 0 { disk.remove(dir,&other,false); disk.shut(fd); return e }
+    disk.settle_file(dir)
+    disk.look_at(fd,&d.known)
+    disk.shut(fd)
+    return 0
+}
+// Into the old file. It gets all the room it needs first. When the drive fails
+// in the middle, the old contents go back.
+fn put_into(d: *Document, s: []const u8, fd: i64, was: *const disk.Info) -> i64 {
+    var old: codec.Bytes
+    var s2: disk.Info
+    var e = read_all(fd,&old,&s2)
+    if e != 0 { return e }
+    if s.len > was.size {
+        // Room beyond the end, the size stays as it is.
+        let r = @syscall(285,fd,1,was.size,s.len-was.size)
+        if r < 0 && r != -95 { e = -r }
+    }
+    if e == 0 {
+        var part = s
+        if break_after >= 0 { part = s[..min_i64(break_after,s.len)] }
+        e = write_all(fd,part)
+        if e == 0 && break_after >= 0 { e = 5 }
+        if e == 0 { e = -@syscall(77,fd,s.len) }
+        if e == 0 { e = -disk.settle_file(fd) }
+        if e != 0 {
+            let _ = write_all(fd,old.at[..old.len])
+            @syscall(77,fd,old.len)
+            disk.settle_file(fd)
+        }
+    }
+    // Gives back what was set aside and not used.
+    if e != 0 { @syscall(77,fd,old.len) }
+    codec.free_bytes(&old)
+    disk.look_at(fd,&d.known)
+    return e
+}

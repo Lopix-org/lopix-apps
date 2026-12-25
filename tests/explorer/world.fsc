@@ -6,8 +6,8 @@ import std.math
 import std.mem
 import std.os
 import std.sync
-import explorer.disk as disk
-import explorer.names as names
+import shared.disk as disk
+import shared.names as names
 import explorer.trash as trash
 import explorer.work as work
 import help.check as t

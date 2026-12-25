@@ -6,7 +6,7 @@ import std.math
 import std.mem
 import std.os
 import std.sync
-import explorer.disk as disk
+import shared.disk as disk
 import explorer.work as work
 import help.check as t
 import explorer.world as w
