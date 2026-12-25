@@ -35,11 +35,14 @@ speed/larp speed/explorer: speed/%: $(BUILD)/tests/%/speed
 	$(ISOLATE) $(DRIVES) --bind $(abspath build/speed-$*) /work --bind $(abspath build/speed-$*/2) /work2 --chdir /tmp/home \
 		--ro-bind $(abspath tests) /tests /usr/bin/timeout 120 /suite/tests/$*/speed
 
-# The window of Larp without a display, in both themes and at two sizes.
+# The windows without a display, in both themes and at two sizes. WINDOWS=larp for one.
 LOOKS := 100-dark 100-light 200-dark
-.PHONY: pictures $(LOOKS:%=pictures/%)
-pictures: $(LOOKS:%=pictures/%)
-$(LOOKS:%=pictures/%): pictures/%: $(BUILD)/tests/larp/window
+WINDOWS ?= larp explorer
+PICTURES := $(foreach w,$(WINDOWS),$(LOOKS:%=pictures/$(w)/%))
+.PHONY: pictures $(PICTURES)
+pictures: $(PICTURES)
+$(foreach w,$(WINDOWS),$(eval $(LOOKS:%=pictures/$(w)/%): $(BUILD)/tests/$(w)/window))
+$(PICTURES): pictures/%:
 	mkdir -p build/pictures/$*
-	$(ISOLATE) --bind $(abspath build/pictures/$*) /work --ro-bind $(abspath tests) /tests --chdir /tmp/home \
-		/usr/bin/timeout 60 /suite/tests/larp/window /work $(subst -, ,$*)
+	$(ISOLATE) $(DRIVES) --bind $(abspath build/pictures/$*) /work --ro-bind $(abspath tests) /tests --chdir /tmp/home \
+		/usr/bin/timeout 60 /suite/tests/$(*D)/window /work $(subst -, ,$(*F))

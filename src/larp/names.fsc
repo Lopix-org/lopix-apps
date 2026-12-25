@@ -88,26 +88,6 @@ fn quoted(paths: []const *const u8, out: *txt.Text) -> bool {
 
 // ---- Questions ----
 
-const SHOWN_LINES = 8
-const SHOWN_LETTERS = 72
-// The first lines of a text that is about to be pasted.
-fn sample(s: []const u8, out: *txt.Text) {
-    var i = 0
-    var lines = 0
-    while i < s.len {
-        var end = i
-        while end < s.len && s[end] != 10 && s[end] != 13 { end += 1 }
-        if lines > 0 { txt.add(out,"\n") }
-        if lines == SHOWN_LINES { txt.add(out,"…"); return }
-        var most = end
-        if most-i > SHOWN_LETTERS { most = i+SHOWN_LETTERS; while most > i && (s[most] & 0xc0) == 0x80 { most -= 1 } }
-        add_clean(out,s[i..most])
-        if most < end { txt.add(out,"…") }
-        lines += 1
-        if end+1 < s.len && s[end] == 13 && s[end+1] == 10 { end += 1 }
-        i = end+1
-    }
-}
 // Lines of a text, also the last one without an end.
 fn count_lines(s: []const u8) -> i64 {
     var n = 0

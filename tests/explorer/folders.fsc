@@ -38,7 +38,7 @@ fn listing() {
     list.arrange(&l,list.Order.Size,true,false)
     t.check(str_equal(list.row(&l,3).name,"file10.txt"),"by size")
     list.arrange(&l,list.Order.Kind,false,false)
-    order("box link Zoo broken zebra y\xc3\xa4rger.c file1.txt File2.txt file10.txt","by kind")
+    order("box link Zoo zebra broken file1.txt File2.txt file10.txt y\xc3\xa4rger.c","by kind")
     let n = list.row_of(&l,"link")
     t.check(n == 1 && list.row(&l,n).folder && list.row(&l,n).kind == disk.Kind.Link && list.row(&l,list.row_of(&l,"broken")).broken,"links")
     // Another time: the places of the rows of before.
@@ -147,7 +147,7 @@ fn foreign_trash() {
     t.check(l.count == 6,"all drives, also bad notes")
     let k = list.row_of(&l,&info.text)
     var seen = false
-    for i in 0..l.row_count { let q = list.row(&l,i); if str_equal(q.shown,"x") { seen = q.from != null && str_equal(q.from,"") && q.changed > 1700000000000000000 } }
+    for i in 0..l.row_count { let q = list.row(&l,i); if str_equal(q.shown,"x") { seen = q.from != null && str_equal(q.from,"/other") && q.changed > 1700000000000000000 } }
     t.check(k == -1 && seen,"name, place and date")
     list.close_listing(&l)
     // A link in the place of the trash.

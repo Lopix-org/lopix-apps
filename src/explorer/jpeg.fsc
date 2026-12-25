@@ -1,0 +1,514 @@
+// JPEG, only as large as a small view needs it: baseline and progressive, gray,
+// YCbCr, RGB and CMYK, turned the way the camera was held. The bytes are not
+// trusted, and it runs in a process of its own, see explorer.painter.
+import std.math
+import std.mem
+
+const NO = -1
+struct Codes { fast: [512]u16, most: [18]i64, least: [18]i64, first: [18]i64, letters: [256]u8, ok: bool }
+struct Part {
+    id: i64, h: i64, v: i64, table: i64,
+    // Blocks of the whole picture, and of a scan with this part alone.
+    across: i64, down: i64, own_across: i64, own_down: i64,
+    dots: *u8, numbers: *i16, before: i64, dc: i64, ac: i64,
+}
+struct Reader {
+    data: []const u8, at: i64, bits: u64, count: i64, ended: bool,
+    wide: i64, high: i64, many: i64, parts: [4]Part, hmax: i64, vmax: i64, across: i64, down: i64,
+    // Dots of a block side in the result: 1, 2, 4 or 8.
+    side: i64, progressive: bool, tables: [4][64]i64, dc: [4]Codes, ac: [4]Codes, every: i64,
+    adobe: i64, turn: i64, run: i64, bad: bool, waves: [64]i64,
+}
+// Dots are 0xffRRGGBB, wide*high of them.
+struct Picture { dots: *u32, wide: i64, high: i64, whole_wide: i64, whole_high: i64 }
+
+fn zigzag() -> [64]u8 {
+    return [0u8,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+}
+var order: [64]u8
+
+fn new_reader() -> *Reader { return heap_alloc_zeroed(sizeof(Reader)) as *Reader }
+const DOTS_MOST = 400000000
+fn new_dots(n: i64) -> *u8 {
+    if n < 1 || n > DOTS_MOST { return null }
+    return heap_alloc_zeroed(n)
+}
+fn two(d: []const u8, at: i64) -> i64 {
+    if at < 0 || at+2 > d.len { return 0 }
+    return (d[at] as i64) << 8 | d[at+1] as i64
+}
+fn is_jpeg(d: []const u8) -> bool { return d.len > 4 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff }
+
+// At least so many dots at the longer side, if the picture has them.
+fn read(d: []const u8, least: i64, out: *Picture) -> bool {
+    *out = Picture {}
+    if !is_jpeg(d) { return false }
+    order = zigzag()
+    let r = new_reader()
+    if r == null { return false }
+    r.data = d
+    r.at = 2
+    r.turn = 1
+    r.adobe = NO
+    let ok = walk(r,least) && put_together(r,out)
+    for i in 0..4 {
+        if r.parts[i].dots != null { heap_free(r.parts[i].dots) }
+        if r.parts[i].numbers != null { heap_free(r.parts[i].numbers as *u8) }
+    }
+    heap_free(r as *u8)
+    return ok
+}
+fn walk(r: *Reader, least: i64) -> bool {
+    let d = r.data
+    var scans = 0
+    while true {
+        while r.at < d.len && d[r.at] != 0xff { r.at += 1 }
+        while r.at < d.len && d[r.at] == 0xff { r.at += 1 }
+        // Cut off: show what has come.
+        if r.at >= d.len { break }
+        let k = d[r.at]
+        r.at += 1
+        if k == 0xd9 { break }
+        if k == 0 || k == 1 || (k >= 0xd0 && k <= 0xd8) { continue }
+        let n = two(d,r.at)
+        if n < 2 || r.at+n > d.len { break }
+        let s = d[r.at+2..r.at+n]
+        r.at += n
+        match k {
+            0xc0,0xc1,0xc2 => { if r.many != 0 || !frame(r,s,k == 0xc2,least) { return false } }
+            0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf => { return false }
+            0xc4 => { if !codes(r,s) { return false } }
+            0xdb => { if !tables(r,s) { return false } }
+            0xdd => { r.every = two(s,0) }
+            0xe1 => { let _ = held(r,s) }
+            0xee => { if s.len >= 12 && s[0] == 'A' && s[1] == 'd' && s[2] == 'o' { r.adobe = s[11] as i64 } }
+            0xda => {
+                if r.many == 0 { return false }
+                scans += 1
+                // A small file may ask for work without end.
+                if scans > 200 { break }
+                if !scan(r,s) { if scans == 1 { return false }; break }
+            }
+            _ => {}
+        }
+    }
+    return r.many > 0 && scans > 0
+}
+fn tables(r: *Reader, s: []const u8) -> bool {
+    var i = 0
+    while i < s.len {
+        let k = s[i] as i64
+        i += 1
+        let large = k >> 4
+        if large > 1 || (k & 15) > 3 || i+64*(large+1) > s.len { return false }
+        for q in 0..64 {
+            if large == 1 { r.tables[k & 15][q] = two(s,i); i += 2 } else { r.tables[k & 15][q] = s[i] as i64; i += 1 }
+        }
+    }
+    return true
+}
+fn codes(r: *Reader, s: []const u8) -> bool {
+    var i = 0
+    while i+17 <= s.len {
+        let k = s[i] as i64
+        if (k & 15) > 3 || (k >> 4) > 1 { return false }
+        var c = &r.dc[k & 15]
+        if (k >> 4) == 1 { c = &r.ac[k & 15] }
+        *c = Codes {}
+        var total = 0
+        for q in 1..17 { total += s[i+q] as i64 }
+        if total > 256 || i+17+total > s.len { return false }
+        for q in 0..total { c.letters[q] = s[i+17+q] }
+        var code = 0
+        var n = 0
+        for bits in 1..17 {
+            let many = s[i+bits] as i64
+            c.first[bits] = n
+            c.least[bits] = code
+            c.most[bits] = code+many-1
+            if many == 0 { c.most[bits] = -1 }
+            if code+many > (1 << bits) { return false }
+            if bits <= 9 {
+                for q in 0..many {
+                    let from = (code+q) << (9-bits)
+                    for x in from..from+(1 << (9-bits)) { c.fast[x] = (bits << 8 | c.letters[n+q] as i64) as u16 }
+                }
+            }
+            n += many
+            code = (code+many) << 1
+        }
+        c.ok = true
+        i += 17+total
+    }
+    return true
+}
+// How the camera was held, in the Exif part.
+fn held(r: *Reader, s: []const u8) -> bool {
+    if s.len < 14 || s[0] != 'E' || s[1] != 'x' || s[2] != 'i' || s[3] != 'f' { return false }
+    let t = s[6..s.len]
+    let small_end = t[0] == 'I'
+    let at = number(t,4,4,small_end)
+    if at < 8 || at+2 > t.len { return false }
+    let n = number(t,at,2,small_end)
+    for i in 0..n {
+        let e = at+2+12*i
+        if e+12 > t.len { return false }
+        if number(t,e,2,small_end) == 0x112 {
+            let turn = number(t,e+8,2,small_end)
+            if turn >= 1 && turn <= 8 { r.turn = turn }
+            return true
+        }
+    }
+    return false
+}
+fn number(t: []const u8, at: i64, n: i64, small_end: bool) -> i64 {
+    if at < 0 || at+n > t.len { return 0 }
+    var out = 0
+    for i in 0..n {
+        if small_end { out = out | (t[at+i] as i64) << (8*i) } else { out = out << 8 | t[at+i] as i64 }
+    }
+    return out
+}
+fn up(a: i64, b: i64) -> i64 { return (a+b-1)/b }
+fn new_numbers(blocks: i64) -> *i16 {
+    if blocks < 1 || blocks > 3200000 { return null }
+    return heap_alloc_zeroed(blocks*128) as *i16
+}
+fn frame(r: *Reader, s: []const u8, progressive: bool, least: i64) -> bool {
+    if s.len < 6 || s[0] != 8 { return false }
+    r.high = two(s,1)
+    r.wide = two(s,3)
+    let many = s[5] as i64
+    if r.high < 1 || r.wide < 1 || (many != 1 && many != 3 && many != 4) || s.len < 6+3*many { return false }
+    r.progressive = progressive
+    r.hmax = 1
+    r.vmax = 1
+    for i in 0..many {
+        let p = &r.parts[i]
+        p.id = s[6+3*i] as i64
+        p.h = s[7+3*i] as i64 >> 4
+        p.v = s[7+3*i] as i64 & 15
+        p.table = s[8+3*i] as i64 & 3
+        if p.h < 1 || p.h > 4 || p.v < 1 || p.v > 4 { return false }
+        r.hmax = max_i64(r.hmax,p.h)
+        r.vmax = max_i64(r.vmax,p.v)
+    }
+    r.side = 1
+    while r.side < 8 && max_i64(r.wide,r.high)*r.side/8 < least { r.side *= 2 }
+    r.across = up(r.wide,8*r.hmax)
+    r.down = up(r.high,8*r.vmax)
+    for i in 0..many {
+        let p = &r.parts[i]
+        p.across = r.across*p.h
+        p.down = r.down*p.v
+        p.own_across = up(up(r.wide*p.h,r.hmax),8)
+        p.own_down = up(up(r.high*p.v,r.vmax),8)
+        p.dots = new_dots(p.across*p.down*r.side*r.side)
+        if p.dots == null { return false }
+        // Nothing has come yet: gray, not black.
+        mem_set_bytes(p.dots,128,p.across*p.down*r.side*r.side)
+        if progressive { p.numbers = new_numbers(p.across*p.down); if p.numbers == null { return false } }
+    }
+    // The waves of a block, 4096 is one. Fewer dots leave out the quick ones.
+    let n = r.side
+    for x in 0..n {
+        for k in 0..n {
+            var f = cos_f64((2*x+1) as f64*k as f64*3.14159265358979/(2*n) as f64)*0.5
+            if k == 0 { f = 0.35355339059327 }
+            f = f*4096.0
+            if f >= 0.0 { r.waves[x*8+k] = (f+0.5) as i64 } else { r.waves[x*8+k] = (f-0.5) as i64 }
+        }
+    }
+    r.many = many
+    return true
+}
+
+// ---- Bits ----
+
+fn fill(r: *Reader) {
+    while r.count <= 48 {
+        var b = 0u8
+        if !r.ended {
+            if r.at >= r.data.len { r.ended = true }
+            else {
+                b = r.data[r.at]
+                if b == 0xff {
+                    if r.at+1 < r.data.len && r.data[r.at+1] == 0 { r.at += 2 } else { r.ended = true; b = 0 }
+                } else { r.at += 1 }
+            }
+        }
+        r.bits = r.bits << 8 | b as u64
+        r.count += 8
+    }
+}
+fn peek(r: *Reader, n: i64) -> i64 { return ((r.bits >> (r.count-n) as u64) & ((1 << n)-1) as u64) as i64 }
+fn bits(r: *Reader, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    if r.count < n { fill(r) }
+    let out = peek(r,n)
+    r.count -= n
+    return out
+}
+fn letter(r: *Reader, c: *const Codes) -> i64 {
+    if r.count < 16 { fill(r) }
+    let q = c.fast[peek(r,9)] as i64
+    if q != 0 { r.count -= q >> 8; return q & 255 }
+    for n in 10..17 {
+        let code = peek(r,n)
+        if code <= c.most[n] && code >= c.least[n] { r.count -= n; return c.letters[(c.first[n]+code-c.least[n]) & 255] as i64 }
+    }
+    r.bad = true
+    r.count -= 1
+    return 0
+}
+fn signed(r: *Reader, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let v = bits(r,n)
+    if v < (1 << (n-1)) { return v-(1 << n)+1 }
+    return v
+}
+
+// ---- Scans ----
+
+struct Way { from: i64, to: i64, high: i64, low: i64 }
+fn scan(r: *Reader, s: []const u8) -> bool {
+    if s.len < 1 { return false }
+    let n = s[0] as i64
+    if n < 1 || n > r.many || s.len < 4+2*n { return false }
+    var which: [4]i64
+    for i in 0..n {
+        which[i] = -1
+        for k in 0..r.many { if r.parts[k].id == s[1+2*i] as i64 { which[i] = k } }
+        if which[i] < 0 { return false }
+        r.parts[which[i]].dc = s[2+2*i] as i64 >> 4 & 3
+        r.parts[which[i]].ac = s[2+2*i] as i64 & 3
+    }
+    let w = Way { from:s[1+2*n] as i64,to:s[2+2*n] as i64,high:s[3+2*n] as i64 >> 4,low:s[3+2*n] as i64 & 15 }
+    if r.progressive && (w.from > 63 || w.to > 63 || w.from > w.to || w.low > 13 || (w.from > 0 && n > 1)) { return false }
+    r.bits = 0
+    r.count = 0
+    r.ended = false
+    r.run = 0
+    for i in 0..4 { r.parts[i].before = 0 }
+    var across = r.across
+    var down = r.down
+    let alone = n == 1
+    if alone { across = r.parts[which[0]].own_across; down = r.parts[which[0]].own_down }
+    var left = r.every
+    for y in 0..down {
+        for x in 0..across {
+            if r.every > 0 && left == 0 { if !restart(r) { return true }; left = r.every }
+            left -= 1
+            if alone { block(r,&r.parts[which[0]],x,y,&w) }
+            else {
+                for i in 0..n {
+                    let p = &r.parts[which[i]]
+                    for by in 0..p.v { for bx in 0..p.h { block(r,p,x*p.h+bx,y*p.v+by,&w) } }
+                }
+            }
+        }
+        // Cut off or broken: what is there stays.
+        if r.ended && r.count <= 0 { return true }
+        if r.bad { r.bad = false; if r.every == 0 { return true } }
+    }
+    return true
+}
+fn restart(r: *Reader) -> bool {
+    r.bits = 0
+    r.count = 0
+    r.ended = false
+    r.run = 0
+    r.bad = false
+    for i in 0..4 { r.parts[i].before = 0 }
+    let d = r.data
+    while r.at+1 < d.len {
+        if d[r.at] == 0xff && d[r.at+1] >= 0xd0 && d[r.at+1] <= 0xd7 { r.at += 2; return true }
+        if d[r.at] == 0xff && d[r.at+1] != 0 && d[r.at+1] != 0xff { return false }
+        r.at += 1
+    }
+    return false
+}
+fn block(r: *Reader, p: *Part, x: i64, y: i64, w: *const Way) {
+    if x >= p.across || y >= p.down { return }
+    if r.progressive { step(r,p,p.numbers+(y*p.across+x)*64,w); return }
+    var c: [64]i16
+    let n = letter(r,&r.dc[p.dc])
+    p.before += signed(r,n & 15)
+    c[0] = p.before as i16
+    var k = 1
+    let ac = &r.ac[p.ac]
+    while k < 64 {
+        let q = letter(r,ac)
+        let size = q & 15
+        if size == 0 { if q != 0xf0 { break }; k += 16; continue }
+        k += q >> 4
+        if k > 63 { r.bad = true; break }
+        c[order[k]] = signed(r,size) as i16
+        k += 1
+    }
+    dots_of(r,p,&c[0],x,y)
+}
+fn step(r: *Reader, p: *Part, c: *i16, w: *const Way) {
+    if w.from == 0 {
+        if w.high == 0 {
+            p.before += signed(r,letter(r,&r.dc[p.dc]) & 15)
+            c[0] = (p.before << w.low) as i16
+        } else if bits(r,1) != 0 { c[0] = (c[0] as i64 | (1 << w.low)) as i16 }
+        return
+    }
+    let ac = &r.ac[p.ac]
+    var k = w.from
+    if w.high == 0 {
+        if r.run > 0 { r.run -= 1; return }
+        while k <= w.to {
+            let q = letter(r,ac)
+            let zeros = q >> 4
+            let size = q & 15
+            if size == 0 {
+                if zeros < 15 { r.run = (1 << zeros)-1+bits(r,zeros); break }
+                k += 16
+                continue
+            }
+            k += zeros
+            if k > 63 { r.bad = true; return }
+            c[order[k]] = (signed(r,size) << w.low) as i16
+            k += 1
+        }
+        return
+    }
+    let more = 1 << w.low
+    if r.run == 0 {
+        while k <= w.to {
+            let q = letter(r,ac)
+            var zeros = q >> 4
+            var new = 0
+            if (q & 15) == 0 { if zeros < 15 { r.run = (1 << zeros)+bits(r,zeros); break } }
+            else if bits(r,1) != 0 { new = more } else { new = -more }
+            while k <= w.to {
+                let one = c+order[k] as i64
+                if *one != 0 { finer(r,one,more) }
+                else {
+                    if zeros == 0 { if new != 0 { *one = new as i16 }; k += 1; break }
+                    zeros -= 1
+                }
+                k += 1
+            }
+            if r.bad { return }
+        }
+    }
+    if r.run > 0 {
+        while k <= w.to { let one = c+order[k] as i64; if *one != 0 { finer(r,one,more) }; k += 1 }
+        r.run -= 1
+    }
+}
+fn finer(r: *Reader, one: *i16, more: i64) {
+    if bits(r,1) == 0 { return }
+    let v = *one as i64
+    if (v & more) != 0 { return }
+    if v > 0 { *one = (v+more) as i16 } else { *one = (v-more) as i16 }
+}
+
+// ---- Dots ----
+
+fn clamp(v: i64) -> i64 { if v < 0 { return 0 }; if v > 255 { return 255 }; return v }
+fn dots_of(r: *Reader, p: *Part, c: *const i16, x: i64, y: i64) {
+    let n = r.side
+    let t = &r.tables[p.table]
+    let wide = p.across*n
+    let to = p.dots+(y*n*wide+x*n)
+    if n == 1 { to[0] = clamp((c[0] as i64*t[0]+4)/8+128) as u8; return }
+    // The tables are in the order of the file.
+    var f: [64]i64
+    for k in 0..64 {
+        let at = order[k] as i64
+        if c[at] != 0 && at%8 < n && at/8 < n { f[at] = c[at] as i64*t[k] }
+    }
+    var half: [64]i64
+    for v in 0..n {
+        let q = &f[v*8]
+        var any = false
+        for u in 1..n { if q[u] != 0 { any = true } }
+        if !any { if q[0] != 0 { for i in 0..n { half[v*8+i] = q[0]*r.waves[0] } }; continue }
+        for i in 0..n {
+            var sum = 0
+            for u in 0..n { sum += q[u]*r.waves[i*8+u] }
+            half[v*8+i] = sum
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            var sum = 0
+            for v in 0..n { sum += half[v*8+i]*r.waves[j*8+v] }
+            to[j*wide+i] = clamp(((sum+(1 << 23)) >> 24)+128) as u8
+        }
+    }
+}
+fn new_picture(n: i64) -> *u32 {
+    if n < 1 || n > 100000000 { return null }
+    return heap_alloc(n*4) as *u32
+}
+fn put_together(r: *Reader, out: *Picture) -> bool {
+    let n = r.side
+    if r.progressive {
+        for i in 0..r.many {
+            let p = &r.parts[i]
+            for y in 0..p.down { for x in 0..p.across { dots_of(r,p,p.numbers+(y*p.across+x)*64,x,y) } }
+        }
+    }
+    let w = up(r.wide*n,8)
+    let h = up(r.high*n,8)
+    let all = new_picture(w*h)
+    if all == null { return false }
+    let turned = r.turn >= 5
+    // RGB is rare: Adobe says so, or the parts are named R, G and B.
+    let plain = r.many == 3 && (r.adobe == 0 || (r.adobe == NO && r.parts[0].id == 'R' as i64 && r.parts[1].id == 'G' as i64))
+    var ow = w
+    var oh = h
+    if turned { ow = h; oh = w }
+    for y in 0..h {
+        for x in 0..w {
+            var v: [4]i64
+            for i in 0..r.many {
+                let p = &r.parts[i]
+                v[i] = p.dots[(y*p.v/r.vmax)*p.across*n+x*p.h/r.hmax] as i64
+            }
+            var red = v[0]
+            var green = v[0]
+            var blue = v[0]
+            if r.many >= 3 {
+                if plain || (r.many == 4 && r.adobe != 2) { green = v[1]; blue = v[2] }
+                else {
+                    let cb = v[1]-128
+                    let cr = v[2]-128
+                    red = clamp(v[0]+((91881*cr+32768) >> 16))
+                    green = clamp(v[0]-((22554*cb+46802*cr+32768) >> 16))
+                    blue = clamp(v[0]+((116130*cb+32768) >> 16))
+                }
+            }
+            if r.many == 4 {
+                // Adobe writes the ink the other way around.
+                var k = v[3]
+                if r.adobe == NO { red = 255-red; green = 255-green; blue = 255-blue; k = 255-k }
+                red = red*k/255
+                green = green*k/255
+                blue = blue*k/255
+            }
+            var tx = x
+            var ty = y
+            match r.turn {
+                2 => { tx = w-1-x }
+                3 => { tx = w-1-x; ty = h-1-y }
+                4 => { ty = h-1-y }
+                5 => { tx = y; ty = x }
+                6 => { tx = h-1-y; ty = x }
+                7 => { tx = h-1-y; ty = w-1-x }
+                8 => { tx = y; ty = w-1-x }
+                _ => {}
+            }
+            all[ty*ow+tx] = (0xff000000 | red << 16 | green << 8 | blue) as u32
+        }
+    }
+    *out = Picture { dots:all,wide:ow,high:oh,whole_wide:r.wide,whole_high:r.high }
+    if turned { out.whole_wide = r.high; out.whole_high = r.wide }
+    return true
+}

@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Explorer
+GenericName=File Manager
+Comment=Look at your files, copy and move them
+Exec=explorer %U
+Icon=org.lopix.Explorer
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;disk;usb;trash;search;
+MimeType=inode/directory;
+StartupWMClass=org.lopix.Explorer
+Actions=new-window;trash;
+
+[Desktop Action new-window]
+Name=New window
+Exec=explorer
+
+[Desktop Action trash]
+Name=Trash
+Exec=explorer trash:/

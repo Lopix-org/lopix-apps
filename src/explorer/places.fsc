@@ -1,0 +1,221 @@
+// The places at the side and the folders of a path. No window.
+import std.env
+import std.mem
+import lopix.draw.icons as icons
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+import explorer.drives as drives
+
+extern "libglib-2.0.so.0" fn g_get_user_special_dir(what: i32) -> *const u8
+extern "libglib-2.0.so.0" fn g_get_home_dir() -> *const u8
+
+// How the trash is written where a path is expected.
+const TRASH = "trash:/"
+struct Place { path: [4096]u8, name: [256]u8, icon: i64 }
+const PLACES = 7
+fn keep(out: []u8, s: *const u8) -> bool {
+    let n = str_len(s)
+    if n >= out.len { return false }
+    mem_copy_bytes(out.ptr,s,n+1)
+    return true
+}
+// Without a / at the end, but for the first folder.
+fn home(out: []u8) {
+    var from = g_get_home_dir()
+    if from == null || from[0] != '/' { from = "/" }
+    keep(out,from)
+    var n = str_len(out.ptr)
+    while n > 1 && out[n-1] == '/' { n -= 1; out[n] = 0 }
+}
+fn is_folder(path: *const u8) -> bool {
+    var i: disk.Info
+    return disk.look(disk.HERE,path,true,&i) == 0 && i.kind == disk.Kind.Folder
+}
+// Those that exist, in the order of the reference layout. The count.
+fn read_places(out: []Place) -> i64 {
+    let what = [1,2,4,3,7]
+    let other = ["Documents","Downloads","Pictures","Music","Videos"]
+    let look = [icons.Icon.File,icons.Icon.Download,icons.Icon.Desktop,icons.Icon.Music,icons.Icon.Video]
+    var n = 1
+    home(out[0].path[..])
+    keep(out[0].name[..],"Home")
+    out[0].icon = icons.Icon.Home
+    for i in 0..5 {
+        let p = &out[n]
+        let set = g_get_user_special_dir(what[i] as i32)
+        if set != null { if !keep(p.path[..],set) { continue } }
+        else {
+            var t = txt.Text { at:&p.path,room:4096 }
+            txt.add(&t,&out[0].path); txt.add(&t,"/"); txt.add(&t,other[i])
+        }
+        // Many set what they do not use to the home folder.
+        if str_equal(&p.path,&out[0].path) || !is_folder(&p.path) { continue }
+        let s = &p.path
+        var at = str_len(s)
+        while at > 0 && s[at-1] != '/' { at -= 1 }
+        names.shown(s[at..str_len(s)],p.name[..])
+        p.icon = look[i]
+        n += 1
+    }
+    keep(out[n].path[..],TRASH)
+    keep(out[n].name[..],"Trash")
+    out[n].icon = icons.Icon.Trash
+    return n+1
+}
+fn is_trash(path: *const u8) -> bool { return str_equal(path,TRASH) }
+fn inside(path: *const u8, folder: *const u8) -> bool {
+    let n = str_len(folder)
+    if n == 0 || str_len(path) < n || mem_cmp_bytes(path,folder,n) != 0 { return false }
+    return n == 1 || path[n] == 0 || path[n] == '/'
+}
+
+// ---- The folders of a path ----
+
+const CRUMBS = 64
+// Ends[i] is how much of the path belongs to folder i.
+struct Crumbs { names: [CRUMBS][256]u8, ends: [CRUMBS]i64, count: i64, icon: i64, drive: i64 }
+// Begins with Home, with the drive, or with System. Home is a whole path.
+fn crumbs(path: *const u8, home_: *const u8, all: []const drives.Drive, out: *Crumbs) {
+    out.count = 1
+    out.drive = -1
+    if is_trash(path) { keep(out.names[0][..],"Trash"); out.ends[0] = str_len(path); out.icon = icons.Icon.Trash; return }
+    var base = 1
+    keep(out.names[0][..],"System")
+    out.icon = icons.Icon.Laptop
+    // The longest one counts, as a drive can be below the home folder.
+    if !str_equal(home_,"/") && inside(path,home_) { base = str_len(home_); keep(out.names[0][..],"Home"); out.icon = icons.Icon.Home }
+    for i, &d in all {
+        if d.system || d.path[0] == 0 || !inside(path,&d.path) || str_len(&d.path) < base { continue }
+        base = str_len(&d.path)
+        keep(out.names[0][..],&d.name)
+        out.icon = icons.Icon.Drive
+        out.drive = i
+    }
+    out.ends[0] = base
+    let n = str_len(path)
+    var i = base
+    while i < n && out.count < CRUMBS {
+        while i < n && path[i] == '/' { i += 1 }
+        let from = i
+        while i < n && path[i] != '/' { i += 1 }
+        if i == from { break }
+        names.shown(path[from..i],out.names[out.count][..])
+        out.ends[out.count] = i
+        out.count += 1
+    }
+}
+// "Documents › Projects" for a folder, as in the results of a search.
+fn trail(path: *const u8, home_: *const u8, all: []const drives.Drive, out: *txt.Text) {
+    let c = new_crumbs()
+    if c == null { return }
+    crumbs(path,home_,all,c)
+    // Home goes without saying.
+    var from = 0
+    if c.icon == icons.Icon.Home as i64 && c.count > 1 { from = 1 }
+    for i in from..c.count { if i > from { txt.add(out," › ") }; txt.add(out,&c.names[i]) }
+    heap_free(c as *u8)
+}
+fn new_crumbs() -> *Crumbs { return heap_alloc_zeroed(sizeof(Crumbs)) as *Crumbs }
+
+// ---- Typed paths ----
+
+// ~ and names below here. False for something that cannot be a path.
+fn typed(s: []const u8, here: *const u8, home_: *const u8, out: *names.Path) -> bool {
+    var i = 0
+    var n = s.len
+    while i < n && s[i] == ' ' { i += 1 }
+    while n > i && s[n-1] == ' ' { n -= 1 }
+    if i == n { return false }
+    var from = s[i..n]
+    let file = "file://"
+    if from.len > 7 && mem_cmp_bytes(from.ptr,file,7) == 0 { from = from[7..] }
+    if from[0] == '/' { names.path_set(out,from) }
+    else if from[0] == '~' && (from.len == 1 || from[1] == '/') { names.path_set(out,home_[..str_len(home_)]); names.path_put(out,from[1..]) }
+    else {
+        names.path_set(out,here[..str_len(here)])
+        if out.len == 0 || out.text[out.len-1] != '/' { names.path_put(out,"/"[..]) }
+        names.path_put(out,from)
+    }
+    if !out.cut { tidy(out) }
+    return !out.cut && out.len > 0 && out.text[0] == '/'
+}
+// Takes away //, /./ and a / at the end, and goes up for "..".
+fn tidy(p: *names.Path) {
+    var w = 0
+    var i = 0
+    while i < p.len {
+        while i < p.len && p.text[i] == '/' { i += 1 }
+        let from = i
+        while i < p.len && p.text[i] != '/' { i += 1 }
+        let n = i-from
+        if n == 0 || (n == 1 && p.text[from] == '.') { continue }
+        if n == 2 && p.text[from] == '.' && p.text[from+1] == '.' {
+            while w > 0 && p.text[w-1] != '/' { w -= 1 }
+            if w > 0 { w -= 1 }
+            continue
+        }
+        p.text[w] = '/'
+        for k in 0..n { p.text[w+1+k] = p.text[from+k] }
+        w += n+1
+    }
+    if w == 0 { p.text[0] = '/'; w = 1 }
+    p.len = w
+    p.text[w] = 0
+}
+// Folders that begin like this, at most out.len. Reads one folder, so only for typing.
+fn guesses(p: *const names.Path, end_slash: bool, out: []names.Path) -> i64 {
+    var folder: names.Path
+    var stem: [256]u8
+    var hidden = false
+    if end_slash || p.len == 1 { folder = *p; stem[0] = 0 }
+    else {
+        if !names.split(p.text[..p.len],&folder,&stem) { return 0 }
+        hidden = stem[0] == '.'
+    }
+    let k = str_len(&stem)
+    let dir = disk.open_folder(disk.HERE,&folder.text,true)
+    if dir < 0 { return 0 }
+    var n = 0
+    var seen = 0
+    var r: disk.Reader
+    if disk.start_reading(&r,dir) {
+        loop {
+            let s = disk.next_name(&r)
+            seen += 1
+            if s == null || seen > 20000 { break }
+            if (s[0] == '.' && !hidden) || !begins(s,&stem,k) { continue }
+            var i: disk.Info
+            if disk.look(dir,s,true,&i) != 0 || i.kind != disk.Kind.Folder { continue }
+            var one = folder
+            names.path_down(&one,s[..str_len(s)])
+            if one.cut { continue }
+            // The shortest and first names stay, in order.
+            var at = n
+            while at > 0 && before(&one,&out[at-1]) { at -= 1 }
+            if at >= out.len { continue }
+            var j = n
+            if j == out.len { j -= 1 } else { n += 1 }
+            while j > at { out[j] = out[j-1]; j -= 1 }
+            out[at] = one
+        }
+        disk.end_reading(&r)
+    }
+    disk.shut(dir)
+    return n
+}
+fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
+fn begins(s: *const u8, stem: *const u8, k: i64) -> bool {
+    for i in 0..k { if low(s[i]) != low(stem[i]) || s[i] == 0 { return false } }
+    return true
+}
+fn before(a: *const names.Path, b: *const names.Path) -> bool {
+    var i = 0
+    while i < a.len && i < b.len {
+        let x = low(a.text[i])
+        let y = low(b.text[i])
+        if x != y { return x < y }
+        i += 1
+    }
+    return a.len < b.len
+}

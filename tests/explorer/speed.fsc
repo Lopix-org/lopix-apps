@@ -8,6 +8,13 @@ import explorer.listing as list
 import explorer.search as search
 import explorer.work as work
 import help.check as t
+import explorer.pane as pn
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.theme.index
+import lopix.ui.long_rows
 import explorer.world as w
 import shared.text as txt
 
@@ -27,6 +34,40 @@ fn job(kind: work.Work, name: *const u8, target: *const u8) {
     t.check(j.seen.problems == 0,name)
     if kind != work.Work.Delete { start(); t.check(w.undone(j) == 0,"undo"); tell("  and undone") }
     work.end_job(j)
+}
+// A folder with all of them in the window, tiles and rows, and scrolling through it.
+var app: kit.App
+fn window_of(rows: bool) {
+    var style = kit.Style {}
+    resolve(Appearance { scale:100,reduced_motion:true },&style.theme)
+    let m = window.new_model()
+    if m == null { return }
+    window.begin_with(m,"/tmp")
+    var p = window.program()
+    p.style = &style
+    let q = trial.open(&app,&p,m,1060,680)
+    if q == null { t.check(false,"window"); return }
+    let a = window.active(m)
+    a.tiles = !rows
+    start()
+    window.go(m,q,"/work/many",null)
+    while a.state != pn.State.Ready || a.reading != null { rounds.messages(&app); os_sleep_ms(1) }
+    kit.refresh(q)
+    trial.settle(q)
+    trial.picture(q,"/tmp/x.png")
+    if rows { tell("open the folder as a list, with a picture of it") } else { tell("open the folder as icons, with a picture of it") }
+    t.check(a.l.row_count == COUNT,"all of them")
+    start()
+    trial.picture(q,"/tmp/x.png")
+    tell("  one picture, also written to a file")
+    start()
+    for i in 0..200 { long_scroll(&a.rows,3517); kit.refresh(q); trial.settle(q) }
+    tell("  200 steps of scrolling, without paint")
+    start()
+    long_select_all(&a.rows); pn.tally(a); kit.refresh(q); trial.settle(q)
+    tell("  select all")
+    trial.close(q)
+    window.sweep()
 }
 fn main() -> i64 {
     setlocale(6,"C.UTF-8")
@@ -51,6 +92,8 @@ fn main() -> i64 {
     start(); list.arrange(&l,list.Order.Kind,false,false); tell("sort by kind")
     start(); list.arrange(&l,list.Order.Changed,true,false); tell("sort by date")
     list.close_listing(&l)
+    window_of(true)
+    window_of(false)
     start()
     let s = search.start_search("/work","harbour.c",false,quiet,null)
     if s == null { return 1 }

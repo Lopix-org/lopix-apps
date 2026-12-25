@@ -1,0 +1,535 @@
+// The drives of this computer, in a thread of their own, as a drive may answer
+// slowly. UDisks2 tells of them, mounts and ejects. Without it only drives that
+// are mounted already are shown.
+import std.env
+import std.math
+import std.mem
+import std.os
+import std.sync
+import lopix.service.bus
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, e: *BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *BusError)
+extern "libsystemd.so.0" fn sd_bus_add_match(bus: *void, slot: **void, rule: *const u8, f: fn(*void,*void,*void) -> i32, data: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_read_array(m: *void, kind: i8, out: **const void, size: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, contents: **const u8) -> i32
+
+const SERVICE = "org.freedesktop.UDisks2"
+const BLOCK = "org.freedesktop.UDisks2.Block"
+const FILES = "org.freedesktop.UDisks2.Filesystem"
+const DRIVE = "org.freedesktop.UDisks2.Drive"
+const DRIVES = 24
+// Full is in thousandths. Key stays with a drive. Block and whole are names of UDisks2.
+struct Drive {
+    key: i64, name: [128]u8, path: [1024]u8, block: [192]u8, whole: [192]u8,
+    // Full is in thousandths, zero when it is not mounted.
+    full: i64, size: i64, free: i64, system: bool, can_eject: bool,
+}
+enum Wish { None, Mount, Eject }
+// Busy: somebody uses it. Refused: no permission. Failed: words says why.
+enum End { None, Done, Busy, Refused, Failed }
+struct Result { wish: Wish, end: End, drive: Drive, path: [1024]u8, words: [256]u8, user: [128]u8 }
+type Tell = fn(*void)
+struct Watcher {
+    tell: Tell, data: *void, lock: Mutex, thread: Thread, wake: i64, stop: bool,
+    list: [DRIVES]Drive, count: i64, ready: bool, wish: Wish, want: Drive, result: Result,
+    // Of the thread.
+    bus: *void, stirred: bool, next: i64, has_service: bool,
+}
+fn start_watcher(tell: Tell, data: *void) -> *Watcher {
+    let w = heap_alloc_zeroed(sizeof(Watcher)) as *Watcher
+    if w == null { return null }
+    w.tell = tell
+    w.data = data
+    w.next = 1
+    w.wake = @syscall(290,0,0x80800)
+    w.thread = thread_spawn(run,w)
+    if !thread_valid(w.thread) { @syscall(3,w.wake); heap_free(w as *u8); return null }
+    return w
+}
+fn stir(w: *Watcher) { var one = 1u64; @syscall(1,w.wake,&one,8) }
+// Waits, but not for a drive: a call that hangs is given up by its own limit.
+fn close_watcher(w: *Watcher) {
+    @atomic_store(&w.stop,true,seq_cst)
+    stir(w)
+    let _ = thread_join(&w.thread)
+    @syscall(3,w.wake)
+    heap_free(w as *u8)
+}
+// Copies the list. False when nothing is known yet.
+fn read_list(w: *Watcher, out: []Drive, count: *i64) -> bool {
+    mutex_lock(&w.lock)
+    *count = min_i64(out.len,w.count)
+    for i in 0..*count { out[i] = w.list[i] }
+    let ok = w.ready
+    mutex_unlock(&w.lock)
+    return ok
+}
+// One at a time. The result comes with tell.
+fn wish(w: *Watcher, what: Wish, d: *const Drive) -> bool {
+    mutex_lock(&w.lock)
+    let free = w.wish == Wish.None
+    if free { w.wish = what; w.want = *d; w.result = Result {} }
+    mutex_unlock(&w.lock)
+    if free { stir(w) }
+    return free
+}
+// Once for every wish.
+fn take_result(w: *Watcher, out: *Result) -> bool {
+    mutex_lock(&w.lock)
+    *out = w.result
+    let ok = w.result.end != End.None
+    w.result = Result {}
+    mutex_unlock(&w.lock)
+    return ok
+}
+
+// ---- The thread ----
+
+struct PollFd { fd: i32, events: i16, returned: i16 }
+fn noticed(m: *void, data: *void, e: *void) -> i32 { (data as *Watcher).stirred = true; return 0 }
+fn open_bus(w: *Watcher) {
+    if sd_bus_open_system(&w.bus) < 0 { w.bus = null; return }
+    var slot: *void
+    if sd_bus_add_match(w.bus,&slot,"type='signal',sender='org.freedesktop.UDisks2'",noticed,w as *void) < 0 { close_bus(w) }
+}
+fn close_bus(w: *Watcher) { if w.bus != null { sd_bus_close_unref(w.bus) }; w.bus = null }
+fn run(w: *Watcher) {
+    open_bus(w)
+    let mounts = @syscall(2,"/proc/self/mountinfo",0x80000,0)
+    look(w)
+    while !@atomic_load(&w.stop,seq_cst) {
+        var p = [PollFd { fd:w.wake as i32,events:1 },PollFd { fd:mounts as i32,events:2 },PollFd { fd:-1 }]
+        if w.bus != null { p[2] = PollFd { fd:sd_bus_get_fd(w.bus),events:sd_bus_get_events(w.bus) as i16 } }
+        // How full they are changes without a word.
+        let n = @syscall(7,&p,3,30000)
+        var again = n == 0 || (p[1].returned & 10) != 0
+        if p[0].returned != 0 { var many: u64; @syscall(0,w.wake,&many,8) }
+        w.stirred = false
+        while w.bus != null {
+            let r = sd_bus_process(w.bus,null)
+            if r < 0 { close_bus(w); again = true }
+            if r <= 0 { break }
+        }
+        if @atomic_load(&w.stop,seq_cst) { break }
+        mutex_lock(&w.lock)
+        let what = w.wish
+        mutex_unlock(&w.lock)
+        if what != Wish.None { fulfil(w); again = true }
+        if !again && !w.stirred { continue }
+        // Many things are said at once when a drive comes.
+        if !w.stirred || what != Wish.None { look(w); continue }
+        os_sleep_ms(80)
+        while w.bus != null && sd_bus_process(w.bus,null) > 0 {}
+        look(w)
+    }
+    if mounts >= 0 { @syscall(3,mounts) }
+    close_bus(w)
+}
+fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options: bool, us: u64, e: *BusError) -> *void {
+    var m: *void
+    var reply: *void
+    if w.bus == null || sd_bus_message_new_method_call(w.bus,&m,SERVICE,path,face,name) < 0 { return null }
+    if options { sd_bus_message_open_container(m,'a',"{sv}"); sd_bus_message_close_container(m) }
+    if sd_bus_call(w.bus,m,us,e,&reply) < 0 { reply = null }
+    sd_bus_message_unref(m)
+    return reply
+}
+
+// ---- What is there ----
+
+struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, root: bool }
+struct Whole { name: [192]u8, ejectable: bool, removable: bool, off: bool, usb: bool }
+struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, line: [4096]u8 }
+fn keep(out: []u8, s: *const u8) {
+    if s == null { return }
+    let n = min_i64(str_len(s),out.len-1)
+    mem_copy_bytes(out.ptr,s,n)
+    out[n] = 0
+}
+// One value of a dictionary: enters the variant when it has this type.
+fn text_of(m: *void, kind: u8, out: []u8) {
+    let sign = [kind,0]
+    if sd_bus_message_enter_container(m,'v',&sign) <= 0 { sd_bus_message_skip(m,"v"); return }
+    var s: *const u8
+    if sd_bus_message_read_basic(m,kind,&s) > 0 { keep(out,s) }
+    sd_bus_message_exit_container(m)
+}
+fn flag_of(m: *void) -> bool {
+    var b: i32
+    if sd_bus_message_enter_container(m,'v',"b") <= 0 { sd_bus_message_skip(m,"v"); return false }
+    sd_bus_message_read_basic(m,'b',&b)
+    sd_bus_message_exit_container(m)
+    return b != 0
+}
+fn number_of(m: *void) -> i64 {
+    var n: u64
+    if sd_bus_message_enter_container(m,'v',"t") <= 0 { sd_bus_message_skip(m,"v"); return 0 }
+    sd_bus_message_read_basic(m,'t',&n)
+    sd_bus_message_exit_container(m)
+    return n as i64
+}
+fn mounts_of(m: *void, b: *Block) {
+    if sd_bus_message_enter_container(m,'v',"aay") <= 0 { sd_bus_message_skip(m,"v"); return }
+    if sd_bus_message_enter_container(m,'a',"ay") > 0 {
+        loop {
+            var at: *const void
+            var n: u64
+            if sd_bus_message_read_array(m,'y' as i8,&at,&n) <= 0 { break }
+            // With a zero at the end.
+            if at == null || n < 2 || n > 1024 { continue }
+            let s = at as *const u8
+            if s[n as i64-1] != 0 { continue }
+            if str_equal(s,"/") { b.root = true }
+            if b.mounts == 0 || str_len(s) < str_len(&b.mount) { keep(b.mount[..],s) }
+            b.mounts += 1
+        }
+        sd_bus_message_exit_container(m)
+    }
+    sd_bus_message_exit_container(m)
+}
+fn read_objects(w: *Watcher, f: *Found) -> bool {
+    var e: BusError
+    let m = call(w,"/org/freedesktop/UDisks2","org.freedesktop.DBus.ObjectManager","GetManagedObjects",false,5000000,&e)
+    sd_bus_error_free(&e)
+    if m == null { return false }
+    if sd_bus_message_enter_container(m,'a',"{oa{sa{sv}}}") > 0 {
+        while sd_bus_message_enter_container(m,'e',"oa{sa{sv}}") > 0 {
+            var path: *const u8
+            sd_bus_message_read_basic(m,'o',&path)
+            read_object(m,path,f)
+            sd_bus_message_exit_container(m)
+        }
+    }
+    sd_bus_message_unref(m)
+    return true
+}
+fn read_object(m: *void, path: *const u8, f: *Found) {
+    var b: Block
+    var q: Whole
+    var files = false
+    var is_block = false
+    var is_drive = false
+    keep(b.drive.block[..],path)
+    keep(q.name[..],path)
+    if sd_bus_message_enter_container(m,'a',"{sa{sv}}") <= 0 { return }
+    while sd_bus_message_enter_container(m,'e',"sa{sv}") > 0 {
+        var face: *const u8
+        sd_bus_message_read_basic(m,'s',&face)
+        let block = str_equal(face,BLOCK)
+        let system = str_equal(face,FILES)
+        let drive = str_equal(face,DRIVE)
+        if !block && !system && !drive { sd_bus_message_skip(m,"a{sv}"); sd_bus_message_exit_container(m); continue }
+        if block { is_block = true }
+        if system { files = true }
+        if drive { is_drive = true }
+        if sd_bus_message_enter_container(m,'a',"{sv}") > 0 {
+            while sd_bus_message_enter_container(m,'e',"sv") > 0 {
+                var key: *const u8
+                sd_bus_message_read_basic(m,'s',&key)
+                if block && str_equal(key,"IdLabel") { text_of(m,'s',b.label[..]) }
+                else if block && str_equal(key,"Drive") { text_of(m,'o',b.drive.whole[..]) }
+                else if block && str_equal(key,"Size") { b.drive.size = number_of(m) }
+                else if block && str_equal(key,"HintIgnore") { b.ignore = flag_of(m) }
+                else if block && str_equal(key,"HintSystem") { b.hint_system = flag_of(m) }
+                else if system && str_equal(key,"MountPoints") { mounts_of(m,&b) }
+                else if drive && str_equal(key,"Ejectable") { q.ejectable = flag_of(m) }
+                else if drive && str_equal(key,"Removable") { q.removable = flag_of(m) }
+                else if drive && str_equal(key,"CanPowerOff") { q.off = flag_of(m) }
+                else { sd_bus_message_skip(m,"v") }
+                sd_bus_message_exit_container(m)
+            }
+            sd_bus_message_exit_container(m)
+        }
+        sd_bus_message_exit_container(m)
+    }
+    sd_bus_message_exit_container(m)
+    if is_block && files && f.block_count < 64 { b.usage = true; f.blocks[f.block_count] = b; f.block_count += 1 }
+    if is_drive && f.whole_count < 32 { f.wholes[f.whole_count] = q; f.whole_count += 1 }
+}
+fn starts(s: *const u8, with: *const u8) -> bool { return str_len(s) >= str_len(with) && mem_cmp_bytes(s,with,str_len(with)) == 0 }
+// Where people have their drives, not parts of the system.
+fn is_place(path: *const u8) -> bool { return starts(path,"/run/media/") || starts(path,"/media/") || starts(path,"/mnt") }
+fn name_it(d: *Drive, label: *const u8) {
+    if label[0] != 0 { names.shown(label[..str_len(label)],d.name[..]); return }
+    var t = txt.Text { at:&d.name,room:128 }
+    if d.path[0] != 0 && !str_equal(&d.path,"/") {
+        let n = str_len(&d.path)
+        var at = n
+        while at > 0 && d.path[at-1] != '/' { at -= 1 }
+        names.shown(d.path[at..n],d.name[..])
+        return
+    }
+    if d.size > 0 {
+        var gb = (d.size+500000000)/1000000000
+        if gb < 1 { gb = 1 }
+        txt.add_number(&t,gb); txt.add(&t," GB drive")
+    } else { txt.add(&t,"Drive") }
+}
+fn fill(d: *Drive) {
+    if d.path[0] == 0 { d.full = 0; return }
+    var s: disk.FsInfo
+    if @syscall(137,&d.path,&s) != 0 || s.blocks == 0 { d.full = 0; return }
+    // At least a thousandth, as zero shows no line.
+    d.full = max_i64(1,((s.blocks-s.bfree)*1000/s.blocks) as i64)
+    d.free = s.bavail as i64*s.bsize
+    d.size = s.blocks as i64*s.bsize
+}
+fn look(w: *Watcher) {
+    let f = heap_alloc_zeroed(sizeof(Found)) as *Found
+    let list = heap_alloc_zeroed(DRIVES*sizeof(Drive)) as *Drive
+    if f == null || list == null { if f != null { heap_free(f as *u8) }; if list != null { heap_free(list as *u8) }; return }
+    if w.bus == null { open_bus(w) }
+    w.has_service = read_objects(w,f)
+    var n = 1
+    list[0] = Drive { system:true }
+    keep(list[0].name[..],"System")
+    keep(list[0].path[..],"/")
+    for &b in f.blocks[..f.block_count] {
+        if b.ignore || b.root || n == DRIVES { continue }
+        let mounted = b.mounts > 0
+        if mounted && !is_place(&b.mount) { continue }
+        // Parts of the system that nobody opens have no name.
+        if !mounted && b.hint_system && b.label[0] == 0 { continue }
+        let d = &list[n]
+        *d = b.drive
+        keep(d.path[..],&b.mount)
+        name_it(d,&b.label)
+        for q in f.wholes[..f.whole_count] { if str_equal(&q.name,&d.whole) && (q.ejectable || q.removable || q.off) && !b.hint_system { d.can_eject = true } }
+        n += 1
+    }
+    n = others(f,list,n)
+    // In the order of their names, the system first.
+    for i in 2..n {
+        var j = i
+        let d = list[i]
+        while j > 1 && str_cmp(&d.name,&list[j-1].name) < 0 { list[j] = list[j-1]; j -= 1 }
+        list[j] = d
+    }
+    for i in 0..n { fill(&list[i]) }
+    mutex_lock(&w.lock)
+    for i in 0..n {
+        let d = list+i
+        for old in w.list[..w.count] { if str_equal(&old.block,&d.block) && (d.block[0] != 0 || str_equal(&old.path,&d.path)) { d.key = old.key; break } }
+        if d.key == 0 { d.key = w.next; w.next += 1 }
+    }
+    var same = w.ready && w.count == n
+    if same { for i in 0..n { if mem_cmp_bytes((&w.list[i]) as *u8,(list+i) as *u8,sizeof(Drive)) != 0 { same = false } } }
+    for i in 0..n { w.list[i] = list[i] }
+    w.count = n
+    w.ready = true
+    mutex_unlock(&w.lock)
+    heap_free(f as *u8)
+    heap_free(list as *u8)
+    if !same { w.tell(w.data) }
+}
+fn str_cmp(a: *const u8, b: *const u8) -> i64 {
+    var i = 0
+    while a[i] == b[i] && a[i] != 0 { i += 1 }
+    return a[i] as i64-b[i] as i64
+}
+// Mounted by hand or over the network, which UDisks2 does not tell.
+fn others(f: *Found, list: *Drive, from: i64) -> i64 {
+    var n = from
+    let fd = @syscall(2,"/proc/self/mountinfo",0x80000,0)
+    if fd < 0 { return n }
+    var used = 0
+    loop {
+        let k = @syscall(0,fd,&f.line[used],4096-used)
+        if k <= 0 { break }
+        used += k
+        var start = 0
+        for i in 0..used {
+            if f.line[i] != '\n' { continue }
+            if n < DRIVES { n = one_mount(f.line[start..i],list,n) }
+            start = i+1
+        }
+        // A line that is longer than the room is left out.
+        if start == 0 && used == 4096 { used = 0; continue }
+        for i in start..used { f.line[i-start] = f.line[i] }
+        used -= start
+    }
+    @syscall(3,fd)
+    return n
+}
+fn one_mount(line: []const u8, list: *Drive, n: i64) -> i64 {
+    // 36 35 98:0 /root /mount/point options ...
+    var at = 0
+    for i in 0..4 { while at < line.len && line[at] != ' ' { at += 1 }; at += 1 }
+    var path: [1024]u8
+    var k = 0
+    while at < line.len && line[at] != ' ' && k < 1023 {
+        var c = line[at]
+        // Blanks are written \040.
+        if c == '\\' && at+3 < line.len { c = ((line[at+1]-'0') as i64*64+(line[at+2]-'0') as i64*8+(line[at+3]-'0') as i64) as u8; at += 3 }
+        path[k] = c
+        k += 1
+        at += 1
+    }
+    path[k] = 0
+    if !is_place(&path) { return n }
+    for i in 0..n { if str_equal(&list[i].path,&path) { return n } }
+    let d = list+n
+    *d = Drive {}
+    keep(d.path[..],&path)
+    name_it(d,"")
+    return n+1
+}
+
+// ---- Mount and eject ----
+
+fn failed(r: *Result, e: *BusError) {
+    r.end = End.Failed
+    if e.name != null {
+        if starts(e.name,"org.freedesktop.UDisks2.Error.DeviceBusy") { r.end = End.Busy }
+        if starts(e.name,"org.freedesktop.UDisks2.Error.NotAuthorized") { r.end = End.Refused }
+    }
+    if e.message != null { names.shown(e.message[..str_len(e.message)],r.words[..]) }
+}
+fn fulfil(w: *Watcher) {
+    var r: Result
+    mutex_lock(&w.lock)
+    r.wish = w.wish
+    r.drive = w.want
+    mutex_unlock(&w.lock)
+    var e: BusError
+    if r.wish == Wish.Mount {
+        let m = call(w,&r.drive.block,FILES,"Mount",true,120000000,&e)
+        if m == null { failed(&r,&e) }
+        else {
+            var s: *const u8
+            if sd_bus_message_read_basic(m,'s',&s) > 0 { keep(r.path[..],s); r.end = End.Done } else { r.end = End.Failed }
+            sd_bus_message_unref(m)
+        }
+    } else { eject(w,&r,&e) }
+    sd_bus_error_free(&e)
+    if r.end == End.Busy { user_of(&r.drive.path,r.user[..]) }
+    mutex_lock(&w.lock)
+    w.wish = Wish.None
+    w.result = r
+    mutex_unlock(&w.lock)
+    look(w)
+    w.tell(w.data)
+}
+// Every part of the drive, as pulling it out takes all of them. The first one
+// that is busy ends it.
+fn eject(w: *Watcher, r: *Result, e: *BusError) {
+    let f = heap_alloc_zeroed(sizeof(Found)) as *Found
+    if f == null { r.end = End.Failed; return }
+    read_objects(w,f)
+    r.end = End.Done
+    for &b in f.blocks[..f.block_count] {
+        if b.mounts == 0 || !str_equal(&b.drive.whole,&r.drive.whole) { continue }
+        // The drive writes what it still has first, and that may take minutes.
+        let m = call(w,&b.drive.block,FILES,"Unmount",true,600000000,e)
+        if m == null { failed(r,e); if b.mount[0] != 0 { keep(r.drive.path[..],&b.mount) }; break }
+        sd_bus_message_unref(m)
+    }
+    if r.end == End.Done {
+        for &q in f.wholes[..f.whole_count] {
+            if !str_equal(&q.name,&r.drive.whole) { continue }
+            // It may stay in the computer, the files are safe already.
+            var how = "PowerOff"
+            if q.ejectable && !q.off { how = "Eject" }
+            if !q.ejectable && !q.off { break }
+            var ignored: BusError
+            let m = call(w,&q.name,DRIVE,how,true,60000000,&ignored)
+            sd_bus_error_free(&ignored)
+            if m != null { sd_bus_message_unref(m) }
+        }
+    }
+    heap_free(f as *u8)
+}
+// The name of a program that has a file or its folder there, empty when it
+// belongs to somebody else.
+fn user_of(path: *const u8, out: []u8) {
+    out[0] = 0
+    let all = disk.open_folder(disk.HERE,"/proc",true)
+    if all < 0 || path[0] == 0 { disk.shut(all); return }
+    let own = @syscall(39)
+    var r: disk.Reader
+    if disk.start_reading(&r,all) {
+        while out[0] == 0 {
+            let s = disk.next_name(&r)
+            if s == null { break }
+            if s[0] < '0' || s[0] > '9' { continue }
+            var pid = 0
+            for b in s[..str_len(s)] { pid = pid*10+(b-'0') as i64 }
+            if pid != own && uses(s,path) { program_name(s,out) }
+        }
+        disk.end_reading(&r)
+    }
+    disk.shut(all)
+}
+fn leads(link: *const u8, path: *const u8) -> bool {
+    var to: [4096]u8
+    if disk.read_link(disk.HERE,link,to[..]) <= 0 { return false }
+    let n = str_len(path)
+    return starts(&to,path) && (to[n] == 0 || to[n] == '/')
+}
+fn uses(pid: *const u8, path: *const u8) -> bool {
+    var b: [300]u8
+    var t = txt.Text { at:&b,room:300 }
+    txt.add(&t,"/proc/"); txt.add(&t,pid)
+    let base = t.len
+    txt.add(&t,"/cwd")
+    if leads(&b,path) { return true }
+    t.len = base
+    txt.add(&t,"/fd")
+    let dir = disk.open_folder(disk.HERE,&b,true)
+    if dir < 0 { return false }
+    var yes = false
+    var r: disk.Reader
+    if disk.start_reading(&r,dir) {
+        while !yes {
+            let s = disk.next_name(&r)
+            if s == null { break }
+            t.len = base
+            txt.add(&t,"/fd/"); txt.add(&t,s)
+            yes = leads(&b,path)
+        }
+        disk.end_reading(&r)
+    }
+    disk.shut(dir)
+    return yes
+}
+// The terminal, when it is only a shell that stands there.
+fn program_name(pid: *const u8, out: []u8) {
+    var id: [32]u8
+    keep(id[..],pid)
+    for i in 0..4 {
+        var b: [2048]u8
+        var t = txt.Text { at:&b,room:2048 }
+        txt.add(&t,"/proc/"); txt.add(&t,&id); txt.add(&t,"/stat")
+        let fd = @syscall(2,&b,0x80000,0)
+        if fd < 0 { return }
+        let n = @syscall(0,fd,&b,2047)
+        @syscall(3,fd)
+        // 12 (name) S 11 ... The name may have brackets itself.
+        var from = 0
+        while from < n && b[from] != '(' { from += 1 }
+        var to = n-1
+        while to > from && b[to] != ')' { to -= 1 }
+        if to <= from+1 { return }
+        var name: [64]u8
+        let k = min_i64(63,to-from-1)
+        mem_copy_bytes(&name,&b[from+1],k)
+        name[k] = 0
+        var at = to+4
+        var j = 0
+        while at < n && b[at] >= '0' && b[at] <= '9' && j < 31 { id[j] = b[at]; j += 1; at += 1 }
+        id[j] = 0
+        var shell = false
+        for one in ["sh","bash","fish","zsh","dash"] { if str_equal(one,&name) { shell = true } }
+        if shell && i < 3 && !str_equal(&id,"0") && !str_equal(&id,"1") { continue }
+        // "larp" is Larp.
+        if name[0] >= 'a' && name[0] <= 'z' { name[0] -= 32 }
+        names.shown(name[..k],out)
+        return
+    }
+}

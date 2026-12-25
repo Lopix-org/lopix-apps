@@ -1,0 +1,51 @@
+// explorer [PATH...]     a tab for every folder. A file is shown in its folder.
+import std.io
+import std.mem
+import explorer.about as about
+import explorer.painter as painter
+import explorer.places as places
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.app.rules as rules
+import shared.names as names
+
+const HELP = "explorer [PATH...]\nEvery folder opens in a tab. A file is selected in its folder. trash:/ is the trash."
+var app: kit.App
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
+    var here: [4096]u8
+    var path: [4096]u8
+    if @syscall(79,&here,4096) < 0 { here[0] = 0 }
+    let paths = heap_alloc_zeroed(16*sizeof(names.Path)) as *names.Path
+    if paths == null { return 1 }
+    var n = 0
+    var only_paths = false
+    var code = 0
+    var over = false
+    for i in 1..argc {
+        let s = argv[i]
+        if !only_paths {
+            if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); over = true; break }
+            if str_equal(s,"--version") { io_print("explorer "); io_println(about.VERSION); over = true; break }
+            if str_equal(s,"--") { only_paths = true; continue }
+            if s[0] == '-' { io_eprint("explorer: unknown option "); io_eprintln(s); io_eprintln(HELP); over = true; code = 2; break }
+        }
+        if n == 16 { continue }
+        if places.is_trash(s) { names.path_set(&paths[n],places.TRASH[..]); n += 1; continue }
+        if !rules.whole_path(&here,s,path[..]) { io_eprint("explorer: not a path: "); io_eprintln(s); over = true; code = 2; break }
+        names.path_set(&paths[n],path[..str_len(&path)])
+        n += 1
+    }
+    if !over { code = open(paths,n) }
+    heap_free(paths as *u8)
+    return code
+}
+fn open(paths: *const names.Path, n: i64) -> i64 {
+    let m = window.new_model()
+    if m == null { return 1 }
+    for i in 0..n { window.begin_with(m,&paths[i].text) }
+    let p = window.program()
+    let code = kit.run(&p,m,(null as **const u8)[..0])
+    window.sweep()
+    return code
+}

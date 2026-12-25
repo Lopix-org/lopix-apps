@@ -1,0 +1,281 @@
+// What Explorer says: kinds of files, sizes, dates, numbers, reasons. No window.
+import std.math
+import std.mem
+import std.os
+import lopix.files.pictures as pictures
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+extern "libc.so.6" fn localtime_r(t: *const i64, out: *Clock) -> *Clock
+extern "libc.so.6" fn mktime(t: *Clock) -> i64
+struct Clock { sec: i32, min: i32, hour: i32, day: i32, month: i32, year: i32, week: i32, days: i32, summer: i32, pad: i32, off: i64, zone: *const u8 }
+
+// ---- Kinds ----
+
+// In the order of their words, so that sorting by type sorts what is shown.
+enum What: u8 { Archive, Image, Document, File, Folder, Font, Link, Music, Pdf, Picture, Presentation, Program, Script, Settings, Spreadsheet, Text, Video, Web }
+fn word(k: What) -> *const u8 {
+    match k {
+        What.Archive => { return "Archive" }
+        What.Image => { return "Disk image" }
+        What.Document => { return "Document" }
+        What.File => { return "File" }
+        What.Folder => { return "Folder" }
+        What.Font => { return "Font" }
+        What.Link => { return "Link, broken" }
+        What.Music => { return "Music" }
+        What.Pdf => { return "PDF" }
+        What.Picture => { return "Picture" }
+        What.Presentation => { return "Presentation" }
+        What.Program => { return "Program" }
+        What.Script => { return "Script" }
+        What.Settings => { return "Settings" }
+        What.Spreadsheet => { return "Spreadsheet" }
+        What.Text => { return "Text" }
+        What.Video => { return "Video" }
+        What.Web => { return "Web page" }
+    }
+}
+fn is_one_of(list: *const u8, ending: []const u8) -> bool {
+    let n = str_len(list)
+    var i = 0
+    while i < n {
+        var k = i
+        while k < n && list[k] != ' ' { k += 1 }
+        if k-i == ending.len {
+            var same = true
+            for j in 0..ending.len { var c = ending[j]; if c >= 'A' && c <= 'Z' { c += 32 }; if c != list[i+j] { same = false; break } }
+            if same { return true }
+        }
+        i = k+1
+    }
+    return false
+}
+// By the name alone, as no file is opened for a list. Mode tells programs.
+fn kind_of(name: []const u8, folder: bool, broken: bool, mode: u32) -> What {
+    if folder { return What.Folder }
+    if broken { return What.Link }
+    var at = name.len
+    for i in 1..name.len rev { if name[i] == '.' { at = i+1; break } }
+    let e = name[at..]
+    if e.len > 0 && e.len < 12 {
+        if is_one_of("txt md markdown log rst nfo tex c h cc cpp hpp rs go fsc java kt ts css scss sql patch diff csv tsv srt org adoc",e) { return What.Text }
+        if is_one_of("jpg jpeg png svg gif webp bmp tif tiff heic avif ico xcf kra psd raw cr2 nef arw jxl xpm ppm",e) { return What.Picture }
+        if is_one_of("mp3 flac ogg oga opus wav m4a aac wma aiff mid midi m3u m3u8",e) { return What.Music }
+        if is_one_of("mp4 mkv webm avi mov wmv flv m4v mpg mpeg ogv 3gp vob",e) { return What.Video }
+        if is_one_of("odt doc docx rtf pages epub mobi ott",e) { return What.Document }
+        if is_one_of("ods xls xlsx xlsm ots",e) { return What.Spreadsheet }
+        if is_one_of("odp ppt pptx otp",e) { return What.Presentation }
+        if is_one_of("pdf ps eps djvu",e) { return What.Pdf }
+        if is_one_of("zip tar gz xz zst bz2 7z rar tgz txz lz4 lzma jar deb rpm cab cpio",e) { return What.Archive }
+        if is_one_of("iso img qcow2 vdi vmdk dmg",e) { return What.Image }
+        if is_one_of("ttf otf woff woff2 ttc",e) { return What.Font }
+        if is_one_of("html htm xhtml url webloc",e) { return What.Web }
+        if is_one_of("sh bash zsh fish py rb pl lua js mjs ps1 bat awk",e) { return What.Script }
+        if is_one_of("conf cfg ini toml yaml yml json xml desktop service rules theme qml plist properties lock",e) { return What.Settings }
+        if is_one_of("appimage exe msi run bin so",e) { return What.Program }
+    }
+    if (mode & 0x49) != 0 { return What.Program }
+    if at == name.len && name.len > 0 {
+        for one in ["README","LICENSE","COPYING","Makefile","AUTHORS","NEWS","TODO","CHANGELOG","fstab","hosts","hostname","passwd","group","profile"] {
+            if str_len(one) == name.len && mem_cmp_bytes(one,name.ptr,name.len) == 0 { return What.Text }
+        }
+    }
+    return What.File
+}
+// The drawing for it. Paper is what most of them are.
+fn thing(k: What) -> i64 {
+    match k {
+        What.Folder => { return pictures.Thing.Folder }
+        What.Picture,What.Video => { return pictures.Thing.Photo }
+        What.Music => { return pictures.Thing.Music }
+        What.Web => { return pictures.Thing.Browser }
+        What.Script,What.Program => { return pictures.Thing.Terminal }
+        What.Image => { return pictures.Thing.Drive }
+        _ => { return pictures.Thing.Document }
+    }
+}
+
+// ---- Numbers ----
+
+// 2,140
+fn count(t: *txt.Text, n: i64) {
+    if n < 0 { txt.add(t,"-"); count(t,-n); return }
+    if n >= 1000 {
+        count(t,n/1000)
+        txt.add(t,",")
+        let rest = n%1000
+        if rest < 100 { txt.add(t,"0") }
+        if rest < 10 { txt.add(t,"0") }
+        txt.add_number(t,rest)
+        return
+    }
+    txt.add_number(t,n)
+}
+// "1 item", "12 items"
+fn many(t: *txt.Text, n: i64, one: *const u8, more: *const u8) {
+    count(t,n)
+    txt.add(t," ")
+    if n == 1 { txt.add(t,one) } else { txt.add(t,more) }
+}
+// As in the reference layouts one KB is 1,024 bytes: 6.8 MB, 38 MB, 182 GB.
+fn size(t: *txt.Text, n: i64) {
+    if n < 1024 { many(t,max_i64(0,n),"byte","bytes"); return }
+    let units = ["KB","MB","GB","TB","PB"]
+    var i = 0
+    var unit = 1024
+    // 1023.6 KB would be shown as 1,024 KB.
+    while i < 4 && n >= unit*1023 { unit *= 1024; i += 1 }
+    let tenths = n/unit*10+(n%unit*10+unit/2)/unit
+    if tenths < 100 && tenths%10 != 0 && i > 0 { txt.add_number(t,tenths/10); txt.add(t,"."); txt.add_number(t,tenths%10) }
+    else { count(t,(tenths+5)/10) }
+    txt.add(t," ")
+    txt.add(t,units[i])
+}
+// In a list small files are all "1 KB", so that the column can be compared.
+fn size_cell(t: *txt.Text, n: i64) {
+    if n <= 0 { txt.add(t,"0 KB"); return }
+    if n < 1024 { txt.add(t,"1 KB"); return }
+    size(t,n)
+}
+
+// ---- Dates ----
+
+fn month(i: i32) -> *const u8 {
+    let all = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    if i < 0 || i > 11 { return "" }
+    return all[i as i64]
+}
+fn two(t: *txt.Text, n: i32) { if n < 10 { txt.add(t,"0") }; txt.add_number(t,n as i64) }
+fn clock(t: *txt.Text, c: *const Clock) { two(t,c.hour); txt.add(t,":"); two(t,c.min) }
+// 0 the same day, 1 the day before, else more. Not by hours, as days have 23 to 25.
+fn days_ago(c: *const Clock, now: *const Clock) -> i64 {
+    if c.year == now.year && c.days == now.days { return 0 }
+    var d = *now
+    d.day -= 1
+    d.hour = 12
+    d.summer = -1
+    mktime(&d)
+    if c.year == d.year && c.days == d.days { return 1 }
+    return 2
+}
+fn split(ns: i64) -> Clock {
+    var c: Clock
+    var s = ns/1000000000
+    if ns < 0 && ns%1000000000 != 0 { s -= 1 }
+    localtime_r(&s,&c)
+    return c
+}
+// "Today, 09:12", "Yesterday, 18:02", "18 Dec 2026". Now is for tests, else 0.
+fn date(t: *txt.Text, ns: i64, at: i64) {
+    let c = split(ns)
+    let now = split(or_now(at))
+    match days_ago(&c,&now) {
+        0 => { txt.add(t,"Today, "); clock(t,&c) }
+        1 => { txt.add(t,"Yesterday, "); clock(t,&c) }
+        _ => {
+            let m = month(c.month)
+            txt.add_number(t,c.day as i64); txt.add(t," ")
+            // June and July keep their four letters, as people write them.
+            var n = min_i64(3,str_len(m))
+            if str_len(m) == 4 { n = 4 }
+            txt.add_bytes(t,m[..n]); txt.add(t," "); txt.add_number(t,c.year as i64+1900)
+        }
+    }
+}
+// "23 December 2026, 18:02", without the time for a line of details.
+fn long_date(t: *txt.Text, ns: i64, time: bool) {
+    let c = split(ns)
+    txt.add_number(t,c.day as i64); txt.add(t," "); txt.add(t,month(c.month)); txt.add(t," "); txt.add_number(t,c.year as i64+1900)
+    if time { txt.add(t,", "); clock(t,&c) }
+}
+// "41 KB, 2 December 2026" and "48 KB, yesterday 18:02" in a question.
+fn told_date(t: *txt.Text, ns: i64, at: i64) {
+    let c = split(ns)
+    let now = split(or_now(at))
+    match days_ago(&c,&now) {
+        0 => { txt.add(t,"today "); clock(t,&c) }
+        1 => { txt.add(t,"yesterday "); clock(t,&c) }
+        _ => { long_date(t,ns,false) }
+    }
+}
+fn or_now(at: i64) -> i64 {
+    if at != 0 { return at }
+    var pair: [2]i64
+    @syscall(228,0,&pair)
+    return pair[0]*1000000000+pair[1]
+}
+// "about 2 minutes left". Nothing when nobody can know yet.
+fn left(t: *txt.Text, ms: i64) {
+    if ms < 0 { return }
+    if ms < 8000 { txt.add(t,"a few seconds left"); return }
+    if ms < 55000 { txt.add(t,"about "); txt.add_number(t,(ms/10000+1)*10); txt.add(t," seconds left"); return }
+    let minutes = (ms+30000)/60000
+    if minutes < 60 { txt.add(t,"about "); many(t,max_i64(1,minutes),"minute","minutes"); txt.add(t," left"); return }
+    txt.add(t,"about "); many(t,(minutes+30)/60,"hour","hours"); txt.add(t," left")
+}
+
+// ---- What did not work ----
+
+fn reason(error: i64) -> *const u8 {
+    match error {
+        disk.DENIED,disk.NOT_ALLOWED => { return "You have no permission for it" }
+        disk.NOT_THERE => { return "It is not there any more" }
+        disk.THERE => { return "There is something with this name already" }
+        disk.FULL,disk.QUOTA => { return "The drive is full" }
+        disk.READ_ONLY => { return "The drive can only be read" }
+        disk.NAME_TOO_LONG => { return "The name is too long for this drive" }
+        disk.INVALID,disk.BAD_NAME => { return "This drive does not take such a name" }
+        disk.INTO_ITSELF => { return "A folder cannot go into itself" }
+        disk.NO_TRASH => { return "This drive has no trash" }
+        disk.CHANGED => { return "Another program changed it meanwhile" }
+        disk.SPECIAL => { return "It is not a file but a device or a pipe" }
+        disk.TOO_DEEP => { return "Its folders are too deep in each other" }
+        disk.MOUNTED => { return "Another drive is in this folder" }
+        disk.BAD_TRASH => { return "The trash does not say where it was" }
+        disk.NO_MEMORY => { return "There is not enough memory" }
+        27 => { return "The file is too large for this drive" }
+        5 => { return "The drive could not be read or written" }
+        16,26 => { return "Another program is using it" }
+        19,6,107,116 => { return "The drive is not connected any more" }
+        _ => { return "The system refused it" }
+    }
+}
+// "You can read and change it. Others can read it."
+fn access(t: *txt.Text, mode: u32, mine: bool, group: bool, root: bool) {
+    var own = mode & 7
+    if group { own = (mode >> 3) & 7 }
+    if mine { own = (mode >> 6) & 7 }
+    if root { own = 7 }
+    if (own & 6) == 6 { txt.add(t,"You can read and change it.") }
+    else if (own & 4) != 0 { txt.add(t,"You can read it.") }
+    else if (own & 2) != 0 { txt.add(t,"You can only write into it.") }
+    else { txt.add(t,"You may not open it.") }
+    var other = mode & 7
+    if mine { other = other | (mode >> 3) & 7 }
+    if (other & 2) != 0 { txt.add(t," Others can change it.") }
+    else if (other & 4) != 0 { txt.add(t," Others can read it.") }
+    else { txt.add(t," Others cannot see what is in it.") }
+}
+// “X”, shortened in the middle when it is very long, so that the ending stays.
+fn quoted(t: *txt.Text, name: *const u8) {
+    let n = str_len(name)
+    txt.add(t,"“")
+    if n <= 90 { txt.add(t,name) }
+    else {
+        var a = 56
+        var b = n-28
+        while a > 0 && (name[a] & 192) == 128 { a -= 1 }
+        while b < n && (name[b] & 192) == 128 { b += 1 }
+        txt.add_bytes(t,name[..a]); txt.add(t,"…"); txt.add_bytes(t,name[b..n])
+    }
+    txt.add(t,"”")
+}
+// The last part of a path, for the eye. Out has 1024 bytes.
+fn last_name(path: *const u8, out: []u8) {
+    let n = str_len(path)
+    var at = n
+    while at > 0 && path[at-1] != '/' { at -= 1 }
+    names.shown(path[at..n],out)
+}

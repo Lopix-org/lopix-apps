@@ -19,16 +19,20 @@ ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr -
 PREFIX ?= /usr/local
 SHARE := $(DESTDIR)$(PREFIX)/share
 
-.PHONY: all clean larp run install
-all: larp
-larp: $(BUILD)/src/larp/main
-# Opens it on your desktop: make run
-run: larp
-	$(BUILD)/src/larp/main
-install: larp
-	install -Dm755 $(BUILD)/src/larp/main $(DESTDIR)$(PREFIX)/bin/larp
-	install -Dm644 data/org.lopix.Larp.desktop $(SHARE)/applications/org.lopix.Larp.desktop
-	install -Dm644 data/org.lopix.Larp.svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.Larp.svg
+.PHONY: all clean larp explorer run run-larp run-explorer install install-larp install-explorer
+all: larp explorer
+larp explorer: %: $(BUILD)/src/%/main
+# Opens it on your desktop: make run-explorer
+run: run-larp
+run-larp run-explorer: run-%: %
+	$(BUILD)/src/$*/main
+install: install-larp install-explorer
+NAME_larp := Larp
+NAME_explorer := Explorer
+install-larp install-explorer: install-%: %
+	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
+	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
+	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg
 # The libraries of the commit in dependencies.lock, never of a working copy.
 $(LIBS)/.ready: dependencies.lock
 	mkdir -p $(LIBS)

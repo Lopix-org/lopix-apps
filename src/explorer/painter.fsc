@@ -1,0 +1,199 @@
+// The other process: explorer --small-views. It reads files that nobody trusts,
+// so when one of them breaks it, or takes too long, only this process ends.
+// A request on standard input is an Order, the answer a Head and its dots.
+import std.math
+import std.mem
+import std.os
+import explorer.jpeg as jpeg
+import lopix.draw.canvas
+import shared.disk as disk
+
+extern "libcairo.so.2" fn cairo_image_surface_create_from_png(path: *const u8) -> *void
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_format(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "librsvg-2.so.2" fn rsvg_handle_new_from_data(data: *const u8, size: i64, error: **void) -> *void
+extern "librsvg-2.so.2" fn rsvg_handle_get_intrinsic_size_in_pixels(h: *void, wide: *f64, high: *f64) -> i32
+extern "librsvg-2.so.2" fn rsvg_handle_render_document(h: *void, cr: *void, box: *const f64, error: **void) -> i32
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+
+const OPTION = "--small-views"
+const SIDE_MOST = 1024
+const FILE_MOST = 200000000
+struct Order { side: i64, path: [4096]u8 }
+// Without a picture wide is zero. The dots are premultiplied ARGB.
+struct Head { wide: i64, high: i64, whole_wide: i64, whole_high: i64 }
+struct Limit { soft: i64, hard: i64 }
+
+fn read_all(fd: i64, out: *u8, n: i64) -> bool {
+    var at = 0
+    while at < n {
+        let k = os_read(fd,out+at,n-at)
+        if k <= 0 { if k == -4 { continue }; return false }
+        at += k
+    }
+    return true
+}
+fn write_all(fd: i64, s: *const u8, n: i64) -> bool {
+    var at = 0
+    while at < n {
+        let k = os_write(fd,s+at,n-at)
+        if k <= 0 { if k == -4 { continue }; return false }
+        at += k
+    }
+    return true
+}
+fn serve() -> i64 {
+    // Ends with Explorer. No new rights, 2 GB at most, no core, behind other work.
+    @syscall(157,1,9,0,0,0)
+    @syscall(157,38,1,0,0,0)
+    let room = Limit { soft:2147483648,hard:2147483648 }
+    @syscall(302,0,9,&room,0)
+    let none = Limit {}
+    @syscall(302,0,4,&none,0)
+    @syscall(302,0,1,&none,0)
+    @syscall(141,0,0,10)
+    var q: Order
+    while read_all(0,&q as *u8,sizeof(Order)) {
+        q.path[4095] = 0
+        var h: Head
+        let dots = draw(&q.path,layout_side(q.side),&h)
+        if dots == null { h.wide = 0; h.high = 0 }
+        var ok = write_all(1,&h as *const u8,sizeof(Head))
+        if dots != null {
+            if ok { ok = write_all(1,dots as *const u8,h.wide*h.high*4) }
+            heap_free(dots as *u8)
+        }
+        if !ok { return 0 }
+    }
+    return 0
+}
+fn layout_side(n: i64) -> i64 { return max_i64(1,min_i64(n,SIDE_MOST)) }
+fn new_bytes(n: i64) -> *u8 {
+    if n < 1 || n > FILE_MOST { return null }
+    return heap_alloc(n)
+}
+// The caller frees the dots.
+fn draw(path: *const u8, side: i64, h: *Head) -> *u32 {
+    var info: disk.Info
+    if disk.look(disk.HERE,path,true,&info) != 0 || info.kind != disk.Kind.File || info.size < 8 || info.size > FILE_MOST { return null }
+    let fd = @syscall(2,path,0x80800,0)
+    if fd < 0 { return null }
+    let data = new_bytes(info.size)
+    if data == null { disk.shut(fd); return null }
+    let ok = read_all(fd,data,info.size)
+    disk.shut(fd)
+    var out: *u32
+    if ok {
+        let d = (data as *const u8)[..info.size]
+        if jpeg.is_jpeg(d) { out = of_jpeg(d,side,h) }
+        else if d.len > 24 && d[0] == 137 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' { out = of_png(path,d,side,h) }
+        else { out = of_svg(d,side,h) }
+    }
+    heap_free(data)
+    return out
+}
+fn of_jpeg(d: []const u8, side: i64, h: *Head) -> *u32 {
+    var p: jpeg.Picture
+    if !jpeg.read(d,side,&p) { return null }
+    h.whole_wide = p.whole_wide
+    h.whole_high = p.whole_high
+    let out = shrink(p.dots,p.wide,p.high,p.wide,side,h)
+    heap_free(p.dots as *u8)
+    return out
+}
+fn of_png(path: *const u8, d: []const u8, side: i64, h: *Head) -> *u32 {
+    let wide = jpeg.number(d,16,4,false)
+    let high = jpeg.number(d,20,4,false)
+    if wide < 1 || high < 1 || wide > 32767 || high > 32767 || wide*high > 200000000 { return null }
+    let s = cairo_image_surface_create_from_png(path)
+    var out: *u32
+    let format = cairo_image_surface_get_format(s)
+    if cairo_surface_status(s) == 0 && (format == 0 || format == 1) {
+        let data = cairo_image_surface_get_data(s)
+        let w = cairo_image_surface_get_width(s) as i64
+        let q = cairo_image_surface_get_height(s) as i64
+        let stride = cairo_image_surface_get_stride(s) as i64/4
+        if data != null && w > 0 && q > 0 {
+            // Without alpha the top byte is anything.
+            if format == 1 { let all = data as *u32; for i in 0..stride*q { all[i] = all[i] | 0xff000000u32 } }
+            h.whole_wide = w
+            h.whole_high = q
+            out = shrink(data as *u32,w,q,stride,side,h)
+        }
+    }
+    cairo_surface_destroy(s)
+    return out
+}
+fn of_svg(d: []const u8, side: i64, h: *Head) -> *u32 {
+    var i = 0
+    while i < d.len && (d[i] <= 32 || d[i] >= 0xbb) { i += 1 }
+    if i >= d.len || (d[i] != '<' && d[i] != 0x1f) { return null }
+    let svg = rsvg_handle_new_from_data(d.ptr,d.len,null)
+    if svg == null { return null }
+    var wide = side as f64
+    var high = side as f64
+    if rsvg_handle_get_intrinsic_size_in_pixels(svg,&wide,&high) != 0 && wide >= 1.0 && high >= 1.0 && wide < 1000000.0 && high < 1000000.0 {
+        h.whole_wide = (wide+0.5) as i64
+        h.whole_high = (high+0.5) as i64
+    } else { wide = side as f64; high = wide }
+    var by = side as f64/wide
+    if high > wide { by = side as f64/high }
+    let w = max_i64(1,min_i64(side,(wide*by+0.5) as i64))
+    let q = max_i64(1,min_i64(side,(high*by+0.5) as i64))
+    let s = cairo_image_surface_create(0,w as i32,q as i32)
+    let cr = cairo_create(s)
+    let box = [0.0,0.0,w as f64,q as f64]
+    let ok = rsvg_handle_render_document(svg,cr,&box[0],null) != 0
+    cairo_destroy(cr)
+    cairo_surface_flush(s)
+    var out: *u32
+    let data = cairo_image_surface_get_data(s)
+    if ok && data != null { out = shrink(data as *u32,w,q,cairo_image_surface_get_stride(s) as i64/4,side,h) }
+    cairo_surface_destroy(s)
+    g_object_unref(svg)
+    return out
+}
+fn new_dots(n: i64) -> *u32 {
+    if n < 1 || n > SIDE_MOST*SIDE_MOST { return null }
+    return heap_alloc(n*4) as *u32
+}
+// Every dot is the mean of those that it stands for. Small ones stay as they are.
+fn shrink(from: *const u32, w: i64, q: i64, stride: i64, side: i64, h: *Head) -> *u32 {
+    var ow = w
+    var oh = q
+    if w > side || q > side {
+        if w >= q { ow = side; oh = max_i64(1,(q*side+w/2)/w) } else { oh = side; ow = max_i64(1,(w*side+q/2)/q) }
+    }
+    let out = new_dots(ow*oh)
+    if out == null { return null }
+    for y in 0..oh {
+        let y0 = y*q/oh
+        let y1 = max_i64(y0+1,(y+1)*q/oh)
+        for x in 0..ow {
+            let x0 = x*w/ow
+            let x1 = max_i64(x0+1,(x+1)*w/ow)
+            var a = 0u64
+            var r = 0u64
+            var g = 0u64
+            var b = 0u64
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let d = from[yy*stride+xx] as u64
+                    a += d >> 24
+                    r += d >> 16 & 255
+                    g += d >> 8 & 255
+                    b += d & 255
+                }
+            }
+            let n = ((y1-y0)*(x1-x0)) as u64
+            let half = n/2
+            out[y*ow+x] = ((a+half)/n << 24 | (r+half)/n << 16 | (g+half)/n << 8 | (b+half)/n) as u32
+        }
+    }
+    h.wide = ow
+    h.high = oh
+    return out
+}

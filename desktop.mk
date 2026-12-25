@@ -1,17 +1,23 @@
 # The applications on a private desktop with a real window manager:
 #   make -j2 -f desktop.mk larp-lopix larp-sonic
+#   make -j2 -f desktop.mk explorer-lopix explorer-sonic
 # Pictures are in build/desktop.
 include Makefile
 SERVER ?= ../lopix-server/build/lopix-server
 WM ?= ../lopix-desktop/build/lopix-wm
+# Another drive.
+DRIVES := --tmpfs /other --size 4194304 --tmpfs /small
 system = $(lastword $(subst -, ,$@))
 program = $(firstword $(subst -, ,$@))
 
-.PHONY: larp-lopix larp-sonic
+ALL := larp-lopix larp-sonic explorer-lopix explorer-sonic
+.PHONY: $(ALL)
 larp-lopix larp-sonic: $(BUILD)/src/larp/main $(BUILD)/tests/larp/desktop
+explorer-lopix explorer-sonic: $(BUILD)/src/explorer/main $(BUILD)/tests/explorer/desktop $(BUILD)/src/larp/main
+$(ALL):
 	mkdir -p build/desktop/$@
 	$(MAKE) -s install DESTDIR=$(abspath build/stage-$@) PREFIX=
 	timeout -k 3s 100s $(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --setenv QT_QPA_PLATFORM xcb --setenv LIBGL_ALWAYS_SOFTWARE 1 \
 		--perms 1777 --dir /tmp/.X11-unix --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
-		--ro-bind $(abspath build/stage-$@/share) /tmp/home/.local/share --ro-bind $(abspath tests) /tests --ro-bind $(abspath $(SERVER)) /server --ro-bind $(abspath $(WM)) /wm \
+		--ro-bind $(abspath build/stage-$@/share) /tmp/home/.local/share --ro-bind $(abspath tests) /tests --ro-bind $(abspath $(SERVER)) /server --ro-bind $(abspath $(WM)) /wm $(DRIVES) \
 		--bind $(abspath build/desktop/$@) /output /suite/tests/$(program)/desktop $(system)

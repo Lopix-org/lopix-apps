@@ -1,0 +1,455 @@
+// What is done with files: open, copy, move, rename, trash, Undo. The work runs
+// in explorer.work, here it begins and ends.
+import std.math
+import std.mem
+import explorer.about as about
+import explorer.apps as apps
+import explorer.drives as drives
+import explorer.listing as listing
+import explorer.pane as pn
+import explorer.places as places
+import explorer.sheets as sheets
+import explorer.tasks as tasks
+import explorer.window as window
+import explorer.words as words
+import explorer.work as work
+import lopix.app.kit as kit
+import lopix.files.handlers as handlers
+import lopix.ui.long_rows
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+// ---- Opening ----
+
+const MOST_TABS = 12
+// All selected ones. The first folder opens here, others in tabs.
+fn open(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
+    if p.show == pn.Show.Trash { kit.notice(w,window.Id.Open,"Restore it first, then it can be opened",null); return }
+    let paths = pn.chosen(p,w)
+    let files = kit.many[*const u8](w,paths.len)
+    let folders = kit.many[*const u8](w,paths.len)
+    var n = 0
+    var k = 0
+    var row = long_next_selected(&p.rows,0)
+    for path in paths {
+        if row < 0 { break }
+        if listing.row(&p.l,row).folder { folders[k] = path; k += 1 } else { files[n] = path; n += 1 }
+        row = long_next_selected(&p.rows,row+1)
+    }
+    if n > 0 { open_files(w,files[..n]) }
+    if k > MOST_TABS { kit.notice(w,window.Id.Open,"These are too many folders to open at once",null); return }
+    for i in 1..k { let _ = window.add_tab(m,w,folders[i],false) }
+    if k > 0 { window.go(m,w,folders[0],null) }
+}
+fn no_app(w: *kit.Window, path: *const u8) {
+    var b: [400]u8
+    var name: [1024]u8
+    var out = txt.Text { at:&b,room:400 }
+    words.last_name(path,name[..])
+    txt.add(&out,"No program opens "); words.quoted(&out,&name); txt.add(&out,". Choose one with “Open with”.")
+    kit.notice(w,window.Id.Open,&b,null)
+}
+// Files of one kind go to one start of their program.
+fn open_files(w: *kit.Window, paths: []const *const u8) {
+    if paths.len > apps.AT_ONCE { kit.notice(w,window.Id.Open,"These are too many files to open at once",null); return }
+    var done: [apps.AT_ONCE]bool
+    for i in 0..paths.len {
+        if done[i] { continue }
+        let kind = handlers.local(paths[i])
+        var one: [1]apps.App
+        if apps.fitting(&kind,one[..]) == 0 { no_app(w,paths[i]); done[i] = true; continue }
+        var best: [8]apps.App
+        apps.fitting(&kind,best[..])
+        var same: [apps.AT_ONCE]*const u8
+        var n = 0
+        for j in i..paths.len {
+            if done[j] { continue }
+            let other = handlers.local(paths[j])
+            if j > i && !str_equal(&other.key,&kind.key) { continue }
+            same[n] = paths[j]
+            n += 1
+            done[j] = true
+        }
+        start_app(w,&best[0].id,same[..n])
+    }
+}
+fn start_app(w: *kit.Window, id: *const u8, paths: []const *const u8) {
+    if apps.launch(id,paths) { return }
+    kit.notice(w,window.Id.Open,"The program could not be started",null)
+}
+fn has_larp(m: *window.Model) -> bool {
+    if m.larp == 0 {
+        let kind = handlers.mime("application/octet-stream")
+        m.larp = 1
+        if desktop_file(about.LARP) { m.larp = 2 }
+    }
+    return m.larp == 2
+}
+fn desktop_file(id: *const u8) -> bool {
+    let app = handlers.g_desktop_app_info_new(id)
+    if app == null { return false }
+    handlers.g_object_unref(app)
+    return true
+}
+
+// ---- Jobs ----
+
+fn run(m: *window.Model, w: *kit.Window, @consume t: *tasks.Task) -> bool {
+    t.job.tell = window.job_told
+    t.job.data = w as *void
+    if !tasks.put(&m.jobs,t) {
+        kit.notice(w,window.Id.Work,"Wait until the other work is done",null)
+        if t.of != null { let was = t.of; tasks.drop_task(t); tasks.push(&m.jobs,was) } else { tasks.drop_task(t) }
+        return false
+    }
+    kit.after(w,window.Id.Tick,520)
+    return true
+}
+fn with_items(kind: work.Work, paths: []const *const u8) -> *tasks.Task {
+    let t = tasks.new_task(kind)
+    if t == null || paths.len == 0 { if t != null { tasks.drop_task(t) }; return null }
+    for path in paths { if !tasks.add(t,path) { tasks.drop_task(t); return null } }
+    return t
+}
+fn place_of(m: *const window.Model, path: *const u8, out: []u8) {
+    for &d in m.drives[..m.drive_count] { if !d.system && str_equal(&d.path,path) { places.keep(out,&d.name); return } }
+    if str_equal(path,&m.home) { places.keep(out,"Home"); return }
+    var name: [1024]u8
+    words.last_name(path,name[..])
+    if name[0] == 0 { places.keep(out,"System"); return }
+    var t = txt.Text { at:out.ptr,room:out.len }
+    txt.add(&t,&name)
+}
+fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *const u8, moving: bool, pane: i64, cut: bool) {
+    var kind = work.Work.Copy
+    if moving { kind = work.Work.Move }
+    let t = with_items(kind,paths)
+    if t == null { return }
+    t.pane = pane
+    t.cut = cut
+    place_of(m,folder,t.place[..])
+    if !work.set_target(t.job,folder) { tasks.drop_task(t); return }
+    let _ = run(m,w,t)
+}
+fn parent_is(path: *const u8, folder: *const u8) -> bool {
+    var up: names.Path
+    var name: [256]u8
+    return names.split(path[..str_len(path)],&up,&name) && str_equal(&up.text,folder)
+}
+fn all_in(paths: []const *const u8, folder: *const u8) -> bool {
+    for path in paths { if !parent_is(path,folder) { return false } }
+    return true
+}
+fn pasted(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
+    if a.files.len == 0 { kit.notice(w,window.Id.Paste,"No files were copied",null); return }
+    let why = window.no_new(p)
+    if why != null { kit.notice(w,window.Id.Paste,why,null); return }
+    let moving = a.value == kit.DropKind.Move as i64
+    if moving && all_in(a.files,&p.path) { return }
+    carry(m,w,a.files,&p.path,moving,p.number,moving)
+}
+fn dropped(m: *window.Model, w: *kit.Window, a: *const kit.Action) {
+    let t = window.current(m)
+    var p = window.active(m)
+    if t == null || a.files.len == 0 { kit.refuse_drop(w); return }
+    if a.id == window.Id.Files as i64 { p = t.one }
+    if a.id == window.Id.Others as i64 { p = t.two }
+    var folder: names.Path
+    if a.id == window.Id.Places as i64 {
+        let path = window.side_path(m,a.row)
+        if path == null || path[0] == 0 { kit.refuse_drop(w); return }
+        if places.is_trash(path) { throw_away(m,w,a.files,p.number); return }
+        names.path_set(&folder,path[..str_len(path)])
+    } else {
+        if p == null || p.show != pn.Show.Folder { kit.refuse_drop(w); return }
+        names.path_set(&folder,(&p.path)[..str_len(&p.path)])
+        if a.row > 0 && !pn.path_of(p,a.row-1,&folder) { kit.refuse_drop(w); return }
+    }
+    let moving = a.value == kit.DropKind.Move as i64
+    if moving && all_in(a.files,&folder.text) { kit.refuse_drop(w); return }
+    carry(m,w,a.files,&folder.text,moving,p.number,false)
+}
+fn throw_away(m: *window.Model, w: *kit.Window, paths: []const *const u8, pane: i64) {
+    let t = with_items(work.Work.Trash,paths)
+    if t == null { return }
+    t.pane = pane
+    let p = window.pane_of(m,pane)
+    if p != null { beside(p,t) }
+    let _ = run(m,w,t)
+}
+// The one that is selected when these are gone: the next, or the last one before.
+fn beside(p: *pn.Pane, t: *tasks.Task) {
+    if p.show != pn.Show.Folder { return }
+    var row = long_next_selected(&p.rows,0)
+    if row < 0 { return }
+    var after = row
+    while row >= 0 { after = row+1; row = long_next_selected(&p.rows,row+1) }
+    if after >= p.l.row_count { after = p.l.row_count-1; while after >= 0 && long_selected(&p.rows,after) { after -= 1 } }
+    if after >= 0 { places.keep(t.next[..],listing.row(&p.l,after).name) }
+}
+fn new_one(m: *window.Model, w: *kit.Window, p: *pn.Pane, folder: bool) {
+    let why = window.no_new(p)
+    if why != null { kit.notice(w,window.Id.NewFolder,why,null); return }
+    var kind = work.Work.File
+    var name = "New file.txt"
+    if folder { kind = work.Work.Folder; name = "New folder" }
+    let t = tasks.new_task(kind)
+    if t == null { return }
+    t.pane = p.number
+    t.count = 1
+    places.keep(t.first[..],name)
+    if !work.set_target(t.job,&p.path) || !work.set_name(t.job,name) { tasks.drop_task(t); return }
+    let _ = run(m,w,t)
+}
+fn rename(m: *window.Model, w: *kit.Window) {
+    let p = window.active(m)
+    if p == null || p.show == pn.Show.Trash || p.state != pn.State.Ready { return }
+    let row = long_current(&p.rows)
+    if row < 0 || row >= p.l.row_count { return }
+    if p.show == pn.Show.Folder && !p.may_write { kit.notice(w,window.Id.Rename,"You may not change this folder",null); return }
+    let e = listing.row(&p.l,row)
+    let n = str_len(e.shown)
+    // A name with broken letters is shown with marks. Those are not its letters.
+    var stem = n
+    if !e.folder { stem = names.ending(e.shown[..n]) }
+    if stem == 0 { stem = n }
+    let _ = kit.rename(w,window.files_id(m),e.shown,stem)
+}
+fn renamed(m: *window.Model, w: *kit.Window, p: *pn.Pane, row: i64, name: []const u8) {
+    if row < 0 || row >= p.l.row_count { return }
+    if !names.good_name(name) {
+        var why = "A name cannot be empty, “.” or “..”"
+        for b in name { if b == '/' { why = "A name cannot have a / in it" } }
+        if name.len > names.NAME_MAX { why = "This name is too long" }
+        kit.notice(w,window.Id.Rename,why,null)
+        return
+    }
+    var path: names.Path
+    if !pn.path_of(p,row,&path) { return }
+    let one = [&path.text as *const u8]
+    let t = with_items(work.Work.Rename,one[..])
+    if t == null { return }
+    t.pane = p.number
+    if !work.set_name(t.job,kit.text(w,name)) { tasks.drop_task(t); return }
+    let _ = run(m,w,t)
+}
+// Number 0 is the last step.
+fn undo(m: *window.Model, w: *kit.Window, number: i64) {
+    let t = tasks.undo_of(&m.jobs,number)
+    if t == null { if number == 0 { kit.notice(w,window.Id.Undo,"There is nothing to undo",null) }; return }
+    let _ = run(m,w,t)
+}
+fn copy(w: *kit.Window, p: *pn.Pane, cut: bool) {
+    if p.show == pn.Show.Trash || p.chosen == 0 { return }
+    if cut && p.show == pn.Show.Folder && !p.may_write { kit.notice(w,window.Id.Cut,"You may not change this folder. Copy them instead.",null); return }
+    if !kit.copy_files(w,pn.chosen(p,w),cut) { kit.notice(w,window.Id.Copy,"These files could not be copied",null) }
+}
+fn copy_path(w: *kit.Window, p: *pn.Pane) {
+    if p.show == pn.Show.Trash { return }
+    let paths = pn.chosen(p,w)
+    var out: Bag
+    if paths.len == 0 { let _ = kit.copy(w,(&p.path)[..str_len(&p.path)]); return }
+    var n = 0
+    for path in paths { n += str_len(path)+1 }
+    let s = bag_room(&out,n)
+    if s != null {
+        var at = 0
+        for path in paths { let k = str_len(path); mem_copy_bytes(s+at,path,k); s[at+k] = '\n'; at += k+1 }
+        if !kit.copy(w,s[..at-1]) { kit.notice(w,window.Id.CopyPath,"These paths are too long to copy",null) }
+    }
+    bag_close(&out)
+}
+
+// ---- Deleting ----
+
+// Only here something goes for good, and never without this question.
+fn ask_delete(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
+    if p.chosen == 0 { return }
+    var b: [400]u8
+    var out = txt.Text { at:&b,room:400 }
+    txt.add(&out,"Delete ")
+    let e = pn.one(p)
+    if p.chosen == 1 && e != null { words.quoted(&out,e.shown) } else { words.many(&out,p.chosen,"item","items") }
+    txt.add(&out," for good?")
+    // The answer is about these, whatever is selected by then.
+    sheets.keep_doomed(m,pn.chosen(p,w),p.show == pn.Show.Trash)
+    let buttons = ["Cancel","Delete"]
+    let q = kit.Question { title:&b,body:"This cannot be undone.",buttons:buttons[..] }
+    kit.ask(w,window.Id.Sure,&q)
+}
+fn delete_now(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
+    var kind = work.Work.Delete
+    if m.sheet.doomed_trash { kind = work.Work.Forget }
+    let d = &m.sheet.doomed
+    if d.count == 0 { return }
+    let t = with_items(kind,(d.at as **const u8)[..d.count])
+    bag_close(d)
+    if t == null { return }
+    t.pane = p.number
+    beside(p,t)
+    let _ = run(m,w,t)
+}
+fn ask_empty(m: *window.Model, w: *kit.Window) {
+    var l: listing.Listing
+    listing.read_trash(&l)
+    bag_close(&m.sheet.doomed)
+    m.sheet.doomed_trash = true
+    for i in 0..l.count { let _ = bag_add(&m.sheet.doomed,l.at[i].name[..str_len(l.at[i].name)]) }
+    let n = l.count
+    listing.close_listing(&l)
+    if n == 0 { kit.notice(w,window.Id.Empty,"The trash is empty",null); return }
+    var b: [200]u8
+    var out = txt.Text { at:&b,room:200 }
+    txt.add(&out,"Delete "); words.many(&out,n,"item","items"); txt.add(&out," for good?")
+    let buttons = ["Cancel","Delete"]
+    let q = kit.Question { title:&b,body:"This cannot be undone.",buttons:buttons[..] }
+    kit.ask(w,window.Id.Emptying,&q)
+}
+fn empty_now(m: *window.Model, w: *kit.Window) { let p = window.active(m); if p != null { delete_now(m,w,p) } }
+
+// ---- The end of a job ----
+
+fn look(m: *window.Model, w: *kit.Window) {
+    var i = 0
+    while i < m.jobs.count {
+        let t = m.jobs.list[i]
+        if t.waits { if t.stopping { ended(m,w,tasks.take_out(&m.jobs,i)); continue }; i += 1; continue }
+        if work.phase_of(t.job) == work.Phase.Done { ended(m,w,tasks.take_out(&m.jobs,i)); continue }
+        i += 1
+    }
+    let front = tasks.front(&m.jobs,kit.now())
+    if front != null && !front.waits && work.phase_of(front.job) == work.Phase.Asking { sheets.ask_about(m,w,front) }
+    else if kit.panel_open(w,window.Id.Conflict) { kit.close_panel(w) }
+    // For the time that is left, and for a bar that comes late.
+    if m.jobs.count > 0 { kit.after(w,window.Id.Tick,500) }
+}
+// The names that came into the folder of this pane.
+fn results(p: *pn.Pane, t: *const tasks.Task) {
+    bag_close(&p.want)
+    var s = t.job.steps
+    while s != null {
+        if (s.did == work.Did.Made || s.did == work.Did.Moved) && s.to != null && p.want.count < 2000 {
+            var up: names.Path
+            var name: [256]u8
+            if names.split(s.to[..str_len(s.to)],&up,&name) && str_equal(&up.text,&p.path) { let _ = bag_add(&p.want,(&name)[..str_len(&name)]) }
+        }
+        s = s.next
+    }
+}
+fn ended(m: *window.Model, w: *kit.Window, t: *tasks.Task) {
+    var s: work.Seen
+    work.look_at(t.job,&s)
+    if m.sheet.about == t { sheets.answered(m,w) }
+    let p = window.pane_of(m,t.pane)
+    if t.cut && t.kind == work.Work.Move { kit.cut_done(w) }
+    if p != null && p.show == pn.Show.Folder {
+        if t.kind != work.Work.Undo && t.kind != work.Work.Trash && t.kind != work.Work.Delete { results(p,t) }
+        if t.next[0] != 0 { bag_close(&p.want); let _ = bag_add(&p.want,(&t.next)[..str_len(&t.next)]) }
+        if (t.kind == work.Work.Folder || t.kind == work.Work.File) && p.want.count > 0 { p.rename = true }
+        pn.refresh(p)
+    } else if p != null { pn.refresh(p) }
+    // Others may show the same folders, and not everything can be watched.
+    let now = window.current(m)
+    if now != null {
+        if now.one != p { pn.refresh(now.one) }
+        if now.two != null && now.two != p { pn.refresh(now.two) }
+        if now.one.show == pn.Show.Search { searched(now.one,t) }
+        if now.two != null && now.two.show == pn.Show.Search { searched(now.two,t) }
+    }
+    if s.problems > 0 {
+        var a: [100]u8
+        var b: [4096]u8
+        var title = txt.Text { at:&a,room:100 }
+        var body = txt.Text { at:&b,room:4096 }
+        tasks.troubles(t,&title,&body)
+        let one = ["Close"]
+        let q = kit.Question { title:&a,body:&b,buttons:one[..] }
+        kit.ask(w,window.Id.Troubles,&q)
+    }
+    let number = t.number
+    let kind = t.kind
+    var b: [400]u8
+    var out = txt.Text { at:&b,room:400 }
+    let speaks = tasks.told(t,s.files-s.problems,&out)
+    if s.stopped && tasks.is_long(kind) { out.len = 0; txt.add(&out,"Stopped. What was complete by then is there.") }
+    let back = tasks.keep(&m.jobs,t)
+    if (speaks && s.files > s.problems) || (s.stopped && tasks.is_long(kind) && back) {
+        var undo_word: *const u8
+        if back { undo_word = "Undo" }
+        kit.notice(w,window.Id.Undone+number,&b,undo_word)
+    }
+}
+// Results that are gone or have another name now.
+fn searched(p: *pn.Pane, t: *const tasks.Task) {
+    var to = 0
+    let l = &p.l
+    for i in 0..l.count {
+        var one: names.Path
+        names.path_set(&one,(&p.top)[..str_len(&p.top)])
+        names.path_down(&one,l.at[i].name[..str_len(l.at[i].name)])
+        var info: disk.Info
+        if disk.look(disk.HERE,&one.text,false,&info) == -disk.NOT_THERE { continue }
+        l.at[to] = l.at[i]
+        to += 1
+    }
+    if to == l.count { return }
+    l.count = to
+    let _ = long_reset(&p.rows,0)
+    let _ = listing.arrange(l,listing.Order.Found,false,true)
+    let _ = long_reset(&p.rows,l.row_count)
+    pn.tally(p)
+}
+
+// ---- Rows of menus, keys, buttons of the bar ----
+
+fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
+    let front = tasks.front(&m.jobs,kit.now())
+    match a.id {
+        window.Id.Open => { open(m,w,p) }
+        window.Id.OpenTab => { for path in pn.chosen(p,w) { let _ = window.add_tab(m,w,path,true) } }
+        window.Id.OpenWindow => { for path in pn.chosen(p,w) { window.open_window(m,w,path); break } }
+        window.Id.With => { if a.row >= 1 && a.row <= m.fit_count { start_app(w,&m.fits[a.row-1].id,pn.chosen(p,w)) } }
+        window.Id.Choose => { sheets.open_chooser(m,w,p) }
+        window.Id.Show => {
+            var path: names.Path
+            var folder: names.Path
+            var name: [256]u8
+            if pn.path_of(p,long_next_selected(&p.rows,0),&path) && names.split(path.text[..path.len],&folder,&name) { window.go(m,w,&folder.text,&name) }
+        }
+        window.Id.Cut => { copy(w,p,true) }
+        window.Id.Copy => { copy(w,p,false) }
+        window.Id.CopyPath => { copy_path(w,p) }
+        window.Id.Paste => { kit.paste_files(w,window.Id.Paste) }
+        window.Id.Rename => { rename(m,w) }
+        window.Id.Trash => {
+            if p.show == pn.Show.Trash { ask_delete(m,w,p); return }
+            if p.chosen > 0 { throw_away(m,w,pn.chosen(p,w),p.number) }
+        }
+        window.Id.Delete => { ask_delete(m,w,p) }
+        window.Id.Restore => {
+            if p.show != pn.Show.Trash || p.chosen == 0 { return }
+            let t = with_items(work.Work.Restore,pn.chosen(p,w))
+            if t == null { return }
+            let e = pn.one(p)
+            if e != null { places.keep(t.first[..],e.shown) }
+            t.pane = p.number
+            let _ = run(m,w,t)
+        }
+        window.Id.Empty,window.Id.SideEmpty => { ask_empty(m,w) }
+        window.Id.NewFolder => { new_one(m,w,p,true) }
+        window.Id.NewFile => { new_one(m,w,p,false) }
+        window.Id.Undo => { undo(m,w,0) }
+        window.Id.Properties => { sheets.open_properties(m,w,p) }
+        window.Id.Larp => {
+            let here = [&p.path as *const u8]
+            start_app(w,about.LARP,here[..])
+        }
+        window.Id.Pause => { if front != null { var s: work.Seen; work.look_at(front.job,&s); tasks.pause(front,!s.paused) } }
+        window.Id.Cancel => { if front != null { front.stopping = true; work.stop(front.job) } }
+        window.Id.Answer => { if front != null { m.sheet.about = null; sheets.ask_about(m,w,front) } }
+        window.Id.Retry => { if front != null { work.answer(front.job,work.Answer.Go,false) } }
+        _ => {}
+    }
+}

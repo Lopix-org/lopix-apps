@@ -6,6 +6,7 @@ import std.os
 import shared.disk as disk
 import shared.names as names
 import explorer.trash as trash
+import explorer.words as words
 import shared.bag
 
 extern "libglib-2.0.so.0" fn g_utf8_collate_key_for_filename(@reads_cstr s: *const u8, len: i64) -> *u8
@@ -18,13 +19,16 @@ const ENTRY_LIMIT = 500000
 struct Entry {
     name: *const u8, shown: *const u8, from: *const u8,
     size: i64, changed: i64, mode: u32, kind: disk.Kind, folder: bool, hidden: bool, broken: bool,
-    key: *const u8, first: u64, ending: *const u8,
+    what: words.What, key: *const u8, first: u64,
 }
-enum Order { Name, Size, Kind, Changed }
+// Found is the order of a search, the nearest first.
+enum Order { Name, Size, Kind, Changed, Found }
 struct Listing {
     keep: Bag, at: *Entry, count: i64, room: i64, error: i64, cut: bool,
     // Rows as they are shown: places in at.
     rows: *i32, row_count: i64, order: Order, back: bool, hidden: bool,
+    // Folders among the files.
+    mixed: bool,
 }
 fn new_entries(n: i64) -> *Entry {
     if n < 1 || n > 2*ENTRY_LIMIT { return null }
@@ -85,7 +89,7 @@ fn show(l: *Listing, e: *Entry, last: []const u8) -> bool {
     if n != last.len || mem_cmp_bytes(&room,last.ptr,n) != 0 || e.shown[n] != 0 || e.shown != e.name { e.shown = bag_text(&l.keep,room[..n]) }
     if e.shown == null { return false }
     e.hidden = last.len > 0 && last[0] == '.'
-    e.ending = e.shown+names.ending(e.shown[..str_len(e.shown)])
+    e.what = words.kind_of(last,e.folder,e.broken,e.mode)
     let fold = g_utf8_casefold(e.shown,-1)
     if fold == null { return false }
     let key = g_utf8_collate_key_for_filename(fold,-1)
@@ -144,7 +148,18 @@ fn one_trashed(data: *void, file: *const u8, n: *const trash.Note, i: *const dis
         while at > 0 && n.path.text[at-1] != '/' { at -= 1 }
         last = n.path.text[at..n.path.len]
         var room: [4096]u8
-        let k = names.shown(n.path.text[..max_i64(at-1,0)],room[..])
+        var whole: names.Path
+        names.path_set(&whole,""[..])
+        // The note on another drive counts from where the drive begins.
+        if n.path.text[0] != '/' {
+            var top = 0
+            let dot = "/.Trash"
+            while top+7 < note.len && mem_cmp_bytes(&note[top],dot,7) != 0 { top += 1 }
+            names.path_put(&whole,note[..top])
+            if at > 1 { names.path_put(&whole,"/"[..]) }
+        }
+        names.path_put(&whole,n.path.text[..max_i64(at-1,0)])
+        let k = names.shown(whole.text[..whole.len],room[..])
         e.from = bag_text(&l.keep,room[..k])
     }
     if e.name == null || !show(l,e,last) { l.count -= 1; l.error = disk.NO_MEMORY; return false }
@@ -164,30 +179,20 @@ fn compare_names(a: *const Entry, b: *const Entry) -> i64 {
     while a.name[i] == b.name[i] && a.name[i] != 0 { i += 1 }
     return a.name[i] as i64-b.name[i] as i64
 }
-fn compare_endings(a: *const u8, b: *const u8) -> i64 {
-    var i = 0
-    loop {
-        var x = a[i]
-        var y = b[i]
-        if x >= 'A' && x <= 'Z' { x += 32 }
-        if y >= 'A' && y <= 'Z' { y += 32 }
-        if x != y { return x as i64-y as i64 }
-        if x == 0 { return 0 }
-        i += 1
-    }
-}
 fn sign(a: i64, b: i64) -> i64 { if a < b { return -1 }; if a > b { return 1 }; return 0 }
-// Folders are always first. Names decide when the rest is the same.
+// Folders are first, unless mixed. Names decide when the rest is the same.
 fn compare(l: *const Listing, x: i32, y: i32) -> i64 {
     let a = l.at+x as i64
     let b = l.at+y as i64
-    if a.folder != b.folder { if a.folder { return -1 }; return 1 }
+    if l.order == Order.Found { return x as i64-y as i64 }
+    if a.folder != b.folder && !l.mixed { if a.folder { return -1 }; return 1 }
     var r = 0
     match l.order {
         Order.Name => {}
         Order.Size => { if !a.folder { r = sign(a.size,b.size) } }
-        Order.Kind => { if !a.folder { r = compare_endings(a.ending,b.ending) } }
+        Order.Kind => { if !a.folder { r = a.what as i64-b.what as i64 } }
         Order.Changed => { r = sign(a.changed,b.changed) }
+        Order.Found => {}
     }
     if r == 0 { r = compare_names(a,b); if l.order != Order.Name { return r } }
     if l.back { return -r }

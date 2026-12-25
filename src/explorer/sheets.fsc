@@ -1,0 +1,669 @@
+// The panels over the window: a name that is taken, something that does not
+// work, properties, and choosing an application.
+import std.math
+import std.mem
+import explorer.apps as apps
+import explorer.drives as drives
+import explorer.listing as listing
+import explorer.measure as measure
+import explorer.pane as pn
+import explorer.places as places
+import explorer.tasks as tasks
+import explorer.window as window
+import explorer.words as words
+import explorer.work as work
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.text as text_draw
+import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.collection
+import lopix.ui.dialog as dialog
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.paint as style
+import lopix.ui.push_button as push
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+struct Chooser {
+    all: apps.Apps, looks: [apps.APPS]looks.Look, has: [apps.APPS]bool,
+    // Those whose name has what was typed.
+    shown: [apps.APPS]i64, count: i64,
+    rows: LongState, find: fields.FieldState, paths: Bag, kind: handlers.Association, always: bool, word: [128]u8,
+}
+struct Sheets {
+    // The job whose question was shown, and the question.
+    about: *tasks.Task, q: work.Question, all: bool, offset: i64,
+    // What a question about deleting is about.
+    doomed: Bag, doomed_trash: bool,
+    // Properties of these.
+    items: Bag, look: looks.Look, name: [256]u8, what: words.What, info: disk.Info, one: bool, trash: bool,
+    sum: *measure.Measure, folder: [4096]u8, drive: drives.Drive, is_drive: bool,
+    kind: handlers.Association, fits: [8]apps.App, fit_count: i64,
+    chooser: *Chooser,
+}
+fn close(m: *window.Model) {
+    let s = &m.sheet
+    bag_close(&s.doomed)
+    end_properties(s)
+    end_chooser(s)
+}
+fn end_properties(s: *Sheets) {
+    if s.sum != null { measure.close_measure(s.sum); s.sum = null }
+    bag_close(&s.items)
+}
+fn end_chooser(s: *Sheets) {
+    let c = s.chooser
+    if c == null { return }
+    s.chooser = null
+    long_close(&c.rows)
+    bag_close(&c.paths)
+    heap_free(c as *u8)
+}
+fn keep_doomed(m: *window.Model, paths: []const *const u8, trash: bool) {
+    bag_close(&m.sheet.doomed)
+    m.sheet.doomed_trash = trash
+    for path in paths { let _ = bag_add(&m.sheet.doomed,path[..str_len(path)]) }
+}
+
+// ---- What all panels share ----
+
+const PAD = 24
+fn paint_headline(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    text_draw.paint_text_centered(c,v.box,v.box.x,v.data as *const u8,dialog.dialog_style(v.theme,0),
+        text_draw.TextOptions { width:v.box.w,rtl:w.view.rtl },v.theme.ink)
+}
+fn headline(w: *kit.Window, id: i64, box: Box, name: *const u8) {
+    kit.drawing(w,box,paint_headline,name as *void)
+    layouts.speak(w,id,1,at.NativeRole.Heading,name,box)
+}
+fn paint_behind(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { style.paint_scrim(c,v.theme,snapped(v.box,v.percent)) }
+fn paint_edge(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    edge_fill(c,v.box,v.percent,5,1,wash(v.theme,v.theme.base,Wash.Frame),v.theme.face)
+}
+// In the middle of the window, darkened behind. The rows for buttons stay in
+// sight, the rest scrolls when the window is low.
+struct Frame { box: Box, room: Box, foot: Box, scrolls: bool }
+fn begin(w: *kit.Window, id: i64, name: *const u8, wide: i64, high: i64, foot: i64, offset: *i64, out: *Frame) -> bool {
+    if !kit.panel_open(w,id) { return false }
+    let a = w.area
+    let bw = max_i64(40,min_i64(wide,a.w-16))
+    let all = PAD+high+18+foot+PAD-4
+    let bh = max_i64(40,min_i64(all,a.h-16))
+    let box = Box { x:a.x+(a.w-bw)/2,y:a.y+(a.h-bh)/2,w:bw,h:bh }
+    kit.drawing(w,a,paint_behind,null)
+    if !kit.panel(w,id,box) { return false }
+    layouts.ground(w,box,layouts.Ground {})
+    let pad = pad_of(w,wide)
+    out.box = box
+    out.foot = Box { x:box.x+pad,y:box.y+box.h-PAD+4-foot,w:bw-2*pad,h:foot }
+    out.room = Box { x:box.x+pad,y:box.y+PAD,w:bw-2*pad,h:high }
+    out.scrolls = bh < all
+    if out.scrolls {
+        let view = Box { x:box.x+pad,y:box.y+8,w:bw-pad-6,h:max_i64(1,out.foot.y-box.y-16) }
+        let r = kit.begin_scroll(w,window.Id.PanelScroll,view,name,high+8,offset)
+        out.room = Box { x:out.room.x,y:r.y+4,w:out.room.w,h:high }
+    }
+    return true
+}
+fn pad_of(w: *kit.Window, wide: i64) -> i64 { if w.area.w-16 < wide { return 14 }; return PAD }
+// How wide the contents will be, to measure them.
+fn inner(w: *kit.Window, wide: i64) -> i64 { return max_i64(20,min_i64(wide,w.area.w-16)-2*pad_of(w,wide)) }
+fn to_buttons(w: *kit.Window, f: *const Frame) { if f.scrolls { kit.end_scroll(w) } }
+
+// ---- A question of a job ----
+
+fn ask_about(m: *window.Model, w: *kit.Window, t: *tasks.Task) {
+    let s = &m.sheet
+    if s.about == t { return }
+    // One thing at a time. The bar says that it waits.
+    if w.panel.id != 0 || w.stack.count > 0 { return }
+    var seen: work.Seen
+    work.look_at(t.job,&seen)
+    if seen.question.ask == work.Ask.None || seen.question.ask == work.Ask.Full { return }
+    s.about = t
+    s.q = seen.question
+    s.all = false
+    s.offset = 0
+    var first = window.Id.KeepBoth
+    if s.q.ask == work.Ask.Trouble { first = window.Id.PanelRetry }
+    else if s.q.folders { first = window.Id.Merge }
+    kit.open_panel(w,window.Id.Conflict,window.files_id(m),first)
+}
+// The question is no more.
+fn answered(m: *window.Model, w: *kit.Window) {
+    m.sheet.about = null
+    if kit.panel_open(w,window.Id.Conflict) { kit.close_panel(w) }
+}
+fn give(m: *window.Model, w: *kit.Window, a: work.Answer) {
+    let t = m.sheet.about
+    if t == null { return }
+    let all = m.sheet.all
+    answered(m,w)
+    if a == work.Answer.Stop { t.stopping = true }
+    work.answer(t.job,a,all)
+}
+fn stop_name(k: work.Work) -> *const u8 {
+    match k {
+        work.Work.Copy => { return "Cancel copying" }
+        work.Work.Move => { return "Cancel moving" }
+        _ => { return "Cancel" }
+    }
+}
+fn the_one(k: work.Work) -> *const u8 {
+    match k {
+        work.Work.Copy => { return "The one you copy" }
+        work.Work.Move => { return "The one you move" }
+        work.Work.Rename => { return "The one you rename" }
+        work.Work.Restore => { return "The one from the trash" }
+        _ => { return "The one that comes back" }
+    }
+}
+fn could_not(k: work.Work) -> *const u8 {
+    match k {
+        work.Work.Copy => { return " could not be copied" }
+        work.Work.Move => { return " could not be moved" }
+        work.Work.Trash,work.Work.Delete,work.Work.Forget => { return " could not be deleted" }
+        work.Work.Rename => { return " could not be renamed" }
+        work.Work.Restore,work.Work.Undo => { return " could not be brought back" }
+        _ => { return " could not be made" }
+    }
+}
+const WIDE = 580
+fn conflict(m: *window.Model, w: *kit.Window) {
+    let s = &m.sheet
+    if !kit.panel_open(w,window.Id.Conflict) || s.about == null { return }
+    let q = &s.q
+    let taken = q.ask == work.Ask.Exists
+    let k = s.about.kind
+    var name: [1024]u8
+    words.last_name(&q.path.text,name[..])
+    if taken { words.last_name(&q.to.text,name[..]) }
+    var b: [600]u8
+    var out = txt.Text { at:&b,room:600 }
+    words.quoted(&out,&name)
+    if taken { txt.add(&out," is already there") } else { txt.add(&out,could_not(k)) }
+    let title = kit.text(w,b[..out.len])
+    var body = "If you replace it, the old one goes to the trash."
+    if q.folders { body = "Merging puts both together. You are asked again about files that are in both." }
+    if !taken { body = layouts.join(w,words.reason(q.error),".") }
+    let wide = inner(w,WIDE)
+    let body_high = layouts.measure(w,body,TypeRole.Body,wide).h
+    var high = 28+8+body_high
+    let side_by_side = wide >= 420
+    var card = 0
+    if taken { card = 80; high += 16+card; if !side_by_side { high += 10+card } }
+    var more: *const u8
+    let line = kit.line(w)
+    if !taken { more = "Leave out all others with a problem" }
+    if taken && q.more > 0 {
+        out.len = 0
+        txt.add(&out,"Do the same for the other ")
+        words.many(&out,q.more,"file that is already there","files that are already there")
+        more = kit.text(w,b[..out.len])
+        if q.more == 1 { more = "Do the same for the other file that is already there" }
+    }
+    if more != null { high += 10+line }
+    // The words of the buttons decide whether they fit in one row.
+    var buttons: [4]Choice3
+    var n = 0
+    if taken {
+        buttons[0] = Choice3 { id:window.Id.Skip,name:"Skip" }
+        n = 1
+        if q.folders { buttons[1] = Choice3 { id:window.Id.KeepBoth,name:"Keep both" }; buttons[2] = Choice3 { id:window.Id.Merge,name:"Merge",main:true } }
+        else { buttons[1] = Choice3 { id:window.Id.Replace,name:"Replace" }; buttons[2] = Choice3 { id:window.Id.KeepBoth,name:"Keep both",main:true } }
+        n = 3
+    } else {
+        buttons[0] = Choice3 { id:window.Id.Skip,name:"Leave it out" }
+        buttons[1] = Choice3 { id:window.Id.PanelRetry,name:"Try again",main:true }
+        n = 2
+    }
+    let foot = buttons_high(w,wide,stop_name(k),buttons[..n])
+    var f: Frame
+    if !begin(w,window.Id.Conflict,"Question",WIDE,high,foot,&s.offset,&f) { return }
+    var y = f.room.y
+    headline(w,window.Id.ConflictHead,Box { x:f.room.x,y:y,w:wide,h:28 },title)
+    y += 28+8
+    let r = Box { x:f.room.x,y:y,w:wide,h:body_high }
+    layouts.mark(w,r,layouts.Mark { name:body,style:TypeRole.Body,ink:layouts.Ink.Sub,wrap:true })
+    layouts.speak(w,window.Id.ConflictText,1,at.NativeRole.Label,body,r)
+    y += body_high
+    if taken {
+        y += 16
+        var each = wide
+        if side_by_side { each = (wide-10)/2 }
+        file_card(w,Box { x:f.room.x,y:y,w:each,h:card },window.Id.ConflictOld,"In the folder now",&q.there,&name,q.there.changed > q.from.changed)
+        var two = Box { x:f.room.x+wide-each,y:y,w:each,h:card }
+        if !side_by_side { two.y += card+10; y += card+10 }
+        file_card(w,two,window.Id.ConflictNew,the_one(k),&q.from,&name,q.from.changed > q.there.changed)
+        y += card
+    }
+    if more != null { kit.check(w,window.Id.All,Box { x:f.room.x,y:y+10,w:wide,h:line },more,s.all) }
+    to_buttons(w,&f)
+    put_buttons(w,f.foot,window.Id.StopAll,stop_name(k),buttons[..n])
+}
+fn file_card(w: *kit.Window, box: Box, id: i64, title: *const u8, i: *const disk.Info, name: *const u8, newer: bool) {
+    kit.drawing(w,box,paint_edge,null)
+    let what = words.kind_of(name[..str_len(name)],i.kind == disk.Kind.Folder,false,i.mode)
+    let look = looks.Look { thing:words.thing(what),folder:i.kind == disk.Kind.Folder }
+    kit.icon(w,Box { x:box.x+12,y:box.y+(box.h-36)/2,w:36,h:36 },&look)
+    var b: [200]u8
+    var out = txt.Text { at:&b,room:200 }
+    if i.kind != disk.Kind.Folder { words.size(&out,i.size); txt.add(&out,", ") }
+    words.told_date(&out,i.changed,0)
+    let facts = kit.text(w,b[..out.len])
+    let x = box.x+60
+    let wide = box.w-60-10
+    let one = layouts.measure(w,title,TypeRole.Emphasis,0).h
+    let two = layouts.measure(w,facts,TypeRole.Auxiliary,0).h
+    var y = box.y+(box.h-one-two)/2
+    if newer { y -= two/2 }
+    layouts.mark(w,Box { x:x,y:y,w:wide,h:one },layouts.Mark { name:title,style:TypeRole.Emphasis,tone:layouts.Tone.Face })
+    layouts.mark(w,Box { x:x,y:y+one,w:wide,h:two },layouts.Mark { name:facts,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Face })
+    var say = layouts.join(w,layouts.join(w,title,": "),facts)
+    if newer {
+        layouts.mark(w,Box { x:x,y:y+one+two,w:wide,h:two },layouts.Mark { name:"Newer",style:TypeRole.Auxiliary,ink:layouts.Ink.Key,tone:layouts.Tone.Face })
+        say = layouts.join(w,say,", newer")
+    }
+    layouts.speak(w,id,1,at.NativeRole.Label,say,box)
+}
+struct Choice3 { id: i64, name: *const u8, main: bool, reason: *const u8 }
+const GAP = 10
+fn push_of(c: *const Choice3) -> push.PushButton { return push.PushButton { name:c.name,primary:c.main } }
+fn row_wide(w: *kit.Window, far: *const u8, items: []const Choice3) -> i64 {
+    var n = 0
+    if far != null { n = kit.button_width(w,push.PushButton { name:far,plain:true })+GAP }
+    for &c in items { n += kit.button_width(w,push_of(c))+GAP }
+    return n-GAP
+}
+fn buttons_high(w: *kit.Window, wide: i64, far: *const u8, items: []const Choice3) -> i64 {
+    let h = kit.line(w)
+    if row_wide(w,far,items) <= wide { return h }
+    var n = items.len
+    if far != null { n += 1 }
+    return n*h+(n-1)*6
+}
+// The far one stands at the start. Without room all are below each other.
+fn put_buttons(w: *kit.Window, box: Box, far_id: i64, far: *const u8, items: []const Choice3) {
+    let h = kit.line(w)
+    if row_wide(w,far,items) > box.w {
+        var y = box.y
+        for &c in items rev { kit.button(w,c.id,Box { x:box.x,y:y,w:box.w,h:h },push_of(c),c.reason); y += h+6 }
+        if far != null { kit.button(w,far_id,Box { x:box.x,y:y,w:box.w,h:h },push.PushButton { name:far,plain:true },null) }
+        return
+    }
+    var room = box
+    if far != null { kit.button(w,far_id,kit.cut_start(w,&room,kit.button_width(w,push.PushButton { name:far,plain:true })),push.PushButton { name:far,plain:true },null) }
+    room = box
+    var x = row_wide(w,null,items)
+    var r = kit.cut_end(w,&room,x)
+    for &c in items {
+        let n = kit.button_width(w,push_of(c))
+        kit.button(w,c.id,kit.cut_start(w,&r,n),push_of(c),c.reason)
+        let _ = kit.cut_start(w,&r,min_i64(GAP,r.w))
+        x -= n
+    }
+}
+
+// ---- Properties ----
+
+fn in_group(gid: u32) -> bool {
+    if @syscall(108) == gid as i64 { return true }
+    var all: [256]u32
+    let n = @syscall(115,256,&all)
+    for i in 0..n { if all[i] == gid { return true } }
+    return false
+}
+fn begin_properties(m: *window.Model, w: *kit.Window, paths: []const *const u8, trash: bool) {
+    let s = &m.sheet
+    end_properties(s)
+    for path in paths { let _ = bag_add(&s.items,path[..str_len(path)]) }
+    s.offset = 0
+    s.is_drive = false
+    s.trash = trash
+    s.one = paths.len == 1
+    s.fit_count = 0
+    s.name[0] = 0
+    s.folder[0] = 0
+    s.look = looks.Look { thing:pictures.Thing.Document }
+    s.what = words.What.File
+}
+fn look_into(s: *Sheets, path: *const u8) {
+    var folder: names.Path
+    var name: [256]u8
+    if names.split(path[..str_len(path)],&folder,&name) { places.keep(s.folder[..],&folder.text) }
+    var big: [1024]u8
+    words.last_name(path,big[..])
+    if big[0] == 0 { places.keep(big[..],"System") }
+    places.keep(s.name[..],&big)
+    let broken = disk.look(disk.HERE,path,true,&s.info) != 0
+    if broken { disk.look(disk.HERE,path,false,&s.info) }
+    s.what = words.kind_of((&name)[..str_len(&name)],s.info.kind == disk.Kind.Folder,broken,s.info.mode)
+    s.look = looks.Look { thing:words.thing(s.what),folder:s.info.kind == disk.Kind.Folder }
+}
+fn open_properties(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
+    let s = &m.sheet
+    if p.show == pn.Show.Trash {
+        // The files themselves are somewhere below, only what the list knows.
+        let e = pn.one(p)
+        if e == null || p.chosen != 1 { return }
+        begin_properties(m,w,(null as **const u8)[..0],true)
+        places.keep(s.name[..],e.shown)
+        s.one = true
+        s.what = e.what
+        s.info = disk.Info { size:e.size,changed:e.changed }
+        s.look = looks.Look { thing:words.thing(e.what),folder:e.folder }
+        if e.from != null { places.keep(s.folder[..],e.from) }
+        kit.open_panel(w,window.Id.Sheet,window.files_id(m),window.Id.SheetClose)
+        return
+    }
+    var paths = pn.chosen(p,w)
+    // Nothing selected: the folder itself.
+    let here = [&p.path as *const u8]
+    if paths.len == 0 { paths = here[..] }
+    open_for(m,w,paths)
+}
+fn open_for(m: *window.Model, w: *kit.Window, paths: []const *const u8) {
+    let s = &m.sheet
+    if paths.len == 0 { return }
+    begin_properties(m,w,paths,false)
+    look_into(s,paths[0])
+    if !s.one {
+        var out = txt.Text { at:&s.name,room:256 }
+        s.name[0] = 0
+        words.many(&out,paths.len,"item","items")
+        s.look = looks.Look { thing:pictures.Thing.Document }
+    }
+    if !s.one || s.info.kind == disk.Kind.Folder { s.sum = measure.start_measure(paths,window.measured,w as *void) }
+    else if s.what != words.What.Link {
+        s.kind = handlers.local(paths[0])
+        s.fit_count = apps.fitting(&s.kind,s.fits[..])
+    }
+    kit.open_panel(w,window.Id.Sheet,window.files_id(m),window.Id.SheetClose)
+}
+fn open_place(m: *window.Model, w: *kit.Window, row: i64) {
+    let path = window.side_path(m,row)
+    if path == null || path[0] == 0 || places.is_trash(path) { return }
+    let d = window.drive_of(m,row)
+    let one = [path]
+    if d == null { open_for(m,w,one[..]); return }
+    begin_properties(m,w,one[..],false)
+    m.sheet.is_drive = true
+    m.sheet.drive = *d
+    places.keep(m.sheet.name[..],&d.name)
+    places.keep(m.sheet.folder[..],path)
+    m.sheet.look = looks.Look { thing:pictures.Thing.Drive }
+    kit.open_panel(w,window.Id.Sheet,window.Id.Places,window.Id.SheetClose)
+}
+fn put(w: *kit.Window, out: *layouts.Fact, n: *i64, name: *const u8, t: *txt.Text) {
+    out[*n] = layouts.Fact { name:name,value:kit.text(w,t.at[..t.len]) }
+    *n += 1
+    t.len = 0
+}
+fn size_and_bytes(t: *txt.Text, n: i64) {
+    words.size(t,n)
+    if n >= 1024 { txt.add(t," ("); words.count(t,n); txt.add(t," bytes)") }
+}
+fn facts_of(w: *kit.Window, s: *Sheets, out: *layouts.Fact) -> i64 {
+    var n = 0
+    var b: [4400]u8
+    var t = txt.Text { at:&b,room:4400 }
+    if s.is_drive {
+        txt.add(&t,"Drive"); put(w,out,&n,"Type",&t)
+        words.size(&t,s.drive.size); put(w,out,&n,"Size",&t)
+        words.size(&t,s.drive.free); put(w,out,&n,"Free",&t)
+        txt.add(&t,&s.folder); put(w,out,&n,"Folder",&t)
+        return n
+    }
+    if s.one { txt.add(&t,words.word(s.what)); put(w,out,&n,"Type",&t) }
+    if s.sum != null {
+        let files = @atomic_load(&s.sum.files,relaxed)
+        let folders = @atomic_load(&s.sum.folders,relaxed)
+        words.many(&t,files,"file","files")
+        if folders > 0 { txt.add(&t,", "); words.many(&t,folders,"folder","folders") }
+        put(w,out,&n,"Contents",&t)
+        size_and_bytes(&t,@atomic_load(&s.sum.bytes,relaxed))
+        if !@atomic_load(&s.sum.done,acquire) { txt.add(&t," so far") }
+        put(w,out,&n,"Size",&t)
+    } else if s.what != words.What.Folder { size_and_bytes(&t,s.info.size); put(w,out,&n,"Size",&t) }
+    if s.folder[0] != 0 {
+        names.shown((&s.folder)[..str_len(&s.folder)],b[..])
+        t.len = str_len(&b)
+        if s.trash { put(w,out,&n,"Was in",&t) } else { put(w,out,&n,"Folder",&t) }
+    }
+    if !s.one { return n }
+    words.long_date(&t,s.info.changed,true)
+    if s.trash { put(w,out,&n,"Deleted",&t); return n }
+    put(w,out,&n,"Changed",&t)
+    let me = @syscall(107)
+    words.access(&t,s.info.mode,s.info.uid as i64 == me,in_group(s.info.gid),me == 0)
+    put(w,out,&n,"Access",&t)
+    return n
+}
+const SHEET = 500
+const LABEL = 124
+fn properties(m: *window.Model, w: *kit.Window) {
+    let s = &m.sheet
+    if !kit.panel_open(w,window.Id.Sheet) { return }
+    let facts = kit.many[layouts.Fact](w,8)
+    if facts.ptr == null { return }
+    let n = facts_of(w,s,facts.ptr)
+    let wide = inner(w,SHEET)
+    var label = LABEL
+    if wide < 380 { label = 80 }
+    let line = kit.line(w)
+    let row = max_i64(line,34)
+    var high = 48+12
+    for f in facts[..n] { high += 8+layouts.measure(w,f.value,TypeRole.Body,wide-label).h }
+    let opens = s.one && s.fit_count > 0
+    if opens { high += 8+row+16 }
+    var f: Frame
+    if !begin(w,window.Id.Sheet,"Properties",SHEET,high,line,&s.offset,&f) { return }
+    var y = f.room.y
+    let x = f.room.x
+    kit.icon(w,Box { x:x,y:y,w:44,h:44 },&s.look)
+    let title = kit.text(w,(&s.name)[..str_len(&s.name)])
+    headline(w,window.Id.SheetHead,Box { x:x+58,y:y+6,w:wide-58,h:32 },title)
+    y += 48+12
+    for i, &a in facts[..n] {
+        let h = layouts.measure(w,a.value,TypeRole.Body,wide-label).h
+        layouts.mark(w,Box { x:x,y:y,w:label-8,h:layouts.measure(w,a.name,TypeRole.Body,0).h },layouts.Mark { name:a.name,style:TypeRole.Body,ink:layouts.Ink.Sub })
+        let r = Box { x:x+label,y:y,w:wide-label,h:h }
+        layouts.mark(w,r,layouts.Mark { name:a.value,style:TypeRole.Body,wrap:true })
+        layouts.speak(w,window.Id.SheetFact,i+1,at.NativeRole.Label,layouts.join(w,layouts.join(w,a.name,": "),a.value),r)
+        y += h+8
+    }
+    if opens {
+        let r = Box { x:x,y:y+8,w:wide,h:row+16 }
+        layouts.ground(w,r,layouts.Ground { top:true,bottom:true })
+        layouts.mark(w,Box { x:x,y:r.y+8,w:wide/2,h:row },layouts.Mark { name:"Opens with",style:TypeRole.Body })
+        let items = kit.many[CollectionItem](w,s.fit_count+1)
+        for i in 0..s.fit_count {
+            var look = kit.app_look(&s.fits[i].id)
+            items[i] = CollectionItem { name:&s.fits[i].name,checked:i == 0,picture:kit.row_picture(w,&look) }
+        }
+        items[s.fit_count] = CollectionItem { name:"Choose an app…" }
+        let drop = min_i64(210,wide/2+20)
+        kit.dropdown(w,window.Id.SheetWith,Box { x:x+wide-drop,y:r.y+8,w:drop,h:row },"Opens with",items)
+    }
+    to_buttons(w,&f)
+    let close = [Choice3 { id:window.Id.SheetClose,name:"Close",main:true }]
+    put_buttons(w,f.foot,0,null,close[..])
+}
+
+// ---- Choosing an application ----
+
+fn new_chooser() -> *Chooser { return heap_alloc_zeroed(sizeof(Chooser)) as *Chooser }
+fn open_chooser(m: *window.Model, w: *kit.Window, p: *pn.Pane) { choose_for(m,w,pn.chosen(p,w),false) }
+fn choose_for(m: *window.Model, w: *kit.Window, paths: []const *const u8, always: bool) {
+    let s = &m.sheet
+    if paths.len == 0 { return }
+    end_chooser(s)
+    let c = new_chooser()
+    if c == null { return }
+    for path in paths { let _ = bag_add(&c.paths,path[..str_len(path)]) }
+    c.kind = handlers.local(paths[0])
+    c.always = always
+    var name: [1024]u8
+    words.last_name(paths[0],name[..])
+    var t = txt.Text { at:&c.word,room:128 }
+    var info: disk.Info
+    let broken = disk.look(disk.HERE,paths[0],true,&info) != 0
+    let what = words.kind_of((&name)[..str_len(&name)],info.kind == disk.Kind.Folder,broken,info.mode)
+    txt.add(&t,words.word(what))
+    apps.read_all(&c.all)
+    s.chooser = c
+    s.offset = 0
+    sift(c)
+    kit.open_panel(w,window.Id.Chooser,window.files_id(m),window.Id.ChooserFind)
+}
+fn holds(name: *const u8, s: []const u8) -> bool {
+    if s.len == 0 { return true }
+    var i = 0
+    while name[i] != 0 {
+        var k = 0
+        while k < s.len && name[i+k] != 0 && apps.low(name[i+k]) == apps.low(s[k]) { k += 1 }
+        if k == s.len { return true }
+        i += 1
+    }
+    return false
+}
+fn sift(c: *Chooser) {
+    let q = &c.find.edit.line.text
+    let s = q.bytes[..q.len]
+    c.count = 0
+    for i in 0..c.all.count { if holds(&c.all.list[i].name,s) { c.shown[c.count] = i; c.count += 1 } }
+    let _ = long_reset(&c.rows,c.count)
+    if c.count > 0 { long_go(&c.rows,0) }
+}
+fn app_name(data: *void, row: i64) -> *const u8 { let c = data as *Chooser; if row >= c.count { return "" }; return &c.all.list[c.shown[row]].name }
+fn app_row(data: *void, row: i64, r: *LongRow) {
+    let m = data as *window.Model
+    let c = m.sheet.chooser
+    r.name = ""
+    if c == null || row >= c.count { return }
+    let i = c.shown[row]
+    r.name = &c.all.list[i].name
+    if !c.has[i] { c.looks[i] = kit.app_look(&c.all.list[i].id); c.has[i] = true }
+    r.picture = kit.row_picture(m.w,&c.looks[i])
+}
+fn chosen_app(c: *Chooser) -> *const apps.App {
+    let row = long_next_selected(&c.rows,0)
+    if row < 0 || row >= c.count { return null }
+    return &c.all.list[c.shown[row]]
+}
+const CHOOSER = 460
+fn chooser(m: *window.Model, w: *kit.Window) {
+    let c = m.sheet.chooser
+    if c == null || !kit.panel_open(w,window.Id.Chooser) { return }
+    let wide = inner(w,CHOOSER)
+    let line = kit.line(w)
+    // The list gives way in a low window, down to three rows.
+    let rest = 28+12+line+8+10+line
+    let list = layout_clamp(w.area.h-16-2*PAD-18-line-rest,110,300)
+    var f: Frame
+    if !begin(w,window.Id.Chooser,"Choose an app",CHOOSER,rest+list,line,&m.sheet.offset,&f) { return }
+    var y = f.room.y
+    let x = f.room.x
+    var b: [500]u8
+    var out = txt.Text { at:&b,room:500 }
+    txt.add(&out,"Open ")
+    if c.paths.count == 1 {
+        var name: [1024]u8
+        words.last_name(c.paths.at[0],name[..])
+        words.quoted(&out,&name)
+    } else { words.many(&out,c.paths.count,"item","items") }
+    txt.add(&out," with")
+    headline(w,window.Id.ChooserHead,Box { x:x,y:y,w:wide,h:28 },kit.text(w,b[..out.len]))
+    y += 28+12
+    kit.field_as(w,Box { x:x,y:y,w:wide,h:line },fields.FieldSpec { key:kit.key(window.Id.ChooserFind,1),role:fields.FieldRole.Search,name:"Find an app",placeholder:"Find an app",compact:w.compact },&c.find)
+    y += line+8
+    let spec = LongSpec { name:"Apps",count:c.count,ask:app_row,data:m as *void,single:true,empty:"No app has this name" }
+    kit.long_list(w,window.Id.ChooserList,Box { x:x,y:y,w:wide,h:list },&spec,&c.rows)
+    y += list+10
+    out.len = 0
+    txt.add(&out,"Always use it for this type: "); txt.add(&out,&c.word)
+    kit.check(w,window.Id.Always,Box { x:x,y:y,w:wide,h:line },kit.text(w,b[..out.len]),c.always)
+    to_buttons(w,&f)
+    var why: *const u8
+    if chosen_app(c) == null { why = "Choose an app first" }
+    let two = [Choice3 { id:window.Id.ChooserCancel,name:"Cancel" },Choice3 { id:window.Id.ChooserOpen,name:"Open",main:true,reason:why }]
+    put_buttons(w,f.foot,0,null,two[..])
+}
+fn use_app(m: *window.Model, w: *kit.Window) {
+    let c = m.sheet.chooser
+    if c == null { return }
+    let app = chosen_app(c)
+    if app == null { return }
+    var ok = true
+    if c.always { ok = apps.always(&c.kind,&app.id) }
+    if !ok { kit.notice(w,window.Id.Choose,"It could not be made the usual app",null) }
+    if !apps.launch(&app.id,(c.paths.at as **const u8)[..c.paths.count]) { kit.notice(w,window.Id.Choose,"The program could not be started",null) }
+    kit.close_panel(w)
+}
+
+// ---- What the window hands on ----
+
+fn view(m: *window.Model, w: *kit.Window) {
+    conflict(m,w)
+    properties(m,w)
+    chooser(m,w)
+}
+// Without its panel nothing needs to be measured or kept.
+fn tidy(m: *window.Model, w: *kit.Window) {
+    if m.sheet.sum != null && !kit.panel_open(w,window.Id.Sheet) { end_properties(&m.sheet) }
+}
+fn other(m: *window.Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    let s = &m.sheet
+    let c = s.chooser
+    if a.kind == kit.ActionKind.Change {
+        match a.id {
+            window.Id.All => { s.all = a.value != 0; return true }
+            window.Id.Always => { if c != null { c.always = a.value != 0 }; return true }
+            window.Id.ChooserFind => { if c != null { sift(c) }; return true }
+            window.Id.ChooserList => { return true }
+            window.Id.SheetWith => {
+                if a.value == s.fit_count {
+                    let one = [s.items.at[0] as *const u8]
+                    var path: names.Path
+                    names.path_set(&path,one[0][..str_len(one[0])])
+                    let own = [&path.text as *const u8]
+                    kit.close_panel(w)
+                    choose_for(m,w,own[..],true)
+                } else if a.value > 0 && a.value < s.fit_count {
+                    if apps.always(&s.kind,&s.fits[a.value].id) { s.fit_count = apps.fitting(&s.kind,s.fits[..]) }
+                    else { kit.notice(w,window.Id.Choose,"It could not be made the usual app",null) }
+                }
+                return true
+            }
+            _ => { return false }
+        }
+    }
+    if a.kind == kit.ActionKind.Submit && a.id == window.Id.ChooserFind as i64 { use_app(m,w); return true }
+    if a.kind == kit.ActionKind.Context && (a.id == window.Id.ChooserList as i64) { return true }
+    return false
+}
+fn press(m: *window.Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    match a.id {
+        window.Id.Skip => { give(m,w,work.Answer.Skip) }
+        window.Id.Replace => { give(m,w,work.Answer.Replace) }
+        window.Id.KeepBoth => { give(m,w,work.Answer.Both) }
+        window.Id.Merge => { give(m,w,work.Answer.Merge) }
+        window.Id.PanelRetry => { give(m,w,work.Answer.Go) }
+        window.Id.StopAll => { give(m,w,work.Answer.Stop) }
+        window.Id.SheetClose => { kit.close_panel(w) }
+        window.Id.ChooserCancel => { kit.close_panel(w) }
+        window.Id.ChooserOpen,window.Id.ChooserList => { use_app(m,w) }
+        _ => { return false }
+    }
+    return true
+}

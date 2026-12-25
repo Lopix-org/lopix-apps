@@ -1,0 +1,88 @@
+// Which applications open a file, and starting them. For the main thread.
+import std.math
+import std.mem
+import lopix.files.handlers as handlers
+import shared.text as txt
+import shared.names as names
+
+extern "libgio-2.0.so.0" fn g_app_info_get_all() -> *handlers.Node
+extern "libgio-2.0.so.0" fn g_app_info_get_id(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_app_info_get_display_name(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_app_info_launch(app: *void, files: *const handlers.Node, context: *void, error: **void) -> i32
+extern "libgio-2.0.so.0" fn g_app_info_set_as_default_for_type(app: *void, kind: *const u8, error: **void) -> i32
+extern "libgio-2.0.so.0" fn g_file_new_for_path(path: *const u8) -> *void
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+extern "libglib-2.0.so.0" fn g_list_free(items: *handlers.Node)
+
+struct App { id: [200]u8, name: [128]u8 }
+const APPS = 300
+struct Apps { list: [APPS]App, count: i64 }
+fn take(out: *App, id: *const u8, name: *const u8) -> bool {
+    var t = txt.Text { at:&out.id,room:200 }
+    out.id[0] = 0
+    txt.add(&t,id)
+    names.shown(name[..str_len(name)],out.name[..])
+    return !t.cut
+}
+// What the desktop opens it with comes first. The kind of the file is in a.
+fn fitting(a: *const handlers.Association, out: []App) -> i64 {
+    var n = 0
+    var all = handlers.discover(a)
+    var c: handlers.Candidate
+    while n < out.len && handlers.next_candidate(&all,&c) {
+        if !take(&out[n],c.id,c.name) { continue }
+        if c.current { let one = out[n]; for i in 1..n+1 rev { out[i] = out[i-1] }; out[0] = one }
+        n += 1
+    }
+    handlers.release(&all)
+    return n
+}
+fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
+fn after(a: *const u8, b: *const u8) -> bool {
+    var i = 0
+    while low(a[i]) == low(b[i]) && a[i] != 0 { i += 1 }
+    return low(a[i]) > low(b[i])
+}
+// Every application that can take a file, by name.
+fn read_all(out: *Apps) {
+    out.count = 0
+    let head = g_app_info_get_all()
+    var q = head
+    while q != null {
+        if out.count < APPS && handlers.suitable(q.data,false) && take(&out.list[out.count],g_app_info_get_id(q.data),g_app_info_get_display_name(q.data)) {
+            var i = out.count
+            let one = out.list[i]
+            while i > 0 && after(&out.list[i-1].name,&one.name) { out.list[i] = out.list[i-1]; i -= 1 }
+            out.list[i] = one
+            out.count += 1
+        }
+        g_object_unref(q.data)
+        q = q.next
+    }
+    g_list_free(head)
+}
+const AT_ONCE = 64
+// All of them with one start.
+fn launch(id: *const u8, paths: []const *const u8) -> bool {
+    let kind = handlers.mime("application/octet-stream")
+    let app = handlers.installed(&kind,id)
+    if app == null { return false }
+    var nodes: [AT_ONCE]handlers.Node
+    let n = min_i64(paths.len,AT_ONCE)
+    for i in 0..n {
+        nodes[i].data = g_file_new_for_path(paths[i])
+        if i > 0 { nodes[i-1].next = &nodes[i]; nodes[i].prev = &nodes[i-1] }
+    }
+    let ok = n > 0 && g_app_info_launch(app,&nodes[0],null,null) != 0
+    for i in 0..n { g_object_unref(nodes[i].data) }
+    g_object_unref(app)
+    return ok
+}
+// From now on files of this kind open with it, everywhere on the desktop.
+fn always(a: *const handlers.Association, id: *const u8) -> bool {
+    let app = handlers.installed(a,id)
+    if app == null { return false }
+    let ok = g_app_info_set_as_default_for_type(app,&a.key,null) != 0
+    g_object_unref(app)
+    return ok
+}

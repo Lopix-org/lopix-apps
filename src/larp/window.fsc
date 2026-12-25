@@ -510,16 +510,14 @@ fn paste(m: *Model, w: *kit.Window, s: []const u8) {
     m.paste_len = s.len
     m.row = t.row
     var title: [64]u8
-    var body: [4096]u8
+    var body = "Read it first if it comes from a web page."
     var a = txt.Text { at:&title,room:64 }
-    var b = txt.Text { at:&body,room:4096 }
     let n = names.count_lines(s)
     txt.add(&a,"Paste ")
-    if n == 1 { txt.add(&a,"a line that runs at once?"); txt.add(&b,"Read it first if it comes from a web page.\n\n") }
-    else { txt.add_number(&a,n); txt.add(&a," lines?"); txt.add(&b,"Each line runs at once when it is pasted. Read them first if they come from a web page.\n\n") }
-    names.sample(s,&b)
+    if n == 1 { txt.add(&a,"a line that runs at once?") }
+    else { txt.add_number(&a,n); txt.add(&a," lines?"); body = "Each line runs at once when it is pasted. Read them first if they come from a web page." }
     let answers = ["Cancel","Paste"]
-    let q = kit.Question { title:&title,body:&body,buttons:answers[..] }
+    let q = kit.Question { title:&title,body:body,buttons:answers[..],sample:s }
     kit.ask(w,Id.Pasting,&q)
 }
 fn paste_now(m: *Model, t: *tb.Tab, s: []const u8) {

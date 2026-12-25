@@ -1,0 +1,60 @@
+// How large folders are with everything in them, in a thread. Links are not
+// followed, other drives are not entered.
+import std.mem
+import std.os
+import std.sync
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+
+type Tell = fn(*void)
+struct Measure { tell: Tell, data: *void, items: Bag, thread: Thread, stop: bool, bytes: i64, files: i64, folders: i64, done: bool, told: i64 }
+fn start_measure(paths: []const *const u8, tell: Tell, data: *void) -> *Measure {
+    let m = heap_alloc_zeroed(sizeof(Measure)) as *Measure
+    if m == null { return null }
+    m.tell = tell
+    m.data = data
+    for p in paths { let _ = bag_add(&m.items,p[..str_len(p)]) }
+    m.thread = thread_spawn(run,m)
+    if !thread_valid(m.thread) { bag_close(&m.items); heap_free(m as *u8); return null }
+    return m
+}
+fn close_measure(m: *Measure) {
+    @atomic_store(&m.stop,true,relaxed)
+    let _ = thread_join(&m.thread)
+    bag_close(&m.items)
+    heap_free(m as *u8)
+}
+fn run(m: *Measure) {
+    for i in 0..m.items.count {
+        var s: disk.Info
+        if disk.look(disk.HERE,m.items.at[i],false,&s) != 0 { continue }
+        if s.kind != disk.Kind.Folder { count(m,&s); continue }
+        let fd = disk.open_folder(disk.HERE,m.items.at[i],false)
+        if fd >= 0 { below(m,fd,s.dev,0); disk.shut(fd) }
+    }
+    @atomic_store(&m.done,true,release)
+    m.tell(m.data)
+}
+fn count(m: *Measure, s: *const disk.Info) {
+    @atomic_store(&m.files,m.files+1,relaxed)
+    @atomic_store(&m.bytes,m.bytes+s.size,relaxed)
+}
+fn below(m: *Measure, dir: i64, dev: u64, depth: i64) {
+    var r: disk.Reader
+    if depth > 200 || !disk.start_reading(&r,dir) { return }
+    loop {
+        let n = disk.next_name(&r)
+        if n == null || @atomic_load(&m.stop,relaxed) { break }
+        var s: disk.Info
+        if disk.look(dir,n,false,&s) != 0 { continue }
+        if s.kind != disk.Kind.Folder { count(m,&s); continue }
+        @atomic_store(&m.folders,m.folders+1,relaxed)
+        if s.dev != dev { continue }
+        let fd = disk.open_folder(dir,n,false)
+        if fd >= 0 { below(m,fd,dev,depth+1); disk.shut(fd) }
+        let now = os_clock_ns()
+        if now-m.told > 200000000 { m.told = now; m.tell(m.data) }
+    }
+    disk.end_reading(&r)
+}

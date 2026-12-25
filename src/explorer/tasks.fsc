@@ -1,0 +1,228 @@
+// The jobs of a window: which one is shown, what it says, what can be undone.
+// The work itself is explorer.work.
+import std.math
+import std.mem
+import explorer.words as words
+import explorer.work as work
+import lopix.app.kit as kit
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+const TASKS = 16
+const UNDOS = 30
+struct Task {
+    job: *work.Job, kind: work.Work, number: i64, count: i64,
+    // The first file, and the folder where it goes, for the eye.
+    first: [256]u8, place: [256]u8,
+    // The file that gets the cursor afterwards.
+    next: [256]u8,
+    // The pane that shows what came of it, and whether the clipboard was cut.
+    pane: i64, cut: bool,
+    started: i64, waited: i64, paused_at: i64, shown: bool, waits: bool, stopping: bool,
+    // The one that this one undoes.
+    of: *Task,
+}
+struct Tasks { list: [TASKS]*Task, count: i64, done: [UNDOS]*Task, done_count: i64, last: i64 }
+
+fn new_task(kind: work.Work) -> *Task {
+    let t = heap_alloc_zeroed(sizeof(Task)) as *Task
+    if t == null { return null }
+    t.kind = kind
+    t.job = work.new_job(kind)
+    if t.job == null { heap_free(t as *u8); return null }
+    return t
+}
+// Waits for its thread, so stop it first.
+fn drop_task(t: *Task) { work.close_job(t.job); heap_free(t as *u8) }
+fn add(t: *Task, path: *const u8) -> bool {
+    if t.count == 0 { words.last_name(path,t.first[..]) }
+    t.count += 1
+    return work.add_item(t.job,path)
+}
+// Copies go one after the other, as a drive is faster that way. The rest is quick.
+fn is_long(k: work.Work) -> bool { return k == work.Work.Copy || k == work.Work.Move }
+fn put(s: *Tasks, t: *Task) -> bool {
+    if s.count == TASKS { return false }
+    for q in s.list[..s.count] { if is_long(t.kind) && is_long(q.kind) { t.waits = true } }
+    if !t.waits && !start(t) { return false }
+    s.last += 1
+    t.number = s.last
+    s.list[s.count] = t
+    s.count += 1
+    return true
+}
+fn start(t: *Task) -> bool {
+    t.waits = false
+    t.started = kit.now()
+    return work.start_job(t.job)
+}
+fn take_out(s: *Tasks, i: i64) -> *Task {
+    let t = s.list[i]
+    for k in i..s.count-1 { s.list[k] = s.list[k+1] }
+    s.count -= 1
+    if is_long(t.kind) {
+        for q in s.list[..s.count] { if q.waits { if !start(q) { q.stopping = true }; break } }
+    }
+    return t
+}
+// Kept for Undo, or gone when there is nothing to undo.
+fn keep(s: *Tasks, t: *Task) -> bool {
+    if t.kind == work.Work.Undo {
+        let was = t.of
+        drop_task(t)
+        if was != null { if work.can_undo(was.job) { return push(s,was) }; drop_task(was) }
+        return false
+    }
+    if !work.can_undo(t.job) { drop_task(t); return false }
+    return push(s,t)
+}
+fn push(s: *Tasks, t: *Task) -> bool {
+    if s.done_count == UNDOS {
+        drop_task(s.done[0])
+        for i in 1..UNDOS { s.done[i-1] = s.done[i] }
+        s.done_count -= 1
+    }
+    s.done[s.done_count] = t
+    s.done_count += 1
+    return true
+}
+// The way back of one of them, the newest for number 0. Null when there is none.
+fn undo_of(s: *Tasks, number: i64) -> *Task {
+    var i = s.done_count-1
+    if number != 0 { while i >= 0 && s.done[i].number != number { i -= 1 } }
+    if i < 0 { return null }
+    let t = new_task(work.Work.Undo)
+    if t == null { return null }
+    t.of = s.done[i]
+    t.job.of = t.of.job
+    t.pane = t.of.pane
+    t.count = t.of.count
+    for k in i..s.done_count-1 { s.done[k] = s.done[k+1] }
+    s.done_count -= 1
+    return t
+}
+fn close_all(s: *Tasks) {
+    for t in s.list[..s.count] { work.stop(t.job) }
+    for t in s.list[..s.count] { if t.of != null { let was = t.of; drop_task(t); drop_task(was) } else { drop_task(t) } }
+    s.count = 0
+    for t in s.done[..s.done_count] { drop_task(t) }
+    s.done_count = 0
+}
+// The one in the bar: a question first, else the first that takes long.
+fn front(s: *const Tasks, now: i64) -> *Task {
+    for t in s.list[..s.count] { if !t.waits && work.phase_of(t.job) == work.Phase.Asking { return t } }
+    for t in s.list[..s.count] { if !t.waits && (t.shown || now-t.started > 500) { return t } }
+    return null
+}
+fn waiting(s: *const Tasks) -> i64 { var n = 0; for t in s.list[..s.count] { if t.waits { n += 1 } }; return n }
+fn pause(t: *Task, on: bool) {
+    if on { t.paused_at = kit.now() } else if t.paused_at != 0 { t.waited += kit.now()-t.paused_at; t.paused_at = 0 }
+    work.pause(t.job,on)
+}
+
+// ---- Words ----
+
+fn doing(k: work.Work) -> *const u8 {
+    match k {
+        work.Work.Copy => { return "Copying" }
+        work.Work.Move => { return "Moving" }
+        work.Work.Trash => { return "Moving to the trash:" }
+        work.Work.Delete,work.Work.Forget => { return "Deleting" }
+        work.Work.Restore => { return "Putting back" }
+        work.Work.Undo => { return "Undoing" }
+        _ => { return "Working on" }
+    }
+}
+// "Copying 312 files to BACKUP"
+fn title(t: *const Task, s: *const work.Seen, out: *txt.Text) {
+    if s.question.ask == work.Ask.Full {
+        if t.place[0] != 0 { txt.add(out,&t.place) } else { txt.add(out,"The drive") }
+        txt.add(out," is full")
+        return
+    }
+    txt.add(out,doing(t.kind))
+    txt.add(out," ")
+    let n = max_i64(t.count,s.files_all)
+    if n == 1 { words.quoted(out,&t.first) } else { words.many(out,n,"file","files") }
+    if t.place[0] != 0 && is_long(t.kind) { txt.add(out," to "); txt.add(out,&t.place) }
+}
+fn text(t: *const Task, s: *const work.Seen, now: i64, others: i64, out: *txt.Text) {
+    let q = &s.question
+    if q.ask == work.Ask.Full {
+        words.count(out,s.files); txt.add(out," of "); words.many(out,s.files_all,"file","files"); txt.add(out," copied")
+        if q.missing > 0 { txt.add(out,", "); words.size(out,q.missing); txt.add(out," more needed") }
+        return
+    }
+    if q.ask != work.Ask.None { txt.add(out,"Waiting for your answer"); return }
+    if t.stopping { txt.add(out,"Stopping…"); return }
+    match s.phase {
+        work.Phase.Ready,work.Phase.Counting => { txt.add(out,"Looking at the files…"); return }
+        work.Phase.Finishing => { txt.add(out,"The drive writes the last files…"); return }
+        _ => {}
+    }
+    if s.files_all > 1 { words.count(out,min_i64(s.files,s.files_all)); txt.add(out," of "); words.count(out,s.files_all) }
+    else { words.size(out,s.bytes); txt.add(out," of "); words.size(out,s.bytes_all) }
+    if s.paused { txt.add(out,", paused") }
+    else {
+        let ms = remaining(s,now-t.started-t.waited)
+        if ms >= 0 { txt.add(out,", "); words.left(out,ms) }
+    }
+    if others > 0 { txt.add(out,", "); words.count(out,others); txt.add(out," more waiting") }
+}
+// By bytes, else by files. -1 while it is too early.
+fn remaining(s: *const work.Seen, ms: i64) -> i64 {
+    if ms < 1500 { return -1 }
+    if s.bytes_all > 0 {
+        let done = min_i64(s.bytes,s.bytes_all)
+        if done*200 < s.bytes_all { return -1 }
+        return (ms as f64*((s.bytes_all-done) as f64/done as f64)) as i64
+    }
+    if s.files_all <= 0 || s.files*200 < s.files_all { return -1 }
+    return ms*(s.files_all-s.files)/max_i64(1,s.files)
+}
+// The bar: done of total, in bytes when there are any.
+fn share(s: *const work.Seen, done: *i64, total: *i64) {
+    if s.bytes_all > 0 { *done = min_i64(s.bytes,s.bytes_all); *total = s.bytes_all }
+    else { *done = min_i64(s.files,s.files_all); *total = max_i64(1,s.files_all) }
+}
+// For the menu: "Undo move to trash"
+fn undo_name(k: work.Work) -> *const u8 {
+    match k {
+        work.Work.Copy => { return "Undo copy" }
+        work.Work.Move => { return "Undo move" }
+        work.Work.Trash => { return "Undo move to trash" }
+        work.Work.Restore => { return "Undo restore" }
+        work.Work.Rename => { return "Undo rename" }
+        work.Work.Folder => { return "Undo new folder" }
+        work.Work.File => { return "Undo new file" }
+        _ => { return "Undo" }
+    }
+}
+// “X” moved to the trash, 3 items moved to the trash. Nothing for what needs no word.
+fn told(t: *const Task, done: i64, out: *txt.Text) -> bool {
+    if t.kind != work.Work.Trash && t.kind != work.Work.Restore { return false }
+    if done == 1 { words.quoted(out,&t.first) } else { words.many(out,done,"item","items") }
+    if t.kind == work.Work.Trash { txt.add(out," moved to the trash"); return true }
+    if done == 1 { txt.add(out," is back in its folder") } else { txt.add(out," are back in their folders") }
+    return true
+}
+// What stayed behind, for a question with one button.
+fn troubles(t: *const Task, title_: *txt.Text, body: *txt.Text) {
+    var n = 0
+    var p = t.job.problems
+    while p != null { n += 1; p = p.next }
+    if n == 1 { words.many(title_,1,"file was left out","") } else { words.many(title_,n,"","files were left out") }
+    p = t.job.problems
+    var i = 0
+    while p != null && i < 8 {
+        var name: [1024]u8
+        words.last_name(p.path,name[..])
+        if i > 0 { txt.add(body,"\n") }
+        if name[0] != 0 { words.quoted(body,&name); txt.add(body,": ") }
+        txt.add(body,words.reason(p.error))
+        i += 1
+        p = p.next
+    }
+    if n > 8 { txt.add(body,"\nAnd "); words.count(body,n-8); txt.add(body," more.") }
+}

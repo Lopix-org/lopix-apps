@@ -1,0 +1,78 @@
+// How folders are shown, remembered for the next start. One line each: name and number.
+import std.fs
+import std.mem
+import explorer.about as about
+import explorer.listing as listing
+import lopix.app.kit as kit
+import lopix.config.file as file
+import lopix.config.values as values
+import shared.text as txt
+
+struct Settings { list: bool, order: i64, down: bool, hidden: bool, mixed: bool, details: bool, zoom: i64, side: i64 }
+var now: Settings
+var saved: Settings
+var known: bool
+const NAMES = 8
+fn field(s: *Settings, i: i64) -> i64 {
+    match i {
+        0 => { return s.list as i64 }
+        1 => { return s.order }
+        2 => { return s.down as i64 }
+        3 => { return s.hidden as i64 }
+        4 => { return s.mixed as i64 }
+        5 => { return s.details as i64 }
+        6 => { return s.zoom }
+        _ => { return s.side }
+    }
+}
+fn name(i: i64) -> *const u8 { let all = ["list","order","down","hidden","mixed","details","zoom","side"]; return all[i] }
+fn set(s: *Settings, i: i64, n: i64) {
+    match i {
+        0 => { s.list = n == 1 }
+        1 => { if n >= 0 && n <= listing.Order.Changed as i64 { s.order = n } }
+        2 => { s.down = n == 1 }
+        3 => { s.hidden = n == 1 }
+        4 => { s.mixed = n == 1 }
+        5 => { s.details = n == 1 }
+        6 => { if n >= 32 && n <= 256 { s.zoom = n } }
+        _ => { s.side = n }
+    }
+}
+fn read() {
+    if known { return }
+    known = true
+    now = Settings { zoom:48 }
+    var path: [4096]u8
+    var b: [1024]u8
+    if kit.settings_file(about.ID,"view",path[..]) {
+        let n = file.read_file(&path,b[..])
+        var from = 0
+        for i in 0..n {
+            if b[i] != '\n' { continue }
+            var e: values.Entry
+            let line = b[from..i]
+            from = i+1
+            var at = 0
+            while at < line.len && line[at] != ' ' { at += 1 }
+            var v: i64
+            if at >= line.len || !values.decimal(line[at+1..],0,1000,&v) { continue }
+            for k in 0..NAMES { if at == str_len(name(k)) && mem_cmp_bytes(line.ptr,name(k),at) == 0 { set(&now,k,v) } }
+        }
+    }
+    saved = now
+}
+fn write() {
+    var same = true
+    for i in 0..NAMES { if field(&now,i) != field(&saved,i) { same = false } }
+    var path: [4096]u8
+    if same || !kit.settings_file(about.ID,"view",path[..]) { return }
+    var b: [1024]u8
+    var t = txt.Text { at:&b,room:1024 }
+    for i in 0..NAMES { txt.add(&t,name(i)); txt.add(&t," "); txt.add_number(&t,field(&now,i)); txt.add(&t,"\n") }
+    var at = str_len(&path)
+    while at > 0 && path[at] != '/' { at -= 1 }
+    path[at] = 0
+    let _ = fs_mkdir_p(&path,0x1c0)
+    path[at] = '/'
+    if file.atomic_write(&path,b[..t.len]) { saved = now }
+}

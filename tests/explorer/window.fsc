@@ -1,0 +1,359 @@
+// The window of Explorer without a display. With a folder, percent and light or
+// dark it also writes pictures there: make -f quick.mk pictures
+import std.fs
+import std.io
+import std.mem
+import std.os
+import explorer.drives as drives
+import explorer.pane as pn
+import explorer.painter as painter
+import explorer.places as places
+import explorer.views as views
+import explorer.window as window
+import explorer.words as words
+import explorer.world as world
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.config.values as values
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.long_rows
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+const HOME = "/tmp/home"
+const DOCS = "/tmp/home/Documents"
+const CTRL = COMMAND_CTRL
+const SHIFT = COMMAND_SHIFT
+var app: kit.App
+var m: *window.Model
+var w: *kit.Window
+var out: *const u8
+var scale: i64
+
+fn turn() {
+    os_sleep_ms(2)
+    rounds.messages(&app)
+    rounds.timers(&app)
+    trial.settle(w)
+}
+fn late(end: i64, name: *const u8) -> bool { if os_clock_ns() < end { return false }; t.check(false,name); return true }
+fn soon() -> i64 { return os_clock_ns()+5000000000 }
+// Until the folder is read.
+fn read() {
+    let end = soon()
+    while window.active(m).state != pn.State.Ready || window.active(m).reading != null { if late(end,"reading") { return }; turn() }
+    kit.refresh(w)
+    trial.settle(w)
+}
+fn done() {
+    let end = soon()
+    while m.jobs.count > 0 { if late(end,"a job ends") { return }; turn() }
+    read()
+}
+fn asked(id: i64) {
+    let end = soon()
+    while !kit.panel_open(w,id) { if late(end,"a panel comes") { return }; turn() }
+}
+fn row_of(name: *const u8) -> i64 {
+    let p = window.active(m)
+    for i in 0..p.l.row_count { if str_equal(window.name_of(p as *void,i),name) { return i+1 } }
+    return 0
+}
+fn only(name: *const u8) {
+    let r = row_of(name)
+    if r == 0 { t.check(false,name); return }
+    if scale == 100 { t.check(trial.click(w,window.files_id(m),r),name); return }
+    // The clicks of the kit miss the rows of a long list at another size ().
+    let p = window.active(m)
+    long_go(&p.rows,r-1); pn.tally(p)
+    kit.focus(w,window.files_id(m)); kit.refresh(w); trial.settle(w)
+}
+fn menu_of(name: *const u8) { only(name); if scale == 100 { trial.right_click(w,window.Id.Files,row_of(name)) } else { trial.key(w,0xff67,0) } }
+fn also(name: *const u8) { let r = row_of(name); if r > 0 { long_add(&window.active(m).rows,r-1); pn.tally(window.active(m)) } else { t.check(false,name) } }
+fn press(id: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:1 }; window.act(m as *void,w,&a); kit.refresh(w); trial.settle(w) }
+fn at(path: *const u8) { let p = window.active(m); t.same((&p.path)[..str_len(&p.path)],path,"folder") }
+fn picture(name: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
+    kit.refresh(w)
+    trial.settle(w)
+    // The small views come from another process.
+    let end = os_clock_ns()+3000000000
+    for i in 0..5 { turn() }
+    while views.pool != null && (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && os_clock_ns() < end { turn() }
+    turn()
+    kit.refresh(w)
+    trial.settle(w)
+    t.check(trial.picture(w,&path),"picture")
+}
+
+// ---- The folder of the reference layouts ----
+
+fn dated(path: *const u8, days: i64, hour: i32, min: i32) {
+    var c = words.split(words.or_now(0))
+    c.day -= days as i32
+    c.hour = hour
+    c.min = min
+    c.sec = 0
+    c.summer = -1
+    let s = words.mktime(&c)
+    disk.set_times(disk.HERE,path,s*1000000000,s*1000000000)
+}
+fn on(path: *const u8, day: i32, month: i32) {
+    var c = words.split(words.or_now(0))
+    c.year = 126
+    c.month = month-1
+    c.day = day
+    c.hour = 12
+    c.summer = -1
+    let s = words.mktime(&c)
+    disk.set_times(disk.HERE,path,s*1000000000,s*1000000000)
+}
+fn inside(folder: *const u8, name: *const u8) -> names.Path {
+    var p: names.Path
+    names.path_set(&p,folder[..str_len(folder)])
+    names.path_down(&p,name[..str_len(name)])
+    return p
+}
+fn sized(folder: *const u8, name: *const u8, n: i64) -> names.Path {
+    let p = inside(folder,name)
+    let fd = os_open(&p.text,OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+    t.check(fd >= 0 && @syscall(77,fd,n) == 0,name)
+    let _ = os_close(fd)
+    return p
+}
+// A real picture that is as large as the approved one says.
+fn photo(folder: *const u8, name: *const u8, from: *const u8, n: i64) -> names.Path {
+    let p = inside(folder,name)
+    let s = t.whole_file(from)
+    world.bytes(&p.text,s)
+    heap_free(s.ptr)
+    if n > 0 { @syscall(76,&p.text,n) }
+    return p
+}
+fn documents(d: *const u8) {
+    world.folder(d)
+    var p = inside(d,"Build notes.txt")
+    p = sized(d,"Build notes.txt",14336); dated(&p.text,0,10,31)
+    p = sized(d,"Budget 2026.ods",49212); dated(&p.text,1,18,2)
+    p = sized(d,"Letter to the council.odt",22528); on(&p.text,18,12)
+    p = sized(d,"Meeting 14 December.txt",3072); on(&p.text,14,12)
+    p = photo(d,"Harbour.jpg","/tests/explorer/pictures/baseline.jpg",4299161); on(&p.text,2,10)
+    p = photo(d,"North ridge at sunrise.jpg","/tests/explorer/pictures/progressive.jpg",7130316); on(&p.text,2,10)
+    p = inside(d,"Sunset.svg")
+    world.file(&p.text,"<svg xmlns='http://www.w3.org/2000/svg' width='480' height='340'><rect width='480' height='340' fill='#ff9d6e'/><circle cx='340' cy='90' r='40' fill='#fff6cf'/><path d='M0 230 130 120l100 90 90-60 160 110v80H0Z' fill='#8b3f55'/><path d='M0 290q150-60 260-10t220-30v90H0Z' fill='#2b2340'/></svg>")
+    on(&p.text,28,9)
+    p = sized(d,"Demo mix.flac",39845888); on(&p.text,11,8)
+    p = sized(d,"Trail notes.txt",9216); on(&p.text,9,8)
+    world.file("/tmp/w/x","x")
+    for name in ["Projects","Receipts","Travel"] { p = inside(d,name); world.folder(&p.text) }
+    p = inside(d,"Projects"); dated(&p.text,0,9,12)
+    p = inside(d,"Receipts"); on(&p.text,12,12)
+    p = inside(d,"Travel"); on(&p.text,3,11)
+}
+fn make_home() {
+    world.fresh()
+    for f in ["Downloads","Pictures","Music","Videos"] { var p = inside(HOME,f); world.folder(&p.text) }
+    documents(DOCS)
+    world.folder("/other/BACKUP/Documents")
+}
+// A drive as the watcher would tell of it. It has no service here.
+fn plug() {
+    let end = soon()
+    while m.drive_count == 0 && os_clock_ns() < end { turn() }
+    if m.watcher != null { drives.close_watcher(m.watcher); m.watcher = null }
+    rounds.messages(&app)
+    t.check(m.drive_count > 0,"the system is a drive")
+    m.drives[0].full = 620
+    var d = drives.Drive { key:77,full:340,size:64000000000,free:21000000000,can_eject:true }
+    places.keep(d.name[..],"BACKUP"); places.keep(d.path[..],"/other/BACKUP")
+    m.drives[1] = d
+    m.drive_count = 2
+    kit.refresh(w); trial.settle(w)
+}
+
+// ---- What a person does ----
+
+fn walking() {
+    at(DOCS)
+    t.check(window.active(m).l.row_count == 12,"12 items")
+    t.same((&m.title)[..str_len(&m.title)],"Documents – Explorer","title")
+    picture("explorer")
+    only("Projects")
+    trial.key(w,0xff0d,0); read()
+    at("/tmp/home/Documents/Projects")
+    picture("explorer-empty")
+    trial.key(w,0xff51,COMMAND_ALT); read()
+    at(DOCS)
+    t.check(long_selected(&window.active(m).rows,row_of("Projects")-1),"the folder it came from is selected")
+    trial.key(w,0xff52,COMMAND_ALT); read()
+    at(HOME)
+    trial.key(w,0xff53,COMMAND_ALT); trial.key(w,0xff51,COMMAND_ALT); read()
+    window.go(m,w,DOCS,null); read()
+    // The list, with three of them.
+    press(window.Id.AsList)
+    only("Build notes.txt"); also("Budget 2026.ods"); also("Meeting 14 December.txt")
+    picture("explorer-list")
+    press(window.Id.AsTiles)
+    only("North ridge at sunrise.jpg")
+    press(window.Id.Aside)
+    picture("explorer-details")
+    press(window.Id.Aside)
+    menu_of("Meeting 14 December.txt")
+    picture("explorer-menu")
+    trial.key(w,0xff1b,0)
+    trial.click(w,window.Id.More,1)
+    picture("explorer-app-menu")
+    trial.key(w,0xff1b,0)
+}
+fn changing() {
+    only("Harbour.jpg")
+    trial.key(w,0xffbf,0)
+    picture("explorer-rename")
+    trial.type_text(w,"Harbor"[..])
+    trial.key(w,0xff0d,0); done()
+    t.check(world.there("/tmp/home/Documents/Harbor.jpg"),"renamed")
+    trial.key(w,'z',CTRL); done()
+    t.check(world.there("/tmp/home/Documents/Harbour.jpg"),"and back")
+    only("Meeting 14 December.txt")
+    trial.key(w,0xffff,0); done()
+    t.check(!world.there("/tmp/home/Documents/Meeting 14 December.txt"),"in the trash")
+    picture("explorer-trashed")
+    t.same(kit.text(w,trial.message(w)[..str_len(trial.message(w))])[..str_len(trial.message(w))],"“Meeting 14 December.txt” moved to the trash","notice")
+    t.check(trial.undo(w),"undo of the notice"); done()
+    t.check(world.there("/tmp/home/Documents/Meeting 14 December.txt"),"back from the trash")
+    trial.key(w,'n',CTRL | SHIFT); done()
+    t.check(world.there("/tmp/home/Documents/New folder"),"new folder")
+    trial.settle(w)
+    trial.type_text(w,"Maps"[..]); trial.key(w,0xff0d,0); done()
+    t.check(world.there("/tmp/home/Documents/Maps"),"with a name at once")
+    // For good only after a question.
+    only("Maps")
+    trial.key(w,0xffff,SHIFT)
+    t.same(trial.question(w)[..str_len(trial.question(w))],"Delete “Maps” for good?","question")
+    trial.answer(w,0); done()
+    t.check(world.there("/tmp/home/Documents/Maps"),"kept")
+    trial.key(w,0xffff,SHIFT); trial.answer(w,1); done()
+    t.check(!world.there("/tmp/home/Documents/Maps"),"gone")
+}
+fn copying() {
+    let old = sized("/other/BACKUP/Documents","Budget 2026.ods",42000)
+    on(&old.text,2,12)
+    let two = sized("/other/BACKUP/Documents","Build notes.txt",9000)
+    let three = sized("/other/BACKUP/Documents","Letter to the council.odt",22528)
+    window.go(m,w,DOCS,null); read()
+    only("Budget 2026.ods"); also("Build notes.txt"); also("Letter to the council.odt"); also("Meeting 14 December.txt")
+    trial.key(w,'c',CTRL)
+    window.go(m,w,"/other/BACKUP/Documents",null); read()
+    trial.key(w,'v',CTRL)
+    asked(window.Id.Conflict)
+    picture("explorer-conflict")
+    trial.click(w,window.Id.KeepBoth,1)
+    asked(window.Id.Conflict)
+    trial.click(w,window.Id.All,1)
+    trial.click(w,window.Id.Skip,1); done()
+    t.check(world.there("/other/BACKUP/Documents/Budget 2026 (2).ods") || world.there("/other/BACKUP/Documents/Budget 2026 2.ods"),"both kept")
+    t.check(world.there("/other/BACKUP/Documents/Meeting 14 December.txt"),"copied")
+    trial.key(w,'z',CTRL); done()
+    t.check(!world.there("/other/BACKUP/Documents/Meeting 14 December.txt"),"copy undone")
+    window.go(m,w,DOCS,null); read()
+    only("Budget 2026.ods")
+    trial.key(w,0xff0d,COMMAND_ALT)
+    picture("explorer-properties")
+    trial.click(w,window.Id.SheetClose,1)
+    t.check(w.panel.id == 0,"closed")
+    press(window.Id.Choose)
+    picture("chooser")
+    trial.key(w,0xff1b,0)
+}
+fn halves() {
+    trial.key(w,'t',CTRL); read()
+    t.check(m.count == 2,"two tabs")
+    at(HOME)
+    trial.click(w,window.Id.Tabs,1)
+    trial.key(w,0xffc0,0); read()
+    picture("explorer-split")
+    trial.key(w,0xffc0,0)
+    trial.key(w,'w',CTRL); read()
+    t.check(m.count == 1,"one tab")
+    window.go(m,w,DOCS,null); read()
+    trial.key(w,'l',CTRL)
+    trial.write(w,window.Id.Path,"/tmp/home/Doc"[..])
+    picture("explorer-path")
+    trial.key(w,0xff1b,0)
+    trial.key(w,'l',CTRL)
+    trial.write(w,window.Id.Path,"~/Documents/Travel"[..]); trial.submit(w,false); read()
+    at("/tmp/home/Documents/Travel")
+}
+fn searching() {
+    window.go(m,w,DOCS,null); read()
+    trial.key(w,'f',CTRL)
+    trial.write(w,window.Id.Query,"trail"[..])
+    trial.ring(w,window.Id.Typing)
+    let end = soon()
+    while window.active(m).finding { if late(end,"search") { break }; turn() }
+    t.check(window.active(m).l.row_count == 1,"one found")
+    picture("explorer-search")
+    trial.write(w,window.Id.Query,"trial"[..])
+    trial.ring(w,window.Id.Typing)
+    while window.active(m).finding { if late(end,"search") { break }; turn() }
+    picture("explorer-search-none")
+    trial.key(w,0xff1b,0); read()
+}
+fn the_trash() {
+    window.go(m,w,DOCS,null); read()
+    only("Sunset.svg"); also("Demo mix.flac"); also("Travel")
+    trial.key(w,0xffff,0); done()
+    window.go(m,w,places.TRASH,null); read()
+    t.check(window.active(m).l.row_count == 5,"three in the trash, and two copies")
+    only("Sunset.svg")
+    picture("explorer-trash")
+    press(window.Id.Empty)
+    picture("explorer-trash-confirm")
+    trial.answer(w,0)
+    only("Sunset.svg")
+    press(window.Id.Restore); done()
+    t.check(world.there("/tmp/home/Documents/Sunset.svg"),"restored")
+    press(window.Id.Empty); trial.answer(w,1); done()
+    t.check(window.active(m).l.row_count == 0,"empty")
+    picture("explorer-trash-empty")
+    world.folder("/tmp/w/private")
+    t.check(world.chmod("/tmp/w/private",0) == 0,"private")
+    window.go(m,w,"/tmp/w/private",null)
+    let end = soon()
+    while window.active(m).state == pn.State.Reading { if late(end,"private") { break }; turn() }
+    picture("explorer-denied")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
+    var style = kit.Style {}
+    var light = false
+    scale = 100
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    make_home()
+    m = window.new_model()
+    if m == null { return 1 }
+    window.begin_with(m,DOCS)
+    var p = window.program()
+    p.style = &style
+    w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
+    if w == null { t.check(false,"window"); return 1 }
+    read()
+    plug()
+    walking()
+    changing()
+    copying()
+    halves()
+    searching()
+    the_trash()
+    trial.close(w)
+    window.sweep()
+    return t.result()
+}

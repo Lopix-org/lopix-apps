@@ -1,0 +1,426 @@
+// One folder on the screen: its way back, reading it in a thread, watching it,
+// searching below it. A tab has one or two. The window is in explorer.window.
+import std.math
+import std.mem
+import std.os
+import std.sync
+import lopix.app.kit as kit
+import lopix.ui.long_rows
+import explorer.listing as listing
+import explorer.places as places
+import explorer.search as search
+import explorer.trash as trash
+import explorer.watch as watch
+import explorer.words as words
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+enum Show { Folder, Trash, Search }
+enum State { Ready, Reading, Failed }
+// Messages to the window. Value is the number of the pane.
+const READ = 900
+const FOUND = 901
+// Belongs to the pane until it is left, then to its thread.
+struct Reading {
+    lock: Mutex, thread: Thread, stop: bool, left: bool, done: bool,
+    trash: bool, path: [4096]u8, l: listing.Listing, w: *kit.Window, number: i64,
+    free: i64, dev: u64, may_write: bool, began: i64, took: i64,
+}
+const WAYS = 60
+// A place in the history, with the file that had the cursor.
+struct Way { path: *u8, name: *u8 }
+struct Pane {
+    number: i64, w: *kit.Window, show: Show, state: State, error: i64, slow: bool,
+    path: [4096]u8, l: listing.Listing, rows: LongState, reading: *Reading,
+    // Fresh: the next contents are other ones, not the same folder again.
+    fresh: bool, again: bool, took: i64, read_at: i64, want: Bag, rename: bool,
+    back: [WAYS]Way, back_count: i64, on: [WAYS]Way, on_count: i64,
+    watch: watch.Watch, watch_id: i64, free: i64, dev: u64, may_write: bool,
+    // How it is shown. Tiles, order and the rest are the pane's.
+    tiles: bool, order: listing.Order, down: bool, hidden: bool, mixed: bool, zoom: i64,
+    // A search. Where: 0 this folder, 1 home, 2 the whole system.
+    find: *search.Search, finding: bool, query: [256]u8, where: i64, base: [4096]u8, top: [4096]u8,
+    // Of the selected rows.
+    chosen: i64, chosen_bytes: i64, chosen_files: i64,
+    offset: i64,
+}
+var last_number: i64
+fn new_pane(w: *kit.Window, watch_id: i64) -> *Pane {
+    let p = heap_alloc_zeroed(sizeof(Pane)) as *Pane
+    if p == null { return null }
+    last_number += 1
+    p.number = last_number
+    p.w = w
+    p.watch = watch.new_watch()
+    p.watch_id = watch_id
+    p.free = -1
+    p.zoom = 48
+    return p
+}
+fn close_pane(p: *Pane) {
+    leave_reading(p)
+    end_search(p)
+    unwatch(p)
+    long_close(&p.rows)
+    listing.close_listing(&p.l)
+    bag_close(&p.want)
+    forget_ways(&p.back,&p.back_count)
+    forget_ways(&p.on,&p.on_count)
+    heap_free(p as *u8)
+}
+fn like(p: *Pane, q: *const Pane) { p.tiles = q.tiles; p.order = q.order; p.down = q.down; p.hidden = q.hidden; p.mixed = q.mixed; p.zoom = q.zoom }
+
+// ---- The way back ----
+
+fn keep_text(s: *const u8) -> *u8 {
+    let n = str_len(s)
+    if n < 0 || n > 4096 { return null }
+    let p = heap_alloc(n+1)
+    if p != null { mem_copy_bytes(p,s,n+1) }
+    return p
+}
+fn drop_way(q: *Way) {
+    if q.path != null { heap_free(q.path) }
+    if q.name != null { heap_free(q.name) }
+    *q = Way {}
+}
+fn forget_ways(list: *Way, count: *i64) { for i in 0..*count { drop_way(&list[i]) }; *count = 0 }
+fn push_way(p: *const Pane, list: *Way, count: *i64) {
+    if *count == WAYS { drop_way(&list[0]); for i in 1..WAYS { list[i-1] = list[i] }; *count -= 1 }
+    var way = Way { path:keep_text(&p.path) }
+    if way.path == null { return }
+    let row = long_current(&p.rows)
+    if row >= 0 && row < p.l.row_count && p.show != Show.Search { way.name = keep_text(listing.row(&p.l,row).name) }
+    list[*count] = way
+    *count += 1
+}
+fn travel(p: *Pane, from: *Way, count: *i64, to: *Way, to_count: *i64) -> bool {
+    if *count == 0 { return false }
+    *count -= 1
+    var way = from[*count]
+    from[*count] = Way {}
+    push_way(p,to,to_count)
+    load(p,way.path,way.name)
+    drop_way(&way)
+    return true
+}
+fn go_back(p: *Pane) -> bool { return travel(p,&p.back,&p.back_count,&p.on,&p.on_count) }
+fn go_on(p: *Pane) -> bool { return travel(p,&p.on,&p.on_count,&p.back,&p.back_count) }
+// Select is a name that gets the cursor, or null.
+fn open(p: *Pane, path: *const u8, select: *const u8) {
+    if p.path[0] != 0 && !str_equal(&p.path,path) {
+        push_way(p,&p.back,&p.back_count)
+        forget_ways(&p.on,&p.on_count)
+    }
+    load(p,path,select)
+}
+fn go_up(p: *Pane) -> bool {
+    var folder: names.Path
+    var name: [256]u8
+    if p.show == Show.Trash || !names.split((&p.path)[..str_len(&p.path)],&folder,&name) { return false }
+    open(p,&folder.text,&name)
+    return true
+}
+
+// ---- Reading ----
+
+fn load(p: *Pane, path: *const u8, select: *const u8) {
+    end_search(p)
+    var keep: [4096]u8
+    var t = txt.Text { at:&keep,room:4096 }
+    txt.add(&t,path)
+    // The name may belong to what goes away now.
+    bag_close(&p.want)
+    if select != null { let _ = bag_add(&p.want,select[..str_len(select)]) }
+    mem_copy_bytes(&p.path,&keep,4096)
+    p.show = Show.Folder
+    if places.is_trash(&p.path) { p.show = Show.Trash }
+    p.fresh = true
+    p.rename = false
+    p.offset = 0
+    unwatch(p)
+    read(p)
+    if p.reading == null { return }
+    // Most folders are there at once. So nothing flickers.
+    for i in 0..40 {
+        if is_done(p.reading) { take(p); return }
+        os_sleep_ms(1)
+    }
+    p.state = State.Reading
+    p.slow = false
+}
+fn is_done(r: *Reading) -> bool { mutex_lock(&r.lock); let ok = r.done; mutex_unlock(&r.lock); return ok }
+// The same folder again. What is shown stays until the new list is there.
+fn refresh(p: *Pane) {
+    if p.show == Show.Search { return }
+    if p.reading != null { p.again = true; return }
+    read(p)
+}
+fn read(p: *Pane) {
+    leave_reading(p)
+    p.again = false
+    let r = heap_alloc_zeroed(sizeof(Reading)) as *Reading
+    if r != null {
+        r.w = p.w
+        r.number = p.number
+        r.trash = p.show == Show.Trash
+        mem_copy_bytes(&r.path,&p.path,4096)
+        r.began = kit.now()
+        r.thread = thread_spawn(read_through,r)
+        if thread_valid(r.thread) { p.reading = r; return }
+        heap_free(r as *u8)
+    }
+    p.state = State.Failed
+    p.error = disk.NO_MEMORY
+}
+fn read_through(r: *Reading) {
+    r.free = -1
+    if r.trash { listing.read_trash(&r.l) }
+    else {
+        listing.read_folder(&r.l,&r.path,&r.stop)
+        let fd = disk.open_folder(disk.HERE,&r.path,true)
+        if fd >= 0 {
+            var i: disk.Info
+            r.free = disk.free_bytes(fd)
+            if disk.look_at(fd,&i) == 0 { r.dev = i.dev }
+            // With the rights that count for this program.
+            r.may_write = @syscall(439,disk.HERE,&r.path,2,0x200) == 0
+            disk.shut(fd)
+        }
+    }
+    r.took = kit.now()-r.began
+    mutex_lock(&r.lock)
+    let left = r.left
+    if !left {
+        r.done = true
+        let m = kit.Message { id:READ,value:r.number }
+        let _ = kit.post_to(r.w,&m)
+    }
+    mutex_unlock(&r.lock)
+    if left { listing.close_listing(&r.l); heap_free(r as *u8) }
+}
+// A drive that does not answer must not hold the window.
+fn leave_reading(p: *Pane) {
+    let r = p.reading
+    if r == null { return }
+    p.reading = null
+    @atomic_store(&r.stop,true,relaxed)
+    mutex_lock(&r.lock)
+    let done = r.done
+    r.left = !done
+    mutex_unlock(&r.lock)
+    if !done { let _ = thread_detach(&r.thread); return }
+    let _ = thread_join(&r.thread)
+    listing.close_listing(&r.l)
+    heap_free(r as *u8)
+}
+fn stop_reading(p: *Pane) {
+    leave_reading(p)
+    p.state = State.Failed
+    p.error = 0
+}
+// The new list, when it is there. True when something changed.
+fn take(p: *Pane) -> bool {
+    let r = p.reading
+    if r == null || !is_done(r) { return false }
+    p.reading = null
+    let _ = thread_join(&r.thread)
+    p.took = r.took
+    p.read_at = kit.now()
+    p.free = r.free
+    p.dev = r.dev
+    p.may_write = r.may_write || r.trash
+    var new = r.l
+    heap_free(r as *u8)
+    let failed = new.error != 0 && new.count == 0
+    new.mixed = p.mixed
+    var order = p.order
+    var down = p.down
+    if p.show == Show.Trash { order = listing.Order.Changed; down = !p.down }
+    let _ = listing.arrange(&new,order,down,p.hidden || p.show == Show.Trash)
+    if p.fresh || failed { let _ = long_reset(&p.rows,new.row_count) }
+    else { reorder(p,&new) }
+    listing.close_listing(&p.l)
+    p.l = new
+    p.state = State.Ready
+    p.error = new.error
+    if failed { p.state = State.Failed }
+    p.fresh = false
+    if !failed && p.watch.fd < 0 { begin_watch(p) }
+    select_wanted(p)
+    tally(p)
+    if p.again { refresh(p) }
+    return true
+}
+fn new_places(n: i64) -> *i64 {
+    if n < 1 || n > listing.ENTRY_LIMIT { return null }
+    return heap_alloc(n*8) as *i64
+}
+fn reorder(p: *Pane, new: *const listing.Listing) {
+    let to = new_places(max_i64(1,p.l.row_count))
+    if to == null || !listing.new_places_of(&p.l,new,to) || !long_reordered(&p.rows,to[..p.l.row_count],new.row_count) { let _ = long_reset(&p.rows,new.row_count) }
+    if to != null { heap_free(to as *u8) }
+}
+// Other order, hidden files. The selection stays with its files.
+fn arrange(p: *Pane) {
+    if p.show == Show.Search && p.finding { return }
+    let old = p.l
+    var new = p.l
+    new.rows = null
+    new.mixed = p.mixed
+    var order = p.order
+    var down = p.down
+    if p.show == Show.Trash { order = listing.Order.Changed; down = !p.down }
+    if p.show == Show.Search { order = listing.Order.Found; down = false }
+    if !listing.arrange(&new,order,down,p.hidden || p.show != Show.Folder) { return }
+    // The same entries, so the place in at is enough.
+    let to = new_places(max_i64(1,old.row_count))
+    let where_ = new_places(max_i64(1,old.count))
+    var ok = false
+    if to != null && where_ != null {
+        for i in 0..old.count { where_[i] = -1 }
+        for i in 0..new.row_count { where_[new.rows[i] as i64] = i }
+        for i in 0..old.row_count { to[i] = where_[old.rows[i] as i64] }
+        ok = long_reordered(&p.rows,to[..old.row_count],new.row_count)
+    }
+    if !ok { let _ = long_reset(&p.rows,new.row_count) }
+    if to != null { heap_free(to as *u8) }
+    if where_ != null { heap_free(where_ as *u8) }
+    if old.rows != null { heap_free(old.rows as *u8) }
+    p.l = new
+    tally(p)
+}
+fn select_wanted(p: *Pane) {
+    if p.want.count == 0 { return }
+    var first = true
+    // Every row once for a few names, else it would take long.
+    let most = min_i64(p.want.count,2000)
+    for i in 0..most {
+        let row = listing.row_of(&p.l,p.want.at[i])
+        if row < 0 { continue }
+        if first { let _ = long_go(&p.rows,row) } else { let _ = long_add(&p.rows,row) }
+        first = false
+    }
+    // Not there yet: the next list may have it.
+    if !first || p.show != Show.Folder { bag_close(&p.want) }
+}
+fn tally(p: *Pane) {
+    p.chosen = long_selected_count(&p.rows)
+    p.chosen_bytes = 0
+    p.chosen_files = 0
+    var row = long_next_selected(&p.rows,0)
+    while row >= 0 && row < p.l.row_count {
+        let e = listing.row(&p.l,row)
+        if !e.folder { p.chosen_bytes += max_i64(0,e.size); p.chosen_files += 1 }
+        row = long_next_selected(&p.rows,row+1)
+    }
+}
+
+// ---- Watching ----
+
+fn begin_watch(p: *Pane) {
+    var path: [4096]u8
+    if p.show == Show.Trash {
+        // Only the one of the account. Those of drives are read again with it.
+        var root: names.Path
+        if !trash_folder(&root) { return }
+        mem_copy_bytes(&path,&root.text,4096)
+    } else { mem_copy_bytes(&path,&p.path,4096) }
+    if watch.watch_folder(&p.watch,&path) { let _ = kit.watch(p.w,p.watch_id,p.watch.fd) }
+}
+fn unwatch(p: *Pane) {
+    if p.watch.fd >= 0 { kit.unwatch(p.w,p.watch_id) }
+    watch.close_watch(&p.watch)
+}
+fn trash_folder(out: *names.Path) -> bool {
+    if !trash.home_root(out) { return false }
+    names.path_down(out,"files"[..])
+    return !out.cut
+}
+
+// ---- Searching ----
+
+fn found(data: *void) {
+    let p = data as *const Pane
+    let m = kit.Message { id:FOUND,value:p.number }
+    let _ = kit.post_to(p.w,&m)
+}
+// Keeps the folder where it began, for the way out.
+fn begin_search(p: *Pane, home: *const u8) {
+    if p.show != Show.Search {
+        leave_reading(p)
+        unwatch(p)
+        mem_copy_bytes(&p.base,&p.path,4096)
+        if p.show == Show.Trash { mem_copy_bytes(&p.base,home,str_len(home)+1); p.where = 1 }
+        p.show = Show.Search
+        p.state = State.Ready
+        p.error = 0
+        listing.close_listing(&p.l)
+        let _ = long_reset(&p.rows,0)
+        tally(p)
+    }
+}
+fn search_now(p: *Pane, home: *const u8, word: []const u8) {
+    end_search(p)
+    listing.close_listing(&p.l)
+    let _ = long_reset(&p.rows,0)
+    tally(p)
+    var from = &p.base as *const u8
+    if p.where == 1 { from = home }
+    if p.where == 2 { from = "/" }
+    var t = txt.Text { at:&p.top,room:4096 }
+    txt.add(&t,from)
+    var q = txt.Text { at:&p.query,room:256 }
+    p.query[0] = 0
+    txt.add_bytes(&q,word)
+    if word.len == 0 || p.top[0] == 0 { return }
+    p.find = search.start_search(&p.top,&p.query,p.hidden,found,p as *void)
+    p.finding = p.find != null
+}
+fn end_search(p: *Pane) {
+    if p.find != null { search.close_search(p.find) }
+    p.find = null
+    p.finding = false
+}
+fn take_found(p: *Pane) {
+    if p.find == null { return }
+    p.finding = search.take_found(p.find,&p.l)
+    let _ = listing.arrange(&p.l,listing.Order.Found,false,true)
+    if !p.finding { end_search(p) }
+}
+
+// ---- Files of the rows ----
+
+// The whole path of a row. In the trash it is the note.
+fn path_of(p: *const Pane, row: i64, out: *names.Path) -> bool {
+    if row < 0 || row >= p.l.row_count { return false }
+    let name = listing.row(&p.l,row).name
+    if p.show == Show.Trash { names.path_set(out,name[..str_len(name)]); return !out.cut }
+    var folder = &p.path as *const u8
+    if p.show == Show.Search { folder = &p.top }
+    names.path_set(out,folder[..str_len(folder)])
+    names.path_down(out,name[..str_len(name)])
+    return !out.cut
+}
+// The selected ones, valid until the next picture of the window.
+fn chosen(p: *Pane, w: *kit.Window) -> []const *const u8 {
+    let n = long_selected_count(&p.rows)
+    let out = kit.many[*const u8](w,n)
+    if out.ptr == null { return out }
+    var row = long_next_selected(&p.rows,0)
+    var k = 0
+    while row >= 0 && k < n {
+        var one: names.Path
+        if path_of(p,row,&one) { out[k] = kit.text(w,one.text[..one.len]); if out[k] != null { k += 1 } }
+        row = long_next_selected(&p.rows,row+1)
+    }
+    return out[..k]
+}
+// The first selected one, or null.
+fn one(p: *Pane) -> *const listing.Entry {
+    let row = long_next_selected(&p.rows,0)
+    if row < 0 || row >= p.l.row_count { return null }
+    return listing.row(&p.l,row)
+}

@@ -1,0 +1,1468 @@
+// The window of Explorer: tabs, halves, places, menus. One folder is
+// explorer.pane, the jobs are explorer.tasks, panels are explorer.sheets.
+import std.math
+import std.mem
+import explorer.about as about
+import explorer.apps as apps
+import explorer.commands as commands
+import explorer.drives as drives
+import explorer.listing as listing
+import explorer.measure as measure
+import explorer.pane as pn
+import explorer.places as places
+import explorer.settings as settings
+import explorer.sheets as sheets
+import explorer.tasks as tasks
+import explorer.views as views
+import explorer.watch as watch
+import explorer.words as words
+import explorer.work as work
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.ui.collection
+import lopix.ui.commands as strip
+import lopix.ui.edit_menu
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.state
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+enum Id {
+    Files = 1, Others, Tabs, NewTab, Back, Onward, Upward, Search, Shape, More, SideShow, Places, Eject, Path, HalfPath, Halves,
+    Query, Where, Status, HalfStatus, Details, Screen, HalfScreen, Ban, HalfBan, Work,
+    // Buttons in the window.
+    Pause, Cancel, Answer, Again, BusyClose, BusyAgain, Stop, Reload, GoBack, GoHome, GoNear, InHome, Everywhere, Restore, Empty,
+    // Rows of menus and keys.
+    Open, OpenTab, OpenWindow, OpenWith, With, Choose, Cut, Copy, Paste, CopyPath, Rename, Trash, Delete, Properties, Show,
+    NewFolder, NewFile, Larp, SortMenu, Sort, Mixed, Hidden, NewWindow, Undo, Split, Aside, Keys,
+    SideOpen, SideTab, SideWindow, SideEject, SideProperties, SideEmpty, CloseTab, CloseRest,
+    TypePath, CloseKey, UpKey, BackKey, Refresh, Larger, Smaller, Normal, AsTiles, AsList,
+    // Panels and their parts.
+    Conflict, ConflictHead, ConflictText, ConflictOld, ConflictOldText, ConflictNew, ConflictNewText, Newer, All, KeepBoth, Replace, Skip, StopAll, Merge, Retry, PanelRetry, PanelScroll,
+    Sheet, SheetHead, SheetFact, SheetWith, SheetWithName, SheetClose = 200,
+    Chooser = 220, ChooserHead, ChooserFind, ChooserList, Always, ChooserOpen, ChooserCancel,
+    // Questions, timers, messages, descriptors.
+    Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, WatchOne, WatchTwo,
+    Undone = 1000,
+}
+const TABS = 32
+const DRIVE_ROWS = 100
+struct Tab { row: i64, one: *pn.Pane, two: *pn.Pane, half: layouts.HalfState }
+struct Model {
+    w: *kit.Window, tabs: [TABS]*Tab, count: i64, now: i64, last_row: i64,
+    home: [4096]u8, places: [8]places.Place, place_count: i64,
+    watcher: *drives.Watcher, drives: [drives.DRIVES]drives.Drive, drive_count: i64, side: layouts.SideState, side_row: i64,
+    crumbs: [2]places.Crumbs, path: layouts.PathState, lost: *const u8, guesses: [8]names.Path, guess_count: i64,
+    query: fields.FieldState, details_offset: i64,
+    jobs: tasks.Tasks, busy: drives.Result, ejecting: bool, eject_name: [128]u8, reopen: [4096]u8, reopen_kind: Id,
+    sheet: sheets.Sheets, dragged: u64, drags: bool,
+    // What the menu for "Open with" offers.
+    fits: [8]apps.App, fit_count: i64, kind: handlers.Association,
+    larp: i64, title: [400]u8,
+    // Of the command line, or a tab that moved here.
+    starts: [16]*u8, start_count: i64, guest: *Tab,
+    // One row of a list is written here while it is drawn.
+    cells: [4][400]u8,
+}
+
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:1060,height:680,least_width:320,least_height:240,view:view,act:act,closing:closing,many:true }
+}
+fn new_model() -> *Model {
+    let m = heap_alloc_zeroed(sizeof(Model)) as *Model
+    if m == null { return null }
+    settings.read()
+    places.home(m.home[..])
+    m.place_count = places.read_places(m.places[..])
+    return m
+}
+fn begin_with(m: *Model, path: *const u8) {
+    if m.start_count == 16 { return }
+    m.starts[m.start_count] = pn.keep_text(path)
+    if m.starts[m.start_count] != null { m.start_count += 1 }
+}
+// The kit may look at a model until its window is gone.
+var left: *Model
+fn sweep() { if left != null { heap_free(left as *u8); left = null } }
+
+fn at(m: *const Model, row: i64) -> i64 {
+    for i in 0..m.count { if m.tabs[i].row == row { return i } }
+    return -1
+}
+fn current(m: *const Model) -> *Tab { if m.now < 0 || m.now >= m.count { return null }; return m.tabs[m.now] }
+// The half that the person works in.
+fn active(m: *const Model) -> *pn.Pane {
+    let t = current(m)
+    if t == null { return null }
+    if t.two != null && t.half.second { return t.two }
+    return t.one
+}
+fn files_id(m: *const Model) -> i64 { let t = current(m); if t != null && t.two != null && t.half.second { return Id.Others }; return Id.Files }
+fn pane_of(m: *const Model, number: i64) -> *pn.Pane {
+    for t in m.tabs[..m.count] {
+        if t.one.number == number { return t.one }
+        if t.two != null && t.two.number == number { return t.two }
+    }
+    return null
+}
+fn all_drives(m: *const Model) -> []const drives.Drive { return m.drives[..m.drive_count] }
+
+// ---- What is in the window ----
+
+fn tool(id: Id, part: strip.CommandPart, name: *const u8, icon: icons.Icon) -> strip.Command { return strip.Command { key:kit.key(id,1),part:part,name:name,icon:icon } }
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    m.w = w
+    let t = current(m)
+    if t == null { return }
+    let p = active(m)
+    var room = w.area
+    if m.count > 1 { tab_row(m,w,&room) }
+    tools(m,w,&room,t,p)
+    side(m,w,&room,p)
+    if settings.now.details { aside(m,w,&room,p) }
+    settings.now.side = m.side.width
+    keys(w)
+    if t.two == null { half(m,w,room,t.one,false,true); sheets.view(m,w); return }
+    let two = layouts.halves(w,Id.Halves,&room,&t.half)
+    if two.first.w > 0 { half(m,w,two.first,t.one,false,true) }
+    if two.second.w > 0 {
+        var second = two.second
+        let c = &m.crumbs[1]
+        places.crumbs(&t.two.path,&m.home,all_drives(m),c)
+        let parts = crumb_names(w,c)
+        let s = layouts.PathSpec { name:"Folder in the second half",parts:parts,icon:c.icon,text:&t.two.path }
+        if two.first.w > 0 { layouts.half_head(w,Id.HalfPath,&second,&s) }
+        half(m,w,second,t.two,true,two.first.w == 0)
+    }
+    sheets.view(m,w)
+}
+fn tab_row(m: *Model, w: *kit.Window, room: *Box) {
+    let own = kit.many[layouts.Tab](w,m.count)
+    for i, &a in own { *a = layouts.Tab { row:m.tabs[i].row,name:tab_name(m,w,m.tabs[i]) } }
+    let row = layouts.TabRow { id:Id.Tabs,name:"Tabs",tabs:own,selected:m.tabs[m.now].row,new_id:Id.NewTab,new_name:"New tab" }
+    layouts.tabs(w,room,&row)
+}
+fn pane_name(m: *Model, p: *const pn.Pane, out: *txt.Text) {
+    if p.show == pn.Show.Search { txt.add(out,"Search"); return }
+    let c = places.new_crumbs()
+    if c == null { return }
+    places.crumbs(&p.path,&m.home,all_drives(m),c)
+    txt.add(out,&c.names[c.count-1])
+    heap_free(c as *u8)
+}
+fn tab_name(m: *Model, w: *kit.Window, t: *const Tab) -> *const u8 {
+    var b: [600]u8
+    var out = txt.Text { at:&b,room:600 }
+    pane_name(m,t.one,&out)
+    if t.two != null { txt.add(&out," and "); pane_name(m,t.two,&out) }
+    return kit.text(w,b[..out.len])
+}
+fn crumb_names(w: *kit.Window, c: *places.Crumbs) -> []const *const u8 {
+    let out = kit.many[*const u8](w,c.count)
+    for i, &a in out { *a = &c.names[i] }
+    return out
+}
+fn tools(m: *Model, w: *kit.Window, room: *Box, t: *Tab, p: *pn.Pane) {
+    var items: [8]strip.Command
+    var n = 0
+    let narrow = !layouts.sidebar_fits(w)
+    if narrow { items[n] = tool(Id.SideShow,strip.CommandPart.Navigation,"Places",icons.Icon.Panel); n += 1 }
+    items[n] = tool(Id.Back,strip.CommandPart.Navigation,"Back",icons.Icon.Back)
+    items[n].sym = 0xff51; items[n].modifiers = strip.COMMAND_ALT; items[n].shortcut = "Alt+Left"
+    if p.back_count == 0 { items[n].reason = "There is no earlier folder" }
+    items[n+1] = tool(Id.Onward,strip.CommandPart.Navigation,"Forward",icons.Icon.Forward)
+    items[n+1].sym = 0xff53; items[n+1].modifiers = strip.COMMAND_ALT; items[n+1].shortcut = "Alt+Right"
+    if p.on_count == 0 { items[n+1].reason = "There is no later folder" }
+    items[n+2] = tool(Id.Upward,strip.CommandPart.Navigation,"Up",icons.Icon.Upward)
+    items[n+2].sym = 0xff52; items[n+2].modifiers = strip.COMMAND_ALT; items[n+2].shortcut = "Alt+Up"
+    items[n+2].folds = 1
+    if p.show != pn.Show.Folder || str_equal(&p.path,"/") { items[n+2].reason = "There is no folder above" }
+    items[n+3] = tool(Id.Search,strip.CommandPart.Context,"Search",icons.Icon.Search)
+    items[n+3].sym = 'f'; items[n+3].modifiers = strip.COMMAND_CTRL; items[n+3].shortcut = "Ctrl+F"
+    items[n+3].toggle = true
+    items[n+3].on = p.show == pn.Show.Search
+    items[n+4] = tool(Id.Shape,strip.CommandPart.Context,"Icons",icons.Icon.Workspaces)
+    items[n+4].joined = true
+    items[n+4].on = tiled(p)
+    items[n+4].folds = 2
+    items[n+5] = items[n+4]
+    items[n+5].key = kit.key(Id.Shape,2)
+    items[n+5].name = "List"
+    items[n+5].icon = icons.Icon.List
+    items[n+5].on = !tiled(p)
+    if p.show != pn.Show.Folder { items[n+4].reason = "This is always a list"; items[n+5].reason = items[n+4].reason }
+    items[n+6] = tool(Id.More,strip.CommandPart.More,"Menu",icons.Icon.Dots)
+    let middle = layouts.toolbar(w,room,items[..n+7],240)
+    if p.show == pn.Show.Search {
+        let own = kit.many[CollectionItem](w,3)
+        var b: [300]u8
+        var out = txt.Text { at:&b,room:300 }
+        txt.add(&out,"In ")
+        let c = &m.crumbs[0]
+        places.crumbs(&p.base,&m.home,all_drives(m),c)
+        txt.add(&out,&c.names[c.count-1])
+        own[0] = CollectionItem { name:kit.text(w,b[..out.len]),checked:p.where == 0 }
+        own[1] = CollectionItem { name:"In Home",checked:p.where == 1 }
+        own[2] = CollectionItem { name:"Everywhere",checked:p.where == 2 }
+        let s = layouts.SearchSpec { name:"Search",placeholder:"A part of the name",where_id:Id.Where,where_name:"Where to search",places:own }
+        layouts.search(w,Id.Query,middle,&s,&m.query)
+        return
+    }
+    // The second half has its own path above it.
+    let c = &m.crumbs[0]
+    places.crumbs(&t.one.path,&m.home,all_drives(m),c)
+    var s = layouts.PathSpec { name:"Folder",parts:crumb_names(w,c),icon:c.icon,text:&t.one.path }
+    if m.path.editing {
+        s.icon = icons.Icon.Files
+        s.error = m.lost
+        let own = kit.many[*const u8](w,m.guess_count)
+        for i, &a in own { *a = &m.guesses[i].text }
+        s.guesses = own
+    }
+    layouts.path(w,Id.Path,middle,&s,&m.path)
+}
+fn side(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
+    let own = kit.many[layouts.Place](w,m.place_count+m.drive_count+2)
+    var n = 0
+    var chosen = 0
+    var path = &p.path as *const u8
+    if p.show == pn.Show.Search { path = &p.base }
+    own[n] = layouts.Place { name:"Places",heading:true }
+    n += 1
+    for i in 0..m.place_count {
+        own[n] = layouts.Place { row:i+1,name:&m.places[i].name,icon:m.places[i].icon }
+        if str_equal(path,&m.places[i].path) { chosen = i+1 }
+        n += 1
+    }
+    if m.drive_count > 0 { own[n] = layouts.Place { name:"Drives",heading:true }; n += 1 }
+    var deep = -1
+    for i, &d in all_drives(m) {
+        own[n] = layouts.Place { row:DRIVE_ROWS+d.key,name:&d.name,icon:icons.Icon.Drive,full:d.full }
+        if d.system { own[n].icon = icons.Icon.Laptop }
+        if d.can_eject && d.path[0] != 0 { own[n].button = layouts.join(w,"Eject ",&d.name); own[n].button_icon = icons.Icon.Eject }
+        n += 1
+        if d.path[0] == 0 || !places.inside(path,&d.path) || (d.system && places.inside(path,&m.home)) { continue }
+        if str_len(&d.path) > deep && (chosen == 0 || !d.system) { deep = str_len(&d.path); if chosen == 0 || chosen >= DRIVE_ROWS { chosen = DRIVE_ROWS+d.key } }
+    }
+    let s = layouts.Side { id:Id.Places,name:"Places",places:own[..n],selected:chosen,button_id:Id.Eject }
+    layouts.sidebar(w,room,&s,&m.side)
+    let drops = kit.Drops { files:true,over:over_side }
+    kit.takes(w,Id.Places,&drops)
+}
+// Half: the second one. With_work: the bars of the window belong to this one.
+fn half(m: *Model, w: *kit.Window, box: Box, p: *pn.Pane, second: bool, with_work: bool) {
+    var room = box
+    var id = Id.Files
+    var status = Id.Status
+    var screen = Id.Screen
+    var ban = Id.Ban
+    if second { id = Id.Others; status = Id.HalfStatus; screen = Id.HalfScreen; ban = Id.HalfBan }
+    let ends = kit.many[*const u8](w,1)
+    ends[0] = free_text(w,p)
+    layouts.status(w,status,&room,status_text(w,p),ends)
+    if with_work { work_bar(m,w,&room); busy_banner(m,w,&room) }
+    if p.show == pn.Show.Trash && p.state == pn.State.Ready && p.l.count > 0 { trash_banner(w,&room,p,ban) }
+    else if p.state == pn.State.Ready && p.show != pn.Show.Search && (p.error != 0 || p.l.cut) { partly_banner(w,&room,p,ban) }
+    if nothing(m,w,room,p,screen) { return }
+    list(m,w,room,p,id)
+}
+fn free_text(w: *kit.Window, p: *const pn.Pane) -> *const u8 {
+    if p.show != pn.Show.Folder || p.free < 0 || p.state != pn.State.Ready { return "" }
+    var b: [64]u8
+    var out = txt.Text { at:&b,room:64 }
+    words.size(&out,p.free)
+    txt.add(&out," free")
+    return kit.text(w,b[..out.len])
+}
+fn status_text(w: *kit.Window, p: *const pn.Pane) -> *const u8 {
+    var b: [128]u8
+    var out = txt.Text { at:&b,room:128 }
+    match p.state {
+        pn.State.Failed => { return "" }
+        pn.State.Reading => {
+            if !p.slow || p.reading == null { return "" }
+            words.many(&out,@atomic_load(&p.reading.l.count,relaxed),"item so far","items so far")
+            return kit.text(w,b[..out.len])
+        }
+        _ => {}
+    }
+    let n = p.l.row_count
+    if p.chosen > 0 {
+        words.count(&out,p.chosen); txt.add(&out," of "); words.count(&out,n); txt.add(&out," selected")
+        if p.chosen_files > 0 { txt.add(&out,", "); words.size(&out,p.chosen_bytes) }
+    } else if p.show == pn.Show.Search {
+        if p.query[0] == 0 { return "" }
+        if n == 0 && p.finding { return "Searching…" }
+        if n == 0 { return "Nothing found" }
+        words.count(&out,n); txt.add(&out," found")
+        if p.finding { txt.add(&out," so far") }
+        if p.l.cut { txt.add(&out,", there are more") }
+    } else if n == 0 { return "No items" }
+    else { words.many(&out,n,"item","items") }
+    return kit.text(w,b[..out.len])
+}
+fn trash_banner(w: *kit.Window, room: *Box, p: *const pn.Pane, id: Id) {
+    var b: [100]u8
+    var out = txt.Text { at:&b,room:100 }
+    words.many(&out,p.l.count,"item","items")
+    txt.add(&out," in the trash")
+    var buttons = [layouts.Button { id:Id.Restore,name:"Restore" },layouts.Button { id:Id.Empty,name:"Empty trash…" }]
+    if p.chosen == 0 { buttons[0].reason = "Select first what you want back" }
+    let q = layouts.Banner { id:id,icon:icons.Icon.Trash,title:kit.text(w,b[..out.len]),text:"They stay here until you empty it.",buttons:buttons[..] }
+    layouts.banner(w,room,&q)
+}
+fn partly_banner(w: *kit.Window, room: *Box, p: *const pn.Pane, id: Id) {
+    let again = [layouts.Button { id:Id.Reload,name:"Try again" }]
+    var q = layouts.Banner { id:id,icon:icons.Icon.Warning,title:"Not everything in this folder could be read",text:words.reason(p.error),bad:true,buttons:again[..] }
+    if p.l.cut { q.title = "This folder has more files than can be shown"; q.text = "Search finds the others."; q.bad = false; q.buttons = again[..0] }
+    layouts.banner(w,room,&q)
+}
+fn busy_banner(m: *Model, w: *kit.Window, room: *Box) {
+    if m.busy.end == drives.End.None { return }
+    var a: [300]u8
+    var b: [500]u8
+    var title = txt.Text { at:&a,room:300 }
+    var text = txt.Text { at:&b,room:500 }
+    txt.add(&title,&m.busy.drive.name)
+    if m.busy.wish == drives.Wish.Eject { txt.add(&title," cannot be ejected yet") } else { txt.add(&title," could not be opened") }
+    match m.busy.end {
+        drives.End.Busy => {
+            if m.busy.user[0] != 0 { txt.add(&text,&m.busy.user) } else { txt.add(&text,"A program") }
+            txt.add(&text," is still using it. Close it there, then try again.")
+        }
+        drives.End.Refused => { txt.add(&text,"You have no permission for it.") }
+        _ => { if m.busy.words[0] != 0 { txt.add(&text,&m.busy.words) } else { txt.add(&text,"The system gave no reason.") } }
+    }
+    let again = [layouts.Button { id:Id.BusyAgain,name:"Try again" }]
+    let q = layouts.Banner { id:Id.Again,icon:icons.Icon.Warning,title:kit.text(w,a[..title.len]),text:kit.text(w,b[..text.len]),bad:true,
+        buttons:again[..],close_id:Id.BusyClose }
+    layouts.banner(w,room,&q)
+}
+fn work_bar(m: *Model, w: *kit.Window, room: *Box) {
+    if m.ejecting {
+        let q = layouts.Work { id:Id.Work,icon:icons.Icon.Eject,title:layouts.join(w,"Ejecting ",&m.eject_name),text:"The drive writes the last files…",busy:true }
+        layouts.work(w,room,&q)
+        return
+    }
+    let t = tasks.front(&m.jobs,kit.now())
+    if t == null { return }
+    t.shown = true
+    let s = kit.take[work.Seen](w)
+    work.look_at(t.job,s)
+    var a: [500]u8
+    var b: [300]u8
+    var title = txt.Text { at:&a,room:500 }
+    var text = txt.Text { at:&b,room:300 }
+    tasks.title(t,s,&title)
+    tasks.text(t,s,kit.now(),tasks.waiting(&m.jobs),&text)
+    var q = layouts.Work { id:Id.Work,icon:icons.Icon.Copy,title:kit.text(w,a[..title.len]),text:kit.text(w,b[..text.len]) }
+    if !tasks.is_long(t.kind) { q.icon = icons.Icon.Trash }
+    tasks.share(s,&q.done,&q.total)
+    q.busy = s.phase == work.Phase.Counting || s.phase == work.Phase.Ready || s.phase == work.Phase.Finishing
+    let asks = s.phase == work.Phase.Asking
+    var buttons = [layouts.Button { id:Id.Pause,name:"Pause" },layouts.Button { id:Id.Cancel,name:"Cancel" }]
+    if s.paused { buttons[0].name = "Go on" }
+    if asks { buttons[0] = layouts.Button { id:Id.Cancel,name:"Cancel" }; buttons[1] = layouts.Button { id:Id.Answer,name:"Answer…",primary:true } }
+    if s.question.ask == work.Ask.Full { q.bad = true; q.icon = icons.Icon.Warning; buttons[1] = layouts.Button { id:Id.Retry,name:"Try again",primary:true } }
+    q.buttons = buttons[..]
+    if t.stopping || kit.panel_open(w,Id.Conflict) { q.buttons = buttons[..0] }
+    layouts.work(w,room,&q)
+}
+// In place of the files, when there is a reason. True when it was drawn.
+fn nothing(m: *Model, w: *kit.Window, room: Box, p: *pn.Pane, id: Id) -> bool {
+    var s = layouts.Screen { id:id,icon:icons.Icon.Files }
+    var buttons: [2]layouts.Button
+    var n = 0
+    match p.state {
+        pn.State.Reading => {
+            if !p.slow { layouts.ground(w,room,layouts.Ground { tone:layouts.Tone.Deep }); return true }
+            s.busy = true
+            s.title = "Reading the folder…"
+            s.text = "The drive is slow to answer."
+            buttons[0] = layouts.Button { id:Id.Stop,name:"Stop" }
+            n = 1
+        }
+        pn.State.Failed => { n = failed(m,w,p,&s,&buttons) }
+        pn.State.Ready => {
+            if p.l.row_count > 0 { return false }
+            match p.show {
+                pn.Show.Trash => { s.icon = icons.Icon.Trash; s.title = "The trash is empty"; s.text = "Files you delete wait here, so you can take them back." }
+                pn.Show.Search => {
+                    s.icon = icons.Icon.Search
+                    if p.query[0] == 0 { s.title = "What is it called?"; s.text = "A part of the name is enough. Capitals do not matter." }
+                    else if p.finding { s.busy = true; s.title = "Searching…"; s.text = "The nearest folders come first." }
+                    else { n = not_found(m,w,p,&s,&buttons) }
+                }
+                pn.Show.Folder => {
+                    s.title = "This folder is empty"
+                    s.text = "Drop files here, or paste them with Ctrl+V."
+                    if !p.may_write { s.text = "You can look at it, but not put anything here." }
+                    if p.l.count > 0 {
+                        var b: [120]u8
+                        var out = txt.Text { at:&b,room:120 }
+                        s.title = "Only hidden files are here"
+                        words.many(&out,p.l.count,"file is","files are"); txt.add(&out," hidden. Ctrl+H shows them.")
+                        s.text = kit.text(w,b[..out.len])
+                    }
+                }
+            }
+        }
+    }
+    s.buttons = buttons[..n]
+    layouts.screen(w,room,&s)
+    if p.state == pn.State.Ready && p.show == pn.Show.Folder {
+        let drops = kit.Drops { files:true,over:over_files }
+        kit.takes(w,0,&drops)
+    }
+    return true
+}
+fn not_found(m: *Model, w: *kit.Window, p: *pn.Pane, s: *layouts.Screen, buttons: *layouts.Button) -> i64 {
+    var a: [400]u8
+    var b: [400]u8
+    var title = txt.Text { at:&a,room:400 }
+    var text = txt.Text { at:&b,room:400 }
+    var word: [260]u8
+    names.shown((&p.query)[..str_len(&p.query)],word[..])
+    txt.add(&title,"No file named "); words.quoted(&title,&word)
+    txt.add(&text,"Only names in ")
+    let c = &m.crumbs[0]
+    places.crumbs(&p.top,&m.home,all_drives(m),c)
+    if p.where == 2 { txt.add(&text,"the folders of this computer that you may open were searched.") }
+    else { txt.add(&text,&c.names[c.count-1]); txt.add(&text," and its folders were searched.") }
+    s.title = kit.text(w,a[..title.len])
+    s.text = kit.text(w,b[..text.len])
+    if p.where == 2 { return 0 }
+    buttons[0] = layouts.Button { id:Id.InHome,name:"Search in Home" }
+    if p.where == 1 || places.inside(&m.home,&p.base) { buttons[0] = layouts.Button { id:Id.Everywhere,name:"Search everywhere" } }
+    return 1
+}
+// The drive that this path was on, when it is one that comes and goes.
+fn lost_drive(m: *const Model, path: *const u8, out: []u8) -> bool {
+    let n = str_len(path)
+    var skip = 0
+    if drives.starts(path,"/run/media/") { skip = 4 } else if drives.starts(path,"/media/") { skip = 3 } else { return false }
+    // /run/media/sam/BACKUP or /media/sam/BACKUP
+    var at = 0
+    for i in 0..skip { at += 1; while at < n && path[at] != '/' { at += 1 } }
+    var from = at-1
+    while from > 0 && path[from] != '/' { from -= 1 }
+    var top: [4096]u8
+    if at > n || from+1 >= at { return false }
+    mem_copy_bytes(&top,path,at)
+    top[at] = 0
+    if places.is_folder(&top) { for &d in all_drives(m) { if str_equal(&d.path,&top) { return false } } }
+    names.shown(path[from+1..at],out)
+    return true
+}
+fn failed(m: *Model, w: *kit.Window, p: *pn.Pane, s: *layouts.Screen, buttons: *layouts.Button) -> i64 {
+    var name: [300]u8
+    let gone = p.error == disk.NOT_THERE || p.error == 5 || p.error == 19 || p.error == 6 || p.error == 107
+    if gone && lost_drive(m,&p.path,name[..]) {
+        s.icon = icons.Icon.Drive
+        s.title = layouts.join(w,&name," is not connected any more")
+        s.text = "This folder was on that drive. Connect it again to go on."
+        buttons[0] = layouts.Button { id:Id.GoHome,name:"Go to Home" }
+        return 1
+    }
+    buttons[0] = layouts.Button { id:Id.Reload,name:"Try again" }
+    match p.error {
+        0 => { s.title = "The folder was not read"; s.text = "You stopped it."; return 1 }
+        disk.DENIED,disk.NOT_ALLOWED => {
+            s.icon = icons.Icon.Lock
+            s.title = "You may not open this folder"
+            s.text = "It belongs to the system. Administrators can open it."
+            if places.inside(&p.path,"/home") { s.text = "It belongs to somebody else. Administrators can open it." }
+            buttons[0] = layouts.Button { id:Id.GoBack,name:"Go back" }
+            return 1
+        }
+        disk.NOT_THERE => {
+            s.title = "This folder is not there any more"
+            s.text = "It was moved, renamed or deleted."
+            buttons[0] = layouts.Button { id:Id.GoNear,name:"Go to the folder above" }
+            return 1
+        }
+        _ => { s.icon = icons.Icon.Warning; s.bad = true; s.title = "This folder could not be read"; s.text = words.reason(p.error); return 1 }
+    }
+}
+
+// ---- The files ----
+
+fn tiled(p: *const pn.Pane) -> bool { return p.tiles && p.show == pn.Show.Folder }
+// The list asks with the pane, and the model stands behind its window.
+fn list(m: *Model, w: *kit.Window, room: Box, p: *pn.Pane, id: Id) {
+    var columns = [LongColumn { name:"Name" },LongColumn { name:"Size",width:104,trailing:true },LongColumn { name:"Type",width:150 },LongColumn { name:"Changed",width:165 }]
+    var n = 4
+    var mark = LongSort.Up
+    if p.down { mark = LongSort.Down }
+    match p.show {
+        pn.Show.Folder => {
+            match p.order {
+                listing.Order.Size => { columns[1].sort = mark }
+                listing.Order.Kind => { columns[2].sort = mark }
+                listing.Order.Changed => { columns[3].sort = mark }
+                _ => { columns[0].sort = mark }
+            }
+        }
+        pn.Show.Search => {
+            columns[0].plain = true
+            columns[1] = LongColumn { name:"Folder",width:230,plain:true }
+            columns[2] = LongColumn { name:"Changed",width:165,plain:true }
+            n = 3
+        }
+        pn.Show.Trash => {
+            columns[0].plain = true
+            columns[1] = LongColumn { name:"Was in",width:230,plain:true }
+            columns[2] = LongColumn { name:"Deleted",width:165 }
+            columns[2].sort = LongSort.Down
+            if p.down { columns[2].sort = LongSort.Up }
+            n = 3
+        }
+    }
+    var spec = LongSpec { name:"Files",count:p.l.row_count,ask:ask,data:p as *void,name_of:name_of,columns:columns[..n] }
+    if tiled(p) { spec.shape = LongShape.Tiles; spec.picture = p.zoom }
+    kit.long_list(w,id,room,&spec,&p.rows)
+    if p.show != pn.Show.Trash { kit.drags(w,id) }
+    if p.show == pn.Show.Folder {
+        let drops = kit.Drops { files:true,over:over_files }
+        kit.takes(w,id,&drops)
+    }
+}
+fn name_of(data: *void, row: i64) -> *const u8 { return listing.row(&(data as *const pn.Pane).l,row).shown }
+fn ask(data: *void, row: i64, r: *LongRow) {
+    let p = data as *pn.Pane
+    let w = p.w
+    let m = w.data as *Model
+    if row >= p.l.row_count { r.name = ""; return }
+    let e = listing.row(&p.l,row)
+    r.name = e.shown
+    var side = 20
+    if tiled(p) { side = p.zoom }
+    let px = snap_edge(side,w.view.percent)
+    if p.show == pn.Show.Folder || p.show == pn.Show.Search {
+        var one: names.Path
+        if pn.path_of(p,row,&one) {
+            r.faint = kit.is_cut(w,&one.text)
+            if e.what == words.What.Picture { r.picture = views.picture(w,&one.text,e.changed,e.size,px) }
+        }
+    }
+    if r.picture == null { r.picture = pictures.picture(words.thing(e.what),px) }
+    if tiled(p) { return }
+    for i in 0..4 { m.cells[i][0] = 0 }
+    var a = txt.Text { at:&m.cells[0],room:400 }
+    var b = txt.Text { at:&m.cells[1],room:400 }
+    var c = txt.Text { at:&m.cells[2],room:400 }
+    match p.show {
+        pn.Show.Folder => {
+            if !e.folder { words.size_cell(&a,e.size) }
+            txt.add(&b,words.word(e.what))
+            words.date(&c,e.changed,0)
+        }
+        pn.Show.Search => {
+            var one: names.Path
+            var folder: names.Path
+            var name: [256]u8
+            if pn.path_of(p,row,&one) && names.split(one.text[..one.len],&folder,&name) { places.trail(&folder.text,&m.home,all_drives(m),&a) }
+            words.date(&b,e.changed,0)
+        }
+        pn.Show.Trash => {
+            if e.from != null { places.trail(e.from,&m.home,all_drives(m),&a) }
+            words.date(&b,e.changed,0)
+        }
+    }
+    for i in 0..3 { r.cells[i] = &m.cells[i] }
+}
+fn fact(w: *kit.Window, out: *layouts.Fact, n: *i64, name: *const u8, value: *const txt.Text) {
+    out[*n] = layouts.Fact { name:name,value:kit.text(w,value.at[..value.len]) }
+    *n += 1
+}
+fn aside(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
+    var facts: [8]layouts.Fact
+    var n = 0
+    var b: [300]u8
+    var out = txt.Text { at:&b,room:300 }
+    var look = looks.Look { thing:pictures.Thing.Folder }
+    var title: *const u8
+    let e = pn.one(p)
+    if p.chosen > 1 {
+        words.count(&out,p.chosen); txt.add(&out," selected")
+        title = kit.text(w,b[..out.len])
+        look.thing = pictures.Thing.Document
+        out.len = 0; words.size(&out,p.chosen_bytes)
+        if p.chosen_files > 0 { fact(w,&facts,&n,"Size",&out) }
+    } else if e != null {
+        title = e.shown
+        look.thing = words.thing(e.what)
+        txt.add(&out,words.word(e.what)); fact(w,&facts,&n,"Type",&out)
+        if !e.folder { out.len = 0; words.size(&out,e.size); fact(w,&facts,&n,"Size",&out) }
+        var one: names.Path
+        if e.what == words.What.Picture && p.show != pn.Show.Trash && pn.path_of(p,long_next_selected(&p.rows,0),&one) {
+            look.picture = views.picture(w,&one.text,e.changed,e.size,snap_edge(228,w.view.percent))
+            var wide: i64
+            var high: i64
+            if views.pixels(&one.text,e.changed,e.size,&wide,&high) {
+                out.len = 0; txt.add_number(&out,wide); txt.add(&out," × "); txt.add_number(&out,high)
+                fact(w,&facts,&n,"Pixels",&out)
+            }
+        }
+        out.len = 0; words.long_date(&out,e.changed,false)
+        if p.show == pn.Show.Trash { fact(w,&facts,&n,"Deleted",&out) } else { fact(w,&facts,&n,"Changed",&out) }
+    } else {
+        pane_name(m,p,&out)
+        title = kit.text(w,b[..out.len])
+        if p.show == pn.Show.Trash { look.thing = pictures.Thing.Trash }
+        out.len = 0; words.many(&out,p.l.row_count,"item","items"); fact(w,&facts,&n,"Contents",&out)
+    }
+    let d = layouts.Details { id:Id.Details,name:"Details",look:&look,title:title,facts:facts[..n] }
+    let _ = layouts.details(w,room,&d,&m.details_offset)
+}
+
+// ---- Drops ----
+
+// Within one drive files move, onto another one they are copied. Ctrl copies.
+fn kind_for(m: *Model, a: *const kit.DropAt, dev: u64) -> kit.DropKind {
+    if m.drags && a.may_move && dev != 0 && dev == m.dragged { return kit.DropKind.Move }
+    if m.drags { return kit.DropKind.Copy }
+    return a.wish
+}
+fn over_files(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind {
+    let m = data as *Model
+    var p = active(m)
+    let t = current(m)
+    if t == null { return kit.DropKind.None }
+    if a.id == Id.Files as i64 { p = t.one }
+    if a.id == Id.Others as i64 { p = t.two }
+    if p == null || p.state != pn.State.Ready || p.show != pn.Show.Folder { return kit.DropKind.None }
+    if a.row > 0 {
+        if a.row > p.l.row_count { return kit.DropKind.None }
+        let e = listing.row(&p.l,a.row-1)
+        // Not into itself.
+        if !e.folder || (m.drags && long_selected(&p.rows,a.row-1)) { return kit.DropKind.None }
+        return kind_for(m,a,p.dev)
+    }
+    if !p.may_write { return kit.DropKind.None }
+    return kind_for(m,a,p.dev)
+}
+fn over_side(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind {
+    let m = data as *Model
+    let path = side_path(m,a.row)
+    if path == null || path[0] == 0 { return kit.DropKind.None }
+    if places.is_trash(path) { if a.may_move { return kit.DropKind.Move }; return kit.DropKind.None }
+    if a.row >= DRIVE_ROWS { return kit.DropKind.Copy }
+    let t = current(m)
+    // The places of a home folder are nearly always on one drive.
+    if t != null { return kind_for(m,a,t.one.dev) }
+    return a.wish
+}
+fn drive_of(m: *const Model, row: i64) -> *const drives.Drive {
+    for i in 0..m.drive_count { if DRIVE_ROWS+m.drives[i].key == row { return &m.drives[i] } }
+    return null
+}
+fn side_path(m: *const Model, row: i64) -> *const u8 {
+    if row >= 1 && row <= m.place_count { return &m.places[row-1].path }
+    let d = drive_of(m,row)
+    if d == null { return null }
+    return &d.path
+}
+
+// ---- Tabs ----
+
+fn new_tab(m: *Model, w: *kit.Window) -> *Tab {
+    if m.count == TABS { kit.notice(w,Id.Tabs,"There is no room for more tabs in this window",null); return null }
+    let t = heap_alloc_zeroed(sizeof(Tab)) as *Tab
+    if t == null { return null }
+    let p = pn.new_pane(w,Id.WatchOne)
+    if p == null { heap_free(t as *u8); return null }
+    m.last_row += 1
+    t.row = m.last_row
+    let before = active(m)
+    if before != null { pn.like(p,before) }
+    else {
+        let s = &settings.now
+        p.tiles = !s.list
+        p.down = s.down; p.hidden = s.hidden; p.mixed = s.mixed; p.zoom = s.zoom
+        match s.order { 1 => { p.order = listing.Order.Size } 2 => { p.order = listing.Order.Kind } 3 => { p.order = listing.Order.Changed } _ => {} }
+    }
+    t.one = p
+    m.tabs[m.count] = t
+    m.count += 1
+    return t
+}
+fn add_tab(m: *Model, w: *kit.Window, path: *const u8, select_it: bool) -> *Tab {
+    let t = new_tab(m,w)
+    if t == null { return null }
+    pn.open(t.one,path,null)
+    waits(w,t.one)
+    if select_it || m.count == 1 { select(m,w,m.count-1) }
+    return t
+}
+// Only what is seen is watched. The rest is read again when it comes back.
+fn select(m: *Model, w: *kit.Window, i: i64) {
+    let before = current(m)
+    if before != null && i != m.now { pn.unwatch(before.one); if before.two != null { pn.unwatch(before.two) } }
+    let other = i != m.now
+    m.now = i
+    let t = current(m)
+    if t == null { return }
+    m.path.editing = false
+    if other { pn.refresh(t.one); if t.two != null { pn.refresh(t.two) } }
+    let p = active(m)
+    if p.show == pn.Show.Search { layouts.put_text(&m.query,&p.query) }
+    focus(m,w)
+}
+fn focus(m: *Model, w: *kit.Window) { kit.focus(w,files_id(m)) }
+fn drop_tab(m: *Model, w: *kit.Window, i: i64) {
+    if m.count == 1 { kit.close(w); return }
+    let t = m.tabs[i]
+    pn.close_pane(t.one)
+    if t.two != null { pn.close_pane(t.two) }
+    heap_free(t as *u8)
+    for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
+    m.count -= 1
+    let gone = m.now == i
+    if m.now > i || m.now == m.count { m.now -= 1 }
+    if gone { select_again(m,w) }
+}
+fn select_again(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    if t == null { return }
+    pn.refresh(t.one)
+    if t.two != null { pn.refresh(t.two) }
+    focus(m,w)
+}
+fn split(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    if t == null { return }
+    if t.two != null {
+        // The half that is in use stays.
+        if t.half.second { let p = t.one; t.one = t.two; t.two = p; swap_watch(t.one,Id.WatchOne) }
+        pn.close_pane(t.two)
+        t.two = null
+        t.half = layouts.HalfState {}
+        focus(m,w)
+        return
+    }
+    let p = pn.new_pane(w,Id.WatchTwo)
+    if p == null { return }
+    pn.like(p,t.one)
+    var from = &t.one.path
+    if t.one.show == pn.Show.Search { from = &t.one.base }
+    t.two = p
+    t.half = layouts.HalfState { second:true }
+    pn.open(p,from,null)
+    waits(w,p)
+    kit.focus(w,Id.Others)
+}
+fn swap_watch(p: *pn.Pane, id: i64) {
+    pn.unwatch(p)
+    p.watch_id = id
+    pn.begin_watch(p)
+}
+fn open_window(m: *Model, w: *kit.Window, path: *const u8) {
+    sweep()
+    let n = new_model()
+    if n == null { return }
+    begin_with(n,path)
+    var p = program()
+    p.style = w.program.style
+    if kit.open_window(w.app,&p,n) != null { return }
+    if left != n { forget(n) }
+    kit.notice(w,Id.Tabs,"The new window could not open",null)
+}
+fn forget(m: *Model) {
+    for s in m.starts[..m.start_count] { heap_free(s) }
+    m.start_count = 0
+    heap_free(m as *u8)
+}
+
+// ---- Going somewhere ----
+
+// Shows that a slow folder is being read, and how far.
+fn waits(w: *kit.Window, p: *const pn.Pane) { if p.state == pn.State.Reading { kit.after(w,Id.Slow,300) } }
+fn go(m: *Model, w: *kit.Window, path: *const u8, select_name: *const u8) {
+    let p = active(m)
+    if p == null { return }
+    m.path.editing = false
+    pn.open(p,path,select_name)
+    waits(w,p)
+    focus(m,w)
+}
+fn go_side(m: *Model, w: *kit.Window, row: i64, how: Id) {
+    let path = side_path(m,row)
+    if path == null { return }
+    if path[0] != 0 { go_as(m,w,path,how); return }
+    let d = drive_of(m,row)
+    m.reopen_kind = how
+    m.busy = drives.Result {}
+    if d != null && m.watcher != null { let _ = drives.wish(m.watcher,drives.Wish.Mount,d) }
+}
+fn go_as(m: *Model, w: *kit.Window, path: *const u8, how: Id) {
+    match how {
+        Id.OpenTab => { let _ = add_tab(m,w,path,true) }
+        Id.OpenWindow => { open_window(m,w,path) }
+        _ => { go(m,w,path,null) }
+    }
+}
+// Panes on the drive let go of it first, else Explorer itself keeps it busy.
+fn eject(m: *Model, w: *kit.Window, row: i64) {
+    let d = drive_of(m,row)
+    if d == null || !d.can_eject || m.ejecting || m.watcher == null { return }
+    for t in m.jobs.list[..m.jobs.count] {
+        if tasks.is_long(t.kind) { kit.notice(w,Id.Eject,"Files are still being copied",null); return }
+    }
+    for t in m.tabs[..m.count] { let_go(t.one,&d.path); if t.two != null { let_go(t.two,&d.path) } }
+    m.busy = drives.Result {}
+    places.keep(m.eject_name[..],&d.name)
+    if drives.wish(m.watcher,drives.Wish.Eject,d) { m.ejecting = true }
+}
+fn let_go(p: *pn.Pane, path: *const u8) {
+    if !places.inside(&p.path,path) { return }
+    pn.unwatch(p)
+    if p.show == pn.Show.Search { pn.end_search(p) }
+}
+fn heard_drives(m: *Model, w: *kit.Window) {
+    if m.watcher == null { return }
+    let _ = drives.read_list(m.watcher,m.drives[..],&m.drive_count)
+    var r: drives.Result
+    if drives.take_result(m.watcher,&r) {
+        if r.wish == drives.Wish.Eject { m.ejecting = false }
+        if r.end != drives.End.Done { m.busy = r; m.busy.drive = r.drive }
+        else if r.wish == drives.Wish.Mount { go_as(m,w,&r.path,m.reopen_kind) }
+        else {
+            var b: [200]u8
+            var out = txt.Text { at:&b,room:200 }
+            txt.add(&out,&r.drive.name); txt.add(&out," can be taken out now")
+            kit.notice(w,Id.Eject,&b,null)
+        }
+    }
+    // Those on a drive that went, came back or was let go.
+    for t in m.tabs[..m.count] { back_in_touch(w,t.one); if t.two != null { back_in_touch(w,t.two) } }
+}
+fn back_in_touch(w: *kit.Window, p: *pn.Pane) {
+    if p.show == pn.Show.Folder && p.watch.fd < 0 && p.reading == null && drives.is_place(&p.path) { pn.refresh(p) }
+}
+fn typed(m: *Model, w: *kit.Window) {
+    let s = &m.path.field.edit.line.text
+    let p = active(m)
+    var to: names.Path
+    m.lost = null
+    if p == null { return }
+    if m.path.guess > 0 && m.path.guess <= m.guess_count { to = m.guesses[m.path.guess-1] }
+    else if !places.typed(s.bytes[..s.len],&p.path,&m.home,&to) { m.lost = "This is not a path" }
+    if m.lost == null {
+        var i: disk.Info
+        let e = disk.look(disk.HERE,&to.text,true,&i)
+        if s.len >= 6 && mem_cmp_bytes(&s.bytes,"trash:",6) == 0 { go(m,w,places.TRASH,null); return }
+        if e == 0 || e == -disk.DENIED {
+            var folder: names.Path
+            var name: [256]u8
+            if e != 0 || i.kind == disk.Kind.Folder { go(m,w,&to.text,null); return }
+            // A file: its folder, with the file selected.
+            if names.split(to.text[..to.len],&folder,&name) { go(m,w,&folder.text,&name); return }
+        }
+        m.lost = "There is no such folder"
+    }
+    layouts.edit_path(w,Id.Path,kit.text(w,s.bytes[..s.len]),&m.path)
+}
+fn guess(m: *Model) {
+    let s = &m.path.field.edit.line.text
+    let p = active(m)
+    m.lost = null
+    m.guess_count = 0
+    var to: names.Path
+    if p == null || s.len == 0 || !places.typed(s.bytes[..s.len],&p.path,&m.home,&to) { return }
+    m.guess_count = places.guesses(&to,s.bytes[s.len-1] == '/',m.guesses[..])
+    // Nothing to suggest when it is written already.
+    if m.guess_count == 1 && str_equal(&m.guesses[0].text,&to.text) { m.guess_count = 0 }
+}
+fn crumb(m: *Model, w: *kit.Window, p: *const pn.Pane, c: *const places.Crumbs, row: i64) {
+    if row < 1 || row > c.count { return }
+    var path: [4096]u8
+    let n = c.ends[row-1]
+    mem_copy_bytes(&path,&p.path,n)
+    path[n] = 0
+    // The folder that one comes from is selected.
+    var name: [256]u8
+    var from: *const u8
+    if row < c.count {
+        var i = n
+        while p.path[i] == '/' { i += 1 }
+        var k = 0
+        while p.path[i+k] != 0 && p.path[i+k] != '/' && k < 255 { name[k] = p.path[i+k]; k += 1 }
+        name[k] = 0
+        from = &name
+    }
+    go(m,w,&path,from)
+}
+fn show_search(m: *Model, w: *kit.Window) {
+    let p = active(m)
+    if p == null { return }
+    if p.show == pn.Show.Search && kit.focused(w) == Id.Query { end_search(m,w); return }
+    if p.show != pn.Show.Search { p.where = 0; pn.begin_search(p,&m.home); p.query[0] = 0; layouts.put_text(&m.query,"") }
+    m.path.editing = false
+    kit.focus(w,Id.Query)
+}
+fn end_search(m: *Model, w: *kit.Window) {
+    let p = active(m)
+    if p == null || p.show != pn.Show.Search { return }
+    var base: [4096]u8
+    mem_copy_bytes(&base,&p.base,4096)
+    pn.load(p,&base,null)
+    waits(w,p)
+    focus(m,w)
+}
+fn search(m: *Model, w: *kit.Window) {
+    let p = active(m)
+    let s = &m.query.edit.line.text
+    if p != null && p.show == pn.Show.Search { pn.search_now(p,&m.home,s.bytes[..s.len]) }
+}
+
+// ---- What happens ----
+
+fn retitle(m: *Model, w: *kit.Window) {
+    let p = active(m)
+    if p == null { return }
+    var next: [400]u8
+    var out = txt.Text { at:&next,room:400 }
+    pane_name(m,p,&out)
+    txt.add(&out," – "); txt.add(&out,about.NAME)
+    if str_equal(&next,&m.title) { return }
+    mem_copy_bytes(&m.title,&next,400)
+    kit.title(w,&m.title)
+}
+fn follow_half(m: *Model, w: *kit.Window, id: i64) {
+    let t = current(m)
+    if t == null || t.two == null { return }
+    let was = t.half.second
+    if id == Id.Files as i64 { t.half.second = false }
+    if id == Id.Others as i64 { t.half.second = true }
+    if t.half.second != was { m.path.editing = false; let p = active(m); if p.show == pn.Show.Search { layouts.put_text(&m.query,&p.query) } }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Stop { stop(m); return }
+    if a.kind != kit.ActionKind.Message && a.kind != kit.ActionKind.Timer && a.kind != kit.ActionKind.Ready { follow_half(m,w,kit.focused(w)); follow_half(m,w,a.id) }
+    match a.kind {
+        kit.ActionKind.Start => { start(m,w) }
+        kit.ActionKind.Message => { message(m,w,a) }
+        kit.ActionKind.Timer => { timer(m,w,a.id) }
+        kit.ActionKind.Ready => { stirred(m,w,a.id) }
+        kit.ActionKind.Press => { press(m,w,a) }
+        _ => { other(m,w,a) }
+    }
+    if m.count > 0 { retitle(m,w) }
+}
+fn job_told(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Job }; let _ = kit.post_to(w,&q) }
+fn drives_told(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Drives }; let _ = kit.post_to(w,&q) }
+fn measured(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Measured }; let _ = kit.post_to(w,&q) }
+fn start(m: *Model, w: *kit.Window) {
+    m.w = w
+    m.now = 0
+    m.side.width = settings.now.side
+    m.drive_count = 1
+    m.drives[0] = drives.Drive { system:true,key:0 }
+    places.keep(m.drives[0].name[..],"System")
+    places.keep(m.drives[0].path[..],"/")
+    drives.fill(&m.drives[0])
+    m.watcher = drives.start_watcher(drives_told,w as *void)
+    for s in m.starts[..m.start_count] {
+        var folder: names.Path
+        var name: [256]u8
+        if places.is_trash(s) || places.is_folder(s) || !fs_there(s) || !names.split(s[..str_len(s)],&folder,&name) { let _ = add_tab(m,w,s,false) }
+        else { let t = add_tab(m,w,&folder.text,false); if t != null { pn.load(t.one,&folder.text,&name) } }
+    }
+    for s in m.starts[..m.start_count] { heap_free(s) }
+    m.start_count = 0
+    if m.count == 0 { let _ = add_tab(m,w,&m.home,true) }
+    if m.count == 0 { kit.close_now(w); return }
+    focus(m,w)
+}
+fn fs_there(path: *const u8) -> bool { var i: disk.Info; return disk.look(disk.HERE,path,false,&i) == 0 }
+fn stop(m: *Model) {
+    tasks.close_all(&m.jobs)
+    sheets.close(m)
+    for t in m.tabs[..m.count] {
+        pn.close_pane(t.one)
+        if t.two != null { pn.close_pane(t.two) }
+        heap_free(t as *u8)
+    }
+    m.count = 0
+    if m.watcher != null { drives.close_watcher(m.watcher) }
+    m.watcher = null
+    views.leave(m.w)
+    for s in m.starts[..m.start_count] { heap_free(s) }
+    m.start_count = 0
+    settings.write()
+    sweep()
+    left = m
+}
+fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    match a.id {
+        pn.READ => {
+            let p = pane_of(m,a.value)
+            if p == null || !pn.take(p) { kit.still(w); return }
+            after_reading(m,w,p)
+        }
+        pn.FOUND => { let p = pane_of(m,a.value); if p != null { pn.take_found(p) } }
+        Id.Job => { commands.look(m,w) }
+        Id.Drives => { heard_drives(m,w) }
+        Id.Measured => {}
+        Id.Views => { views.settle() }
+        _ => { kit.still(w) }
+    }
+}
+fn after_reading(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    if !p.rename { return }
+    if p.want.count > 0 { return }
+    p.rename = false
+    if p == active(m) { commands.rename(m,w) }
+}
+fn timer(m: *Model, w: *kit.Window, id: i64) {
+    match id {
+        Id.Slow => {
+            var more = false
+            for t in m.tabs[..m.count] {
+                if t.one.state == pn.State.Reading { t.one.slow = true; more = true }
+                if t.two != null && t.two.state == pn.State.Reading { t.two.slow = true; more = true }
+            }
+            if more { kit.after(w,Id.Slow,250) }
+        }
+        Id.Changed => {
+            let t = current(m)
+            if t == null { return }
+            if t.one.again { pn.refresh(t.one) }
+            if t.two != null && t.two.again { pn.refresh(t.two) }
+            kit.still(w)
+        }
+        Id.Typing => { search(m,w) }
+        Id.Tick => { commands.look(m,w) }
+        _ => {}
+    }
+}
+// Something changed in a folder on the screen. Many changes are read once, and a
+// folder that takes long to read is read less often.
+fn stirred(m: *Model, w: *kit.Window, id: i64) {
+    let t = current(m)
+    kit.still(w)
+    if t == null { return }
+    var p = t.one
+    if id == Id.WatchTwo as i64 { p = t.two }
+    if p == null { return }
+    match watch.changes(&p.watch) {
+        watch.Change.None => {}
+        watch.Change.Gone => { pn.unwatch(p); pn.refresh(p) }
+        watch.Change.Some => { if !p.again { p.again = true; kit.after(w,Id.Changed,layout_clamp(p.took*4,120,10000)) } }
+    }
+}
+fn other(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let p = active(m)
+    if p == null { return }
+    if sheets.other(m,w,a) { return }
+    match a.kind {
+        kit.ActionKind.Close => { let i = at(m,a.row); if i >= 0 { drop_tab(m,w,i) } }
+        kit.ActionKind.Move => { move_tab(m,w,a) }
+        kit.ActionKind.Change => {
+            match a.id {
+                Id.Files,Id.Others => { pn.tally(p) }
+                Id.Path => { guess(m) }
+                Id.Query => { kit.after(w,Id.Typing,180) }
+                Id.Where => { p.where = a.value; search(m,w) }
+                _ => {}
+            }
+        }
+        kit.ActionKind.Submit => {
+            if a.id == Id.Path as i64 { typed(m,w) }
+            if a.id == Id.Query as i64 { kit.cancel(w,Id.Typing); let s = &m.query.edit.line.text; if !same(s.bytes[..s.len],&p.query) { search(m,w) } else if p.l.row_count > 0 { let _ = long_go(&p.rows,0); pn.tally(p); focus(m,w) } }
+        }
+        kit.ActionKind.Escape => { if p.show == pn.Show.Search { end_search(m,w) } }
+        kit.ActionKind.Sort => { sort(m,p,a) }
+        kit.ActionKind.Rename => { commands.renamed(m,w,p,a.row-1,a.text) }
+        kit.ActionKind.Context => { context(m,w,p,a) }
+        kit.ActionKind.Paste => { if a.id == Id.Paste as i64 { commands.pasted(m,w,p,a) } }
+        kit.ActionKind.Drag => { drag(m,w,p) }
+        kit.ActionKind.Dragged => { m.drags = false; pn.refresh(p) }
+        kit.ActionKind.Drop => { commands.dropped(m,w,a) }
+        kit.ActionKind.Undo => { commands.undo(m,w,a.id-Id.Undone) }
+        kit.ActionKind.Answer => { answered(m,w,p,a) }
+        _ => {}
+    }
+}
+fn same(a: []const u8, b: *const u8) -> bool { return a.len == str_len(b) && mem_cmp_bytes(a.ptr,b,a.len) == 0 }
+fn move_tab(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let i = at(m,a.row)
+    if i < 0 || a.value < 0 || a.value >= m.count { return }
+    let shown = m.tabs[m.now].row
+    let t = m.tabs[i]
+    var k = i
+    while k < a.value { m.tabs[k] = m.tabs[k+1]; k += 1 }
+    while k > a.value { m.tabs[k] = m.tabs[k-1]; k -= 1 }
+    m.tabs[a.value] = t
+    m.now = at(m,shown)
+    focus(m,w)
+}
+fn sort_by(p: *pn.Pane, order: listing.Order) {
+    if p.order == order { p.down = !p.down }
+    else {
+        p.order = order
+        // The newest and the largest first, as one looks for them.
+        p.down = order == listing.Order.Changed || order == listing.Order.Size
+    }
+    remember(p)
+    pn.arrange(p)
+}
+fn remember(p: *const pn.Pane) {
+    let s = &settings.now
+    s.list = !p.tiles; s.order = p.order as i64; s.down = p.down; s.hidden = p.hidden; s.mixed = p.mixed; s.zoom = p.zoom
+}
+fn sort(m: *Model, p: *pn.Pane, a: *const kit.Action) {
+    if p.show == pn.Show.Trash { p.down = !p.down; pn.arrange(p); return }
+    match a.row {
+        1 => { sort_by(p,listing.Order.Name) }
+        2 => { sort_by(p,listing.Order.Size) }
+        3 => { sort_by(p,listing.Order.Kind) }
+        4 => { sort_by(p,listing.Order.Changed) }
+        _ => {}
+    }
+}
+fn drag(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    if p.show == pn.Show.Trash { return }
+    let paths = pn.chosen(p,w)
+    m.dragged = p.dev
+    m.drags = kit.drag_files(w,paths,true)
+    if !m.drags && paths.len > 0 { kit.notice(w,Id.Files,"These are too many files for dragging. Copy and paste them.",null) }
+}
+fn answered(m: *Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
+    if a.value != 1 { return }
+    match a.id {
+        Id.Sure => { commands.delete_now(m,w,p) }
+        Id.Emptying => { commands.empty_now(m,w) }
+        Id.Leaving => { kit.close_now(w) }
+        _ => {}
+    }
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    let m = data as *Model
+    if m.jobs.count == 0 { return true }
+    let t = m.jobs.list[0]
+    var b: [600]u8
+    var out = txt.Text { at:&b,room:600 }
+    txt.add(&out,"Files that are complete stay where they are. What is not complete is taken away.")
+    let names_ = ["Keep open","Stop and close"]
+    var title = "Stop the work and close the window?"
+    if t.kind == work.Work.Copy { title = "Stop copying and close the window?" }
+    if t.kind == work.Work.Move { title = "Stop moving and close the window?" }
+    let q = kit.Question { title:title,body:&b,buttons:names_[..] }
+    kit.ask(w,Id.Leaving,&q)
+    return false
+}
+
+// ---- Keys and buttons ----
+
+const CTRL = strip.COMMAND_CTRL
+const SHIFT = strip.COMMAND_SHIFT
+const ALT = strip.COMMAND_ALT
+fn keys(w: *kit.Window) {
+    kit.shortcut(w,Id.NewTab,'t',CTRL)
+    kit.shortcut(w,Id.NewWindow,'n',CTRL)
+    kit.shortcut(w,Id.NewFolder,'n',CTRL | SHIFT)
+    kit.shortcut(w,Id.CloseKey,'w',CTRL)
+    kit.shortcut(w,Id.Undo,'z',CTRL)
+    kit.shortcut(w,Id.Cut,'x',CTRL)
+    kit.shortcut(w,Id.Copy,'c',CTRL)
+    kit.shortcut(w,Id.CopyPath,'c',CTRL | SHIFT)
+    kit.shortcut(w,Id.Paste,'v',CTRL)
+    kit.shortcut(w,Id.Hidden,'h',CTRL)
+    kit.shortcut(w,Id.TypePath,'l',CTRL)
+    kit.shortcut(w,Id.Rename,0xffbf,0)
+    kit.shortcut(w,Id.Split,0xffc0,0)
+    kit.shortcut(w,Id.Refresh,0xffc2,0)
+    kit.shortcut(w,Id.Aside,0xffc8,0)
+    kit.shortcut(w,Id.Trash,0xffff,0)
+    kit.shortcut(w,Id.Delete,0xffff,SHIFT)
+    kit.shortcut(w,Id.BackKey,0xff08,0)
+    kit.shortcut(w,Id.Properties,0xff0d,ALT)
+    kit.shortcut(w,Id.Larger,'+',CTRL)
+    kit.shortcut(w,Id.Smaller,'-',CTRL)
+    kit.shortcut(w,Id.Normal,'0',CTRL)
+    kit.shortcut(w,Id.AsTiles,'1',CTRL)
+    kit.shortcut(w,Id.AsList,'2',CTRL)
+}
+// The keys for files are also the keys for text. In a field they belong to it.
+fn text_key(w: *kit.Window, id: i64) -> bool {
+    var c = -1
+    match id {
+        Id.Cut => { c = EditCommand.Cut as i64 }
+        Id.Copy => { c = EditCommand.Copy as i64 }
+        Id.Paste => { c = EditCommand.Paste as i64 }
+        Id.Undo => { c = EditCommand.Undo as i64 }
+        _ => { return false }
+    }
+    var k = w.state.focus
+    k.part = 2+c
+    return surface.choose(w,k)
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if sheets.press(m,w,a) { return }
+    // Behind a panel nothing works.
+    if w.panel.id != 0 && w.panel.id != Id.Places as i64 { return }
+    if text_key(w,a.id) { return }
+    let p = active(m)
+    let t = current(m)
+    if p == null { return }
+    match a.id {
+        Id.Files,Id.Others => { commands.open(m,w,p) }
+        Id.Tabs => { let i = at(m,a.row); if i >= 0 { select(m,w,i) } }
+        Id.NewTab => { let _ = add_tab(m,w,&m.home,true) }
+        Id.CloseKey => { drop_tab(m,w,m.now) }
+        Id.CloseTab => { let i = at(m,a.row); if i >= 0 { drop_tab(m,w,i) } }
+        Id.CloseRest => { var i = m.count-1; while i >= 0 { if m.tabs[i].row != a.row { drop_tab(m,w,i) }; i -= 1 } }
+        Id.NewWindow => { open_window(m,w,&p.path) }
+        Id.Back,Id.BackKey,Id.GoBack => { if p.show == pn.Show.Search { end_search(m,w) } else if pn.go_back(p) { waits(w,p); focus(m,w) } else if a.id == Id.GoBack as i64 { near(m,w,p) } }
+        Id.Onward => { if pn.go_on(p) { waits(w,p); focus(m,w) } }
+        Id.Upward => { if pn.go_up(p) { waits(w,p); focus(m,w) } }
+        Id.GoHome => { go(m,w,&m.home,null) }
+        Id.GoNear => { near(m,w,p) }
+        Id.Search => { show_search(m,w) }
+        Id.InHome => { p.where = 1; search(m,w) }
+        Id.Everywhere => { p.where = 2; search(m,w) }
+        Id.Shape => { shape(p,a.row == 1) }
+        Id.AsTiles => { shape(p,true) }
+        Id.AsList => { shape(p,false) }
+        Id.Larger => { zoom(p,1) }
+        Id.Smaller => { zoom(p,-1) }
+        Id.Normal => { p.zoom = 48; remember(p) }
+        Id.More => { window_menu(m,w,p) }
+        Id.SideShow => { layouts.show_sidebar(w,Id.Places,Id.SideShow,1) }
+        Id.Places => { go_side(m,w,a.row,Id.Open) }
+        Id.SideOpen => { go_side(m,w,m.side_row,Id.Open) }
+        Id.SideTab => { go_side(m,w,m.side_row,Id.OpenTab) }
+        Id.SideWindow => { go_side(m,w,m.side_row,Id.OpenWindow) }
+        Id.Eject => { m.side_row = a.row; eject(m,w,a.row) }
+        Id.SideEject,Id.BusyAgain => { again(m,w) }
+        Id.SideProperties => { sheets.open_place(m,w,m.side_row) }
+        Id.BusyClose => { m.busy = drives.Result {} }
+        Id.Path => { crumb(m,w,t.one,&m.crumbs[0],a.row) }
+        Id.HalfPath => { t.half.second = true; crumb(m,w,t.two,&m.crumbs[1],a.row) }
+        Id.TypePath => { m.lost = null; m.guess_count = 0; layouts.edit_path(w,Id.Path,&p.path,&m.path) }
+        Id.Stop => { pn.stop_reading(p) }
+        Id.Reload => { pn.load(p,kit.text(w,(&p.path)[..str_len(&p.path)]),null); waits(w,p) }
+        Id.Refresh => { if p.show == pn.Show.Search { search(m,w) } else { pn.refresh(p) } }
+        Id.Split => { split(m,w) }
+        Id.Aside => { settings.now.details = !settings.now.details }
+        Id.Hidden => { p.hidden = !p.hidden; remember(p); if p.show == pn.Show.Search { search(m,w) } else { pn.arrange(p) } }
+        Id.Mixed => { p.mixed = !p.mixed; remember(p); pn.arrange(p) }
+        Id.Sort => { let r = kit.Action { row:a.row }; if p.show == pn.Show.Folder { sort(m,p,&r) } }
+        Id.Keys => { show_keys(w) }
+        _ => { commands.press(m,w,p,a) }
+    }
+}
+fn again(m: *Model, w: *kit.Window) {
+    let was = m.busy
+    if was.end != drives.End.None && was.wish == drives.Wish.Mount { m.busy = drives.Result {}; let _ = drives.wish(m.watcher,drives.Wish.Mount,&was.drive); return }
+    eject(m,w,m.side_row)
+}
+// The nearest folder above that is there.
+fn near(m: *Model, w: *kit.Window, p: *const pn.Pane) {
+    var folder: names.Path
+    var name: [256]u8
+    var from: names.Path
+    names.path_set(&from,(&p.path)[..str_len(&p.path)])
+    while names.split(from.text[..from.len],&folder,&name) {
+        if places.is_folder(&folder.text) && @syscall(439,disk.HERE,&folder.text,5,0x200) == 0 { go(m,w,&folder.text,null); return }
+        from = folder
+    }
+    go(m,w,&m.home,null)
+}
+fn shape(p: *pn.Pane, tiles: bool) { p.tiles = tiles; remember(p) }
+fn zoom(p: *pn.Pane, by: i64) {
+    let sizes = [32,48,64,96,128,192,256]
+    var i = 0
+    while i < 6 && sizes[i] < p.zoom { i += 1 }
+    p.zoom = sizes[layout_clamp(i+by,0,6)]
+    p.tiles = true
+    remember(p)
+}
+
+// ---- Menus ----
+
+fn item(id: Id, icon: icons.Icon, name: *const u8, key: *const u8) -> menus.MenuItem { return menus.MenuItem { target:kit.key(id,1),icon:icon,name:name,shortcut:key } }
+fn line(n: i64) -> menus.MenuItem { return menus.MenuItem { target:kit.key(1900+n,1),role:menus.MenuRole.Separator } }
+fn check(id: Id, icon: icons.Icon, name: *const u8, key: *const u8, on: bool) -> menus.MenuItem {
+    var i = item(id,icon,name,key)
+    i.role = menus.MenuRole.Check
+    i.checked = on
+    return i
+}
+fn sort_items(p: *const pn.Pane, out: *menus.MenuItem) {
+    let all = ["Name","Size","Type","Date changed"]
+    let orders = [listing.Order.Name,listing.Order.Size,listing.Order.Kind,listing.Order.Changed]
+    for i in 0..4 { out[i] = menus.MenuItem { target:kit.key(Id.Sort,i+1),role:menus.MenuRole.Radio,name:all[i],checked:p.order == orders[i] } }
+    out[4] = line(5)
+    out[5] = menus.MenuItem { target:kit.key(Id.Mixed,1),role:menus.MenuRole.Check,name:"Folders first",checked:!p.mixed }
+}
+fn sort_menu(p: *const pn.Pane) -> menus.MenuItem {
+    var i = item(Id.SortMenu,icons.Icon.Workspaces,"Sort by",null)
+    i.role = menus.MenuRole.Submenu
+    if p.show != pn.Show.Folder { i.role = 0; i.reason = "Only a folder can be sorted" }
+    return i
+}
+fn new_folder(p: *const pn.Pane) -> menus.MenuItem {
+    var i = item(Id.NewFolder,icons.Icon.Files,"New folder","Ctrl+Shift+N")
+    i.reason = no_new(p)
+    return i
+}
+fn no_new(p: *const pn.Pane) -> *const u8 {
+    if p.show != pn.Show.Folder { return "Open a folder first" }
+    if p.state != pn.State.Ready { return "This folder is not open" }
+    if !p.may_write { return "You may not change this folder" }
+    return null
+}
+fn window_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    var undo = item(Id.Undo,icons.Icon.Undo,"Undo","Ctrl+Z")
+    if m.jobs.done_count == 0 { undo.reason = "There is nothing to undo" } else { undo.name = tasks.undo_name(m.jobs.done[m.jobs.done_count-1].kind) }
+    let t = current(m)
+    let rows = [item(Id.NewTab,icons.Icon.Plus,"New tab","Ctrl+T"),item(Id.NewWindow,icons.Icon.Windows,"New window","Ctrl+N"),new_folder(p),undo,line(1),
+        check(Id.Split,icons.Icon.Tile,"Split view","F3",t.two != null),check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),
+        sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),item(Id.Keys,icons.Icon.Info,"Keyboard shortcuts",null)]
+    layouts.open_menu(w,Id.More,rows[..])
+    var by: [6]menus.MenuItem
+    sort_items(p,&by)
+    if p.show == pn.Show.Folder { kit.submenu(w,Id.SortMenu,1,by[..]) }
+}
+fn context(m: *Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
+    match a.id {
+        Id.Files,Id.Others,0 => {
+            pn.tally(p)
+            if a.row > 0 { file_menu(m,w,p) } else if p.state == pn.State.Ready { folder_menu(m,w,p) }
+        }
+        Id.Tabs => {
+            var rest = item(Id.CloseRest,icons.Icon.Close,"Close other tabs",null)
+            var one = item(Id.CloseTab,icons.Icon.Close,"Close tab","Ctrl+W")
+            rest.target = kit.key(Id.CloseRest,a.row)
+            one.target = kit.key(Id.CloseTab,a.row)
+            let rows = [item(Id.NewTab,icons.Icon.Plus,"New tab","Ctrl+T"),line(1),rest,one]
+            kit.menu(w,0,rows[..])
+        }
+        Id.Places => { side_menu(m,w,a.row) }
+        _ => {}
+    }
+}
+fn side_menu(m: *Model, w: *kit.Window, row: i64) {
+    let path = side_path(m,row)
+    if path == null { return }
+    m.side_row = row
+    let d = drive_of(m,row)
+    var rows: [8]menus.MenuItem
+    rows[0] = item(Id.SideOpen,icons.Icon.Files,"Open",null)
+    rows[1] = item(Id.SideTab,icons.Icon.Plus,"Open in new tab",null)
+    rows[2] = item(Id.SideWindow,icons.Icon.Windows,"Open in new window",null)
+    rows[3] = line(1)
+    var n = 4
+    if d != null && !d.system {
+        rows[n] = item(Id.SideEject,icons.Icon.Eject,"Eject",null)
+        if !d.can_eject { rows[n].reason = "This drive stays in the computer" }
+        if d.path[0] == 0 { rows[n].reason = "It is not open" }
+        rows[n+1] = line(2)
+        n += 2
+    }
+    if places.is_trash(path) { rows[n] = item(Id.SideEmpty,icons.Icon.Trash,"Empty trash…",null); rows[n].danger = true; n += 1 }
+    else { rows[n] = item(Id.SideProperties,icons.Icon.Info,"Properties",null); n += 1 }
+    kit.menu(w,0,rows[..n])
+}
+fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    if p.show == pn.Show.Search { return }
+    if p.show == pn.Show.Trash {
+        var empty = item(Id.Empty,icons.Icon.Trash,"Empty trash…",null)
+        empty.danger = true
+        if p.l.count == 0 { empty.reason = "It is empty" }
+        let rows = [empty]
+        kit.menu(w,0,rows[..])
+        return
+    }
+    var file = item(Id.NewFile,icons.Icon.NewFile,"New text file",null)
+    file.reason = no_new(p)
+    var paste = item(Id.Paste,icons.Icon.Paste,"Paste","Ctrl+V")
+    paste.reason = no_new(p)
+    if !kit.can_paste(w) { paste.reason = "No files were copied" }
+    var larp = item(Id.Larp,icons.Icon.Terminal,"Open Larp here",null)
+    if !commands.has_larp(m) { larp.reason = "Larp is not installed" }
+    let rows = [new_folder(p),file,paste,line(1),larp,sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),
+        item(Id.Properties,icons.Icon.Info,"Properties","Alt+Enter")]
+    kit.menu(w,0,rows[..])
+    var by: [6]menus.MenuItem
+    sort_items(p,&by)
+    kit.submenu(w,Id.SortMenu,1,by[..])
+}
+fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    let e = pn.one(p)
+    if e == null { return }
+    var rows: [16]menus.MenuItem
+    var n = 0
+    if p.show == pn.Show.Trash {
+        rows[0] = item(Id.Restore,icons.Icon.Undo,"Restore",null)
+        rows[1] = item(Id.Delete,icons.Icon.Trash,"Delete for good…","Shift+Delete")
+        rows[1].danger = true
+        kit.menu(w,0,rows[..2])
+        return
+    }
+    let only = p.chosen == 1
+    rows[n] = item(Id.Open,icons.Icon.Files,"Open",null)
+    n += 1
+    m.fit_count = 0
+    if e.folder {
+        rows[n] = item(Id.OpenTab,icons.Icon.Plus,"Open in new tab",null)
+        rows[n+1] = item(Id.OpenWindow,icons.Icon.Windows,"Open in new window",null)
+        n += 2
+    } else {
+        var path: names.Path
+        rows[0].icon = icons.Icon.OpenFolder
+        if pn.path_of(p,long_next_selected(&p.rows,0),&path) {
+            m.kind = handlers.local(&path.text)
+            m.fit_count = apps.fitting(&m.kind,m.fits[..])
+            if m.fit_count > 0 { let l = kit.app_look(&m.fits[0].id); rows[0].picture = kit.row_picture(w,&l) }
+        }
+        rows[n] = item(Id.OpenWith,icons.Icon.OpenFolder,"Open with",null)
+        rows[n].role = menus.MenuRole.Submenu
+        n += 1
+    }
+    if p.show == pn.Show.Search { rows[n] = item(Id.Show,icons.Icon.Files,"Show in its folder",null); n += 1 }
+    rows[n] = line(1)
+    rows[n+1] = item(Id.Cut,icons.Icon.Cut,"Cut","Ctrl+X")
+    rows[n+2] = item(Id.Copy,icons.Icon.Copy,"Copy","Ctrl+C")
+    rows[n+3] = item(Id.CopyPath,icons.Icon.Link,"Copy path","Ctrl+Shift+C")
+    rows[n+4] = item(Id.Rename,icons.Icon.Edit,"Rename…","F2")
+    if !only { rows[n+4].reason = "Select only one" }
+    rows[n+5] = item(Id.Trash,icons.Icon.Trash,"Move to trash","Delete")
+    rows[n+6] = line(2)
+    rows[n+7] = item(Id.Properties,icons.Icon.Info,"Properties","Alt+Enter")
+    if !p.may_write && p.show == pn.Show.Folder {
+        for i in [1,4,5] { rows[n+i].reason = "You may not change this folder" }
+    }
+    kit.menu(w,0,rows[..n+8])
+    if e.folder { return }
+    var with: [10]menus.MenuItem
+    for i in 0..m.fit_count {
+        let l = kit.app_look(&m.fits[i].id)
+        with[i] = menus.MenuItem { target:kit.key(Id.With,i+1),name:&m.fits[i].name,picture:kit.row_picture(w,&l),icon:icons.Icon.Applications }
+    }
+    var k = m.fit_count
+    if k > 0 { with[k] = line(3); k += 1 }
+    with[k] = item(Id.Choose,icons.Icon.Workspaces,"Choose an app…",null)
+    kit.submenu(w,Id.OpenWith,1,with[..k+1])
+}
+fn show_keys(w: *kit.Window) {
+    let body = "Alt+Left, Right, Up  Back, forward, the folder above\nCtrl+L  Type a path\nCtrl+F  Search\nCtrl+T, Ctrl+W, Ctrl+Tab  New tab, close it, next tab\nF3  Two folders side by side\n\nF2  Rename\nDelete  Move to the trash\nShift+Delete  Delete for good, after a question\nCtrl+Z  Undo the last step\nCtrl+Shift+N  New folder\n\nCtrl+1, Ctrl+2  Icons, list\nCtrl++, Ctrl+-  Larger and smaller icons\nF5  Read the folder again"
+    let one = ["Close"]
+    let q = kit.Question { title:"Keyboard shortcuts",body:body,buttons:one[..] }
+    kit.ask(w,Id.KeysSheet,&q)
+}

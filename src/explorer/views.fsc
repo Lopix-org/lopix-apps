@@ -1,0 +1,295 @@
+// Small views of pictures. Threads ask the other process for them, see
+// explorer.painter, and the window shows a drawing until they are there.
+// Everything but the threads is for the main thread.
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.sync
+import explorer.painter as painter
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.draw.canvas
+import shared.names as names
+
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
+// What runs with painter.OPTION. Tests set their own.
+var program: *const u8
+const HELPERS = 3
+const WAITING = 256
+const VIEWS = 1500
+const BYTES = 64000000
+// Longer than this no picture may take.
+const PATIENCE = 6000
+enum Stage { Free, Asked, Ready, None }
+struct View { key: u64, px: i64, stage: Stage, surface: *void, wide: i64, high: i64, used: i64, bytes: i64 }
+struct Request { key: u64, px: i64, path: *u8 }
+struct Answer { key: u64, px: i64, dots: *u8, head: painter.Head }
+struct Helper { thread: Thread, runs: bool, pid: i64, m: *Pool }
+struct Pool {
+    lock: Mutex, turn: CondVar, stop: bool, w: *kit.Window, told: bool,
+    ask: [WAITING]Request, count: i64, done: [WAITING]Answer, done_count: i64, helpers: [HELPERS]Helper, busy: i64,
+    // Of the main thread.
+    views: [VIEWS]View, bytes: i64, large: u64,
+}
+var pool: *Pool
+
+fn new_pool(w: *kit.Window) -> *Pool {
+    let p = heap_alloc_zeroed(sizeof(Pool)) as *Pool
+    if p != null { p.w = w }
+    return p
+}
+fn key_of(path: *const u8, changed: i64, size: i64) -> u64 {
+    var h = 0xcbf29ce484222325u64
+    var i = 0
+    while path[i] != 0 { h = (h ^ path[i] as u64)*0x100000001b3u64; i += 1 }
+    h = (h ^ changed as u64)*0x100000001b3u64
+    h = (h ^ size as u64)*0x100000001b3u64
+    return h ^ h >> 29
+}
+fn find(p: *Pool, key: u64, px: i64) -> *View {
+    for i in 0..VIEWS { let v = &p.views[i]; if v.stage != Stage.Free && v.key == key && v.px == px { return v } }
+    return null
+}
+// The view, square, of so many dots. Null: there is none, or none yet.
+fn picture(w: *kit.Window, path: *const u8, changed: i64, size: i64, px: i64) -> *void {
+    if pool == null { pool = new_pool(w) }
+    let p = pool
+    if p == null || px < 1 || px > painter.SIDE_MOST { return null }
+    let key = key_of(path,changed,size)
+    let now = kit.now()
+    if px > 200 { p.large = key }
+    var v = find(p,key,px)
+    if v == null {
+        v = free_view(p,now)
+        if v != null {
+            *v = View { key:key,px:px,stage:Stage.Asked,used:now }
+            if !request(p,key,px,path) { v.stage = Stage.Free }
+        }
+    }
+    if v != null { v.used = now; if v.stage == Stage.Ready { return v.surface }; if v.stage == Stage.None { return null } }
+    // One of another size until then.
+    var best: *View
+    for i in 0..VIEWS { let q = &p.views[i]; if q.stage == Stage.Ready && q.key == key && (best == null || q.px > best.px) { best = q } }
+    if best == null { return null }
+    best.used = now
+    return best.surface
+}
+fn pixels(path: *const u8, changed: i64, size: i64, wide: *i64, high: *i64) -> bool {
+    if pool == null { return false }
+    let key = key_of(path,changed,size)
+    for i in 0..VIEWS {
+        let v = &pool.views[i]
+        if v.stage == Stage.Ready && v.key == key { *wide = v.wide; *high = v.high; return v.wide > 0 }
+    }
+    return false
+}
+// Those that nobody saw for some seconds go first.
+fn drop_view(p: *Pool, v: *View) {
+    if v.surface != null { cairo_surface_destroy(v.surface); p.bytes -= v.bytes }
+    *v = View {}
+}
+fn oldest(p: *Pool, now: i64) -> *View {
+    var old: *View
+    for i in 0..VIEWS {
+        let v = &p.views[i]
+        if (v.stage == Stage.Ready || v.stage == Stage.None) && v.used < now-3000 && !(v.px > 200 && v.key == p.large) && (old == null || v.used < old.used) { old = v }
+    }
+    return old
+}
+fn free_view(p: *Pool, now: i64) -> *View {
+    while p.bytes > BYTES {
+        let old = oldest(p,now)
+        if old == null { break }
+        drop_view(p,old)
+    }
+    for i in 0..VIEWS { if p.views[i].stage == Stage.Free { return &p.views[i] } }
+    let old = oldest(p,now)
+    if old != null { drop_view(p,old) }
+    return old
+}
+fn keep_path(path: *const u8) -> *u8 {
+    let n = str_len(path)
+    if n < 1 || n > 4095 { return null }
+    let out = heap_alloc(n+1)
+    if out != null { mem_copy_bytes(out,path,n+1) }
+    return out
+}
+fn request(p: *Pool, key: u64, px: i64, path: *const u8) -> bool {
+    let own = keep_path(path)
+    if own == null { return false }
+    mutex_lock(&p.lock)
+    // Who scrolls by quickly wants the last ones. The first are asked for again
+    // when they are seen again.
+    if p.count == WAITING {
+        let first = p.ask[0]
+        for i in 1..WAITING { p.ask[i-1] = p.ask[i] }
+        p.count -= 1
+        heap_free(first.path)
+        let v = find(p,first.key,first.px)
+        if v != null && v.stage == Stage.Asked { v.stage = Stage.Free }
+    }
+    p.ask[p.count] = Request { key:key,px:px,path:own }
+    p.count += 1
+    var more = -1
+    if p.count > HELPERS-p.busy || p.busy == 0 { for i in 0..HELPERS { if !p.helpers[i].runs { more = i; break } } }
+    cond_notify_all(&p.turn)
+    mutex_unlock(&p.lock)
+    if more >= 0 {
+        let h = &p.helpers[more]
+        h.m = p
+        h.thread = thread_spawn(help,h)
+        h.runs = thread_valid(h.thread)
+    }
+    return true
+}
+// After the message of a helper.
+fn settle() {
+    let p = pool
+    if p == null { return }
+    mutex_lock(&p.lock)
+    p.told = false
+    for i in 0..p.done_count {
+        let a = &p.done[i]
+        let v = find(p,a.key,a.px)
+        if v != null && v.stage == Stage.Asked {
+            v.stage = Stage.None
+            if a.dots != null {
+                v.surface = square(a)
+                if v.surface != null { v.stage = Stage.Ready; v.wide = a.head.whole_wide; v.high = a.head.whole_high; v.bytes = a.px*a.px*4; p.bytes += v.bytes }
+            }
+        }
+        if a.dots != null { heap_free(a.dots) }
+    }
+    p.done_count = 0
+    cond_notify_all(&p.turn)
+    mutex_unlock(&p.lock)
+}
+// In the middle of a clear square.
+fn square(a: *const Answer) -> *void {
+    let s = cairo_image_surface_create(0,a.px as i32,a.px as i32)
+    let data = cairo_image_surface_get_data(s)
+    if cairo_surface_status(s) != 0 || data == null { cairo_surface_destroy(s); return null }
+    let stride = cairo_image_surface_get_stride(s) as i64
+    let x = (a.px-a.head.wide)/2*4
+    let y = (a.px-a.head.high)/2
+    for i in 0..a.head.high { mem_copy_bytes(data+(y+i)*stride+x,a.dots+i*a.head.wide*4,a.head.wide*4) }
+    cairo_surface_mark_dirty(s)
+    return s
+}
+fn leave(w: *kit.Window) {
+    let p = pool
+    if p == null || p.w != w { return }
+    pool = null
+    mutex_lock(&p.lock)
+    p.stop = true
+    for i in 0..HELPERS { if p.helpers[i].pid > 0 { @syscall(62,p.helpers[i].pid,9) } }
+    cond_notify_all(&p.turn)
+    mutex_unlock(&p.lock)
+    for i in 0..HELPERS { if p.helpers[i].runs { let _ = thread_join(&p.helpers[i].thread) } }
+    for i in 0..p.count { heap_free(p.ask[i].path) }
+    for i in 0..p.done_count { if p.done[i].dots != null { heap_free(p.done[i].dots) } }
+    for i in 0..VIEWS { drop_view(p,&p.views[i]) }
+    heap_free(p as *u8)
+}
+
+// ---- The threads ----
+
+fn help(h: *Helper) {
+    let p = h.m
+    // A helper that died is no reason to end: writing to it only fails.
+    let pipe = 0x1000u64
+    @syscall(14,0,&pipe,0,8)
+    var child: *Process
+    mutex_lock(&p.lock)
+    while !p.stop {
+        if p.count == 0 || p.done_count+p.busy >= WAITING { cond_wait(&p.turn,&p.lock); continue }
+        p.count -= 1
+        let q = p.ask[p.count]
+        p.busy += 1
+        mutex_unlock(&p.lock)
+        var a = Answer { key:q.key,px:q.px }
+        if child == null { child = start_child(h) }
+        if child != null && !have_drawn(child,&q,&a) {
+            end_child(h,child)
+            child = null
+        }
+        heap_free(q.path)
+        mutex_lock(&p.lock)
+        p.busy -= 1
+        p.done[p.done_count] = a
+        p.done_count += 1
+        let tell = !p.told && !p.stop
+        p.told = true
+        if tell {
+            mutex_unlock(&p.lock)
+            let news = kit.Message { id:window.Id.Views }
+            let _ = kit.post_to(p.w,&news)
+            mutex_lock(&p.lock)
+        }
+    }
+    mutex_unlock(&p.lock)
+    if child != null { end_child(h,child) }
+}
+fn start_child(h: *Helper) -> *Process {
+    var self = program
+    if self == null { self = "/proc/self/exe" }
+    let words = [self,painter.OPTION as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
+    let c = proc_spawn(words[..],&how)
+    if c == null { return null }
+    mutex_lock(&h.m.lock)
+    h.pid = proc_pid(c)
+    if h.m.stop { let _ = proc_kill(c) }
+    mutex_unlock(&h.m.lock)
+    return c
+}
+fn end_child(h: *Helper, c: *Process) {
+    mutex_lock(&h.m.lock)
+    h.pid = 0
+    mutex_unlock(&h.m.lock)
+    let _ = proc_kill(c)
+    var s: ProcStatus
+    let _ = proc_wait(c,&s)
+}
+struct Poll { fd: i32, events: i16, back: i16 }
+fn read_in_time(fd: i64, out: *u8, n: i64, until: i64) -> bool {
+    var at = 0
+    while at < n {
+        let rest = until-kit.now()
+        if rest <= 0 { return false }
+        var one = Poll { fd:fd as i32,events:1 }
+        let k = @syscall(7,&one,1,rest)
+        if k == -4 { continue }
+        if k <= 0 { return false }
+        let got = os_read(fd,out+at,n-at)
+        if got == -4 || got == -11 { continue }
+        if got <= 0 { return false }
+        at += got
+    }
+    return true
+}
+fn new_dots(n: i64) -> *u8 {
+    if n < 4 || n > painter.SIDE_MOST*painter.SIDE_MOST*4 { return null }
+    return heap_alloc(n)
+}
+// False: the child is not to be used any more.
+fn have_drawn(c: *Process, q: *const Request, a: *Answer) -> bool {
+    var o: painter.Order
+    o.side = q.px
+    mem_copy_bytes(&o.path,q.path,str_len(q.path)+1)
+    if !painter.write_all(c.stdin_fd,&o as *const u8,sizeof(painter.Order)) { return false }
+    let until = kit.now()+PATIENCE
+    if !read_in_time(c.stdout_fd,&a.head as *u8,sizeof(painter.Head),until) { a.head = painter.Head {}; return false }
+    let h = &a.head
+    if h.wide == 0 { return true }
+    // Its word is not trusted either.
+    if h.wide < 1 || h.high < 1 || h.wide > q.px || h.high > q.px || h.whole_wide < 0 || h.whole_high < 0 { return false }
+    a.dots = new_dots(h.wide*h.high*4)
+    if a.dots == null { return false }
+    if !read_in_time(c.stdout_fd,a.dots,h.wide*h.high*4,until) { heap_free(a.dots); a.dots = null; return false }
+    return true
+}
