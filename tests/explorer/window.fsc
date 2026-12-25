@@ -10,7 +10,9 @@ import explorer.painter as painter
 import explorer.places as places
 import explorer.views as views
 import explorer.window as window
+import explorer.tasks as tasks
 import explorer.words as words
+import explorer.work as work
 import explorer.home as home
 import explorer.world as world
 import help.check as t
@@ -261,6 +263,82 @@ fn the_trash() {
     while window.active(m).state == pn.State.Reading { if late(end,"private") { break }; turn() }
     picture("explorer-denied")
 }
+// A drive that has no room left: nothing is half there, and what was copied stays.
+fn full_drive() {
+    let was = m.drives[1]
+    m.drives[1].full = 999
+    places.keep(m.drives[1].path[..],"/small")
+    world.folder("/small/Photos 2026")
+    world.folder("/tmp/w/Photos")
+    let some = heap_alloc_zeroed(1500000)
+    if some == null { return }
+    for i in 0..1500000 { some[i] = (i%251) as u8 }
+    for path in ["/tmp/w/Photos/Harbour.jpg","/tmp/w/Photos/Lake.jpg","/tmp/w/Photos/Lookout.jpg","/tmp/w/Photos/North.jpg"] { world.bytes(path,some[..1500000]) }
+    heap_free(some)
+    window.go(m,w,"/tmp/w/Photos",null); read()
+    trial.key(w,'a',CTRL)
+    trial.key(w,'c',CTRL)
+    window.go(m,w,"/small/Photos 2026",null); read()
+    trial.key(w,'v',CTRL)
+    let end = soon()
+    while m.jobs.count > 0 && work.phase_of(m.jobs.list[0].job) != work.Phase.Asking { if late(end,"the drive is full") { return }; turn() }
+    if m.jobs.count == 0 { t.check(false,"a question about the full drive"); return }
+    kit.refresh(w); trial.settle(w)
+    picture("explorer-full")
+    trial.click(w,window.Id.Cancel,1); done()
+    t.check(!world.there("/small/Photos 2026/North.jpg") && world.there("/tmp/w/Photos/North.jpg"),"nothing is half there")
+    trial.key(w,'z',CTRL); done()
+    t.check(!world.there("/small/Photos 2026/Harbour.jpg"),"and back")
+    m.drives[1] = was
+}
+// What takes long or needs a drive, with the state set by hand.
+fn moments() {
+    world.folder("/other/BACKUP/Photos 2025"); world.folder("/other/BACKUP/Photos 2026"); world.file("/other/BACKUP/Read me.txt","x")
+    window.go(m,w,"/other/BACKUP",null); read()
+    let job = tasks.new_task(work.Work.Copy)
+    if job == null { return }
+    job.count = 312
+    places.keep(job.place[..],"BACKUP")
+    job.shown = true
+    job.started = kit.now()-130000
+    job.job.seen = work.Seen { phase:work.Phase.Working,files:168,files_all:312,bytes:1700000000,bytes_all:3300000000 }
+    m.jobs.list[0] = job
+    m.jobs.count = 1
+    picture("explorer-copying")
+    m.jobs.count = 0
+    tasks.drop_task(job)
+    m.busy = drives.Result { wish:drives.Wish.Eject,end:drives.End.Busy,drive:m.drives[1] }
+    places.keep(m.busy.user[..],"Larp")
+    picture("explorer-drive-busy")
+    m.busy = drives.Result {}
+    kit.focus(w,window.Id.Places); trial.settle(w)
+    window.side_menu(m,w,window.DRIVE_ROWS+m.drives[1].key)
+    picture("explorer-drive-menu")
+    trial.key(w,0xff1b,0)
+    let p = window.active(m)
+    p.state = pn.State.Reading
+    p.slow = true
+    picture("explorer-loading")
+    p.slow = false
+    window.go(m,w,"/run/media/me/BACKUP/Photos 2026",null)
+    let end = soon()
+    while window.active(m).state == pn.State.Reading { if late(end,"a drive that went") { return }; turn() }
+    m.drive_count = 1
+    picture("explorer-gone")
+    m.drive_count = 2
+    window.go(m,w,DOCS,null); read()
+    kit.focus(w,window.Id.Files)
+    window.folder_menu(m,w,window.active(m))
+    picture("explorer-folder-menu")
+    trial.key(w,0xff1b,0)
+    let _ = window.add_tab(m,w,"/tmp/home/Documents/Travel",false)
+    let _ = window.add_tab(m,w,"/other/BACKUP",false)
+    read()
+    picture("explorer-tabs")
+    while m.count > 1 { window.drop_tab(m,w,m.count-1) }
+    read()
+    if scale == 200 { trial.resize(w,1116,800); picture("explorer-narrow") }
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
     var style = kit.Style {}
@@ -285,6 +363,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     halves()
     searching()
     the_trash()
+    full_drive()
+    if out != null { moments() }
     trial.close(w)
     window.sweep()
     return t.result()

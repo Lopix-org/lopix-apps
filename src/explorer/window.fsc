@@ -252,7 +252,7 @@ fn side(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
         if d.system { own[n].icon = icons.Icon.Laptop }
         if d.can_eject && d.path[0] != 0 { own[n].button = layouts.join(w,"Eject ",&d.name); own[n].button_icon = icons.Icon.Eject }
         n += 1
-        if d.path[0] == 0 || !places.inside(path,&d.path) || (d.system && places.inside(path,&m.home)) { continue }
+        if d.path[0] == 0 || !places.inside(path,&d.path) || (d.system && (places.inside(path,&m.home) || places.drive_part(path) > 0)) { continue }
         if str_len(&d.path) > deep && (chosen == 0 || !d.system) { deep = str_len(&d.path); if chosen == 0 || chosen >= DRIVE_ROWS { chosen = DRIVE_ROWS+d.key } }
     }
     let s = layouts.Side { id:Id.Places,name:"Places",places:own[..n],selected:chosen,button_id:Id.Eject }
@@ -449,20 +449,15 @@ fn not_found(m: *Model, w: *kit.Window, p: *pn.Pane, s: *layouts.Screen, buttons
 }
 // The drive that this path was on, when it is one that comes and goes.
 fn lost_drive(m: *const Model, path: *const u8, out: []u8) -> bool {
-    let n = str_len(path)
-    var skip = 0
-    if drives.starts(path,"/run/media/") { skip = 4 } else if drives.starts(path,"/media/") { skip = 3 } else { return false }
-    // /run/media/sam/BACKUP or /media/sam/BACKUP
-    var at = 0
-    for i in 0..skip { at += 1; while at < n && path[at] != '/' { at += 1 } }
-    var from = at-1
-    while from > 0 && path[from] != '/' { from -= 1 }
+    let at = places.drive_part(path)
+    if at == 0 { return false }
+    var from = at
+    while path[from-1] != '/' { from -= 1 }
     var top: [4096]u8
-    if at > n || from+1 >= at { return false }
     mem_copy_bytes(&top,path,at)
     top[at] = 0
     if places.is_folder(&top) { for &d in all_drives(m) { if str_equal(&d.path,&top) { return false } } }
-    names.shown(path[from+1..at],out)
+    names.shown(path[from..at],out)
     return true
 }
 fn failed(m: *Model, w: *kit.Window, p: *pn.Pane, s: *layouts.Screen, buttons: *layouts.Button) -> i64 {

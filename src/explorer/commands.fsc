@@ -130,6 +130,9 @@ fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *co
     t.pane = pane
     t.cut = cut
     place_of(m,folder,t.place[..])
+    places.drive_name(folder,window.all_drives(m),t.drive[..])
+    // An older notice would lie over the bar that shows this.
+    kit.close_notice(w)
     if !work.set_target(t.job,folder) { tasks.drop_task(t); return }
     let _ = run(m,w,t)
 }

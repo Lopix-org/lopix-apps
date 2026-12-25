@@ -75,6 +75,23 @@ fn inside(path: *const u8, folder: *const u8) -> bool {
 const CRUMBS = 64
 // Ends[i] is how much of the path belongs to folder i.
 struct Crumbs { names: [CRUMBS][256]u8, ends: [CRUMBS]i64, count: i64, icon: i64, drive: i64 }
+// How much of a path is the folder of a drive that comes and goes, zero when it
+// is not on one: /run/media/sam/BACKUP or /media/sam/BACKUP
+fn drive_part(path: *const u8) -> i64 {
+    var skip = 0
+    if drives.starts(path,"/run/media/") { skip = 4 } else if drives.starts(path,"/media/") { skip = 3 } else { return 0 }
+    let n = str_len(path)
+    var at = 0
+    for i in 0..skip { at += 1; while at < n && path[at] != '/' { at += 1 } }
+    if at > n || path[at-1] == '/' { return 0 }
+    return at
+}
+// The drive that has this path, as it is called on the left.
+fn drive_name(path: *const u8, all: []const drives.Drive, out: []u8) {
+    var best = 0
+    keep(out,"System")
+    for &d in all { if !d.system && d.path[0] != 0 && inside(path,&d.path) && str_len(&d.path) > best { best = str_len(&d.path); keep(out,&d.name) } }
+}
 // Begins with Home, with the drive, or with System. Home is a whole path.
 fn crumbs(path: *const u8, home_: *const u8, all: []const drives.Drive, out: *Crumbs) {
     out.count = 1
@@ -91,6 +108,15 @@ fn crumbs(path: *const u8, home_: *const u8, all: []const drives.Drive, out: *Cr
         keep(out.names[0][..],&d.name)
         out.icon = icons.Icon.Drive
         out.drive = i
+    }
+    // A drive that was pulled out keeps its name.
+    let part = drive_part(path)
+    if out.drive < 0 && part > base {
+        var from = part
+        while path[from-1] != '/' { from -= 1 }
+        base = part
+        names.shown(path[from..part],out.names[0][..])
+        out.icon = icons.Icon.Drive
     }
     out.ends[0] = base
     let n = str_len(path)

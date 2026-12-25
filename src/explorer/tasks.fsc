@@ -14,7 +14,7 @@ const UNDOS = 30
 struct Task {
     job: *work.Job, kind: work.Work, number: i64, count: i64,
     // The first file, and the folder where it goes, for the eye.
-    first: [256]u8, place: [256]u8,
+    first: [256]u8, place: [256]u8, drive: [128]u8,
     // The file that gets the cursor afterwards.
     next: [256]u8,
     // The pane that shows what came of it, and whether the clipboard was cut.
@@ -137,7 +137,7 @@ fn doing(k: work.Work) -> *const u8 {
 // "Copying 312 files to BACKUP"
 fn title(t: *const Task, s: *const work.Seen, out: *txt.Text) {
     if s.question.ask == work.Ask.Full {
-        if t.place[0] != 0 { txt.add(out,&t.place) } else { txt.add(out,"The drive") }
+        if t.drive[0] != 0 { txt.add(out,&t.drive) } else { txt.add(out,"The drive") }
         txt.add(out," is full")
         return
     }
