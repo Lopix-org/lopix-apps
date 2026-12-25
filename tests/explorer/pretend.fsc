@@ -1,0 +1,9 @@
+// Explorer for the private desktop, where nothing belongs to root: it accepts a helper
+// that belongs to this account. The program that is installed has no way to do that.
+import explorer.admin as admin
+import explorer.main as explorer
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    admin.root = @syscall(102) as u32
+    return explorer.main(argc,argv)
+}

@@ -538,7 +538,7 @@ fn list(m: *Model, w: *kit.Window, room: Box, p: *pn.Pane, id: Id) {
             n = 3
         }
     }
-    var spec = LongSpec { name:"Files",count:p.l.row_count,ask:ask,data:p as *void,name_of:name_of,columns:columns[..n] }
+    var spec = LongSpec { name:"Files",count:p.l.row_count,ask:ask,data:p as *void,name_of:name_of,columns:columns[..n],snug:true }
     if tiled(p) { spec.shape = LongShape.Tiles; spec.picture = p.zoom }
     kit.long_list(w,id,room,&spec,&p.rows)
     if p.show != pn.Show.Trash { kit.drags(w,id) }
@@ -1400,7 +1400,7 @@ fn window_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if m.jobs.done_count == 0 { undo.reason = "There is nothing to undo" } else { undo.name = tasks.undo_name(m.jobs.done[m.jobs.done_count-1].kind) }
     var mode = item(Id.Admin,icons.Icon.Shield,"Administrator mode…",null)
     if m.office != null { mode = item(Id.Leave,icons.Icon.Shield,"Leave administrator mode",null) }
-    else if !admin.is_installed() { mode.reason = "It is not installed" }
+    else { mode.reason = admin.why_not() }
     let t = current(m)
     let rows = [item(Id.NewTab,icons.Icon.Plus,"New tab","Ctrl+T"),item(Id.NewWindow,icons.Icon.Windows,"New window","Ctrl+N"),new_folder(p),undo,line(1),
         check(Id.Split,icons.Icon.Tile,"Split view","F3",t.two != null),check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),
@@ -1414,12 +1414,6 @@ fn context(m: *Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
     match a.id {
         Id.Files,Id.Others,0 => {
             pn.tally(p)
-            if a.row > 0 && is_beside(w,p,a.row-1) {
-                long_select_none(&p.rows)
-                pn.tally(p)
-                if p.state == pn.State.Ready { folder_menu(m,w,p) }
-                return
-            }
             if a.row > 0 { file_menu(m,w,p) } else if p.state == pn.State.Ready { folder_menu(m,w,p) }
         }
         Id.Tabs => {
@@ -1487,29 +1481,6 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         item(Id.Larger,icons.Icon.Plus,"Larger icons","Ctrl++"),item(Id.Smaller,icons.Icon.Minus,"Smaller icons","Ctrl+-"),item(Id.Normal,icons.Icon.Reset,"Normal size","Ctrl+0"),line(4),
         check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),check(Id.Split,icons.Icon.Tile,"Split view","F3",t != null && t.two != null)]
     kit.submenu(w,Id.ViewMenu,1,looks_[..])
-}
-// Whether the pointer was beside the picture and the name of a file. Kit rows and
-// tiles are larger than what is seen of a file, and that room belongs to the folder.
-fn is_beside(w: *kit.Window, p: *const pn.Pane, row: i64) -> bool {
-    // From the keyboard the spot is the name itself. Several selected ones stay together.
-    if w.drag.spot.w != 1 || p.chosen > 1 || row < 0 || row >= p.l.row_count { return false }
-    let s = &p.rows
-    let v = &s.view
-    let b = long_box(s,row)
-    let name = listing.row(&p.l,row).shown
-    let near = 4
-    let y = v.py-b.y
-    var x = v.px-b.x
-    if v.view.rtl { x = b.w-1-x }
-    if v.shape == LongShape.Rows { return x > long_lead(&v.metrics)+v.picture+long_beside(&v.metrics)+layouts.measure(w,name,TypeRole.Body,0).w+near }
-    let side = abs_i64(2*x-b.w)
-    if y < v.metrics.mark_gap || side > b.w { return true }
-    let text = long_name_box(s,row)
-    let top = text.y+(text.h-v.line)/2-b.y
-    if y < top-near { return side > v.picture+2*near }
-    let wide = layouts.measure(w,name,TypeRole.Body,0).w
-    if wide <= b.w-12 { return y > top+v.line+near || side > wide+2*near }
-    return false
 }
 fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     let e = pn.one(p)

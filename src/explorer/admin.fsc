@@ -27,6 +27,8 @@ struct Admin {
 // What starts it, and where it is. Tests have others.
 var asker: *const u8
 var helper: [4096]u8
+// Whose the helper and its folders must be. Only tests make it somebody else.
+var root: u32
 // How many are not freed yet. A listener lives until its helper is gone.
 var living: i64
 
@@ -42,10 +44,42 @@ fn find_helper() {
     if !bin.cut { mem_copy_bytes(&helper,&bin.text,4096) }
 }
 fn runs(path: *const u8) -> bool { return @syscall(439,disk.HERE,path,1,0) == 0 }
-fn is_installed() -> bool {
+// Unsafe: somebody else than root could put another program there, and would be root
+// after the next password.
+enum Helper { Ready, Missing, Unsafe }
+fn helper_is() -> Helper {
     find_helper()
     if asker == null { asker = "/usr/bin/pkexec" }
-    return helper[0] != 0 && runs(&helper) && runs(asker)
+    if helper[0] == 0 || !runs(&helper) || !runs(asker) { return Helper.Missing }
+    if !only_roots(&helper) { return Helper.Unsafe }
+    return Helper.Ready
+}
+fn is_installed() -> bool { return helper_is() == Helper.Ready }
+// Null when it is ready.
+fn why_not() -> *const u8 {
+    match helper_is() {
+        Helper.Ready => { return null }
+        Helper.Missing => { return "It is not installed" }
+        Helper.Unsafe => { return "Others could change its program" }
+    }
+}
+// A plain file that belongs to root like every folder above it, and nobody else may
+// write to any of them. A link on the way is refused, a sticky folder too.
+fn only_roots(path: *const u8) -> bool {
+    var p: names.Path
+    var above: names.Path
+    var last: [256]u8
+    names.path_set(&p,path[..str_len(path)])
+    if p.cut { return false }
+    var want = disk.Kind.File
+    loop {
+        var i: disk.Info
+        if disk.look(disk.HERE,&p.text,false,&i) < 0 || i.kind != want || i.uid != root || (i.mode & 0x12) != 0 { return false }
+        if p.len == 1 { return true }
+        if !names.split(p.text[..p.len],&above,&last) { return false }
+        p = above
+        want = disk.Kind.Folder
+    }
 }
 // Tell comes from another thread whenever the state is another one.
 fn start(tell: Tell, data: *void) -> *Admin {

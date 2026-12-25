@@ -37,9 +37,19 @@ install-larp install-explorer install-lopad: install-%: %
 # Administrator mode of Explorer: a helper that runs as root after a password. It is not
 # part of install. Without it Explorer says that the mode is not installed.
 HELPER := $(PREFIX)/lib/lopix/explorer-admin
-.PHONY: explorer-admin install-explorer-admin
+.PHONY: explorer-admin install-explorer-admin safe-prefix
 explorer-admin: $(BUILD)/src/explorer_admin/main
-install-explorer-admin: explorer-admin
+# Whoever can write to a folder above the helper could become root with it, and Explorer
+# refuses such a helper. A package is only collected in DESTDIR, so that is not asked.
+folders = $(if $(patsubst %/,%,$1),$1 $(call folders,$(patsubst %/,%,$(dir $1))),/)
+UNSAFE = $(shell find $(wildcard $(call folders,$(PREFIX)/lib/lopix) $(call folders,$(PREFIX)/share/polkit-1/actions)) \
+	-maxdepth 0 \( ! -type d -o ! -uid 0 -o -perm /022 \))
+safe-prefix:
+ifeq ($(filter-out /,$(DESTDIR)),)
+	$(if $(filter-out 0 1,$(words $(PREFIX)))$(filter-out /%,$(PREFIX)),$(error Not installed: PREFIX must be one path that begins with /))
+	$(if $(UNSAFE),$(error Not installed: $(firstword $(UNSAFE)) must be a folder of root that nobody else can write to. Choose another PREFIX, such as /usr))
+endif
+install-explorer-admin: safe-prefix explorer-admin
 	install -Dm755 $(BUILD)/src/explorer_admin/main $(DESTDIR)$(HELPER)
 	install -d $(SHARE)/polkit-1/actions
 	sed 's|@HELPER@|$(HELPER)|' data/org.lopix.Explorer.policy > $(SHARE)/polkit-1/actions/org.lopix.Explorer.policy

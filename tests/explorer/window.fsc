@@ -338,6 +338,10 @@ fn administrator() {
     admin.asker = "/suite/tests/explorer/pkexec"
     let where_ = "/suite/src/explorer_admin/main"
     mem_copy_bytes(&admin.helper,where_,str_len(where_)+1)
+    press(window.Id.Admin)
+    t.check(m.called == null,"a helper that is not root's is not started")
+    trial.key(w,0xff1b,0)
+    admin.root = @syscall(102) as u32
     // No is no, without a word.
     kit.close_notice(w)
     world.file("/tmp/answer","no")
@@ -460,8 +464,10 @@ fn moments() {
     if scale == 200 { trial.resize(w,1116,800); picture("explorer-narrow") }
 }
 // The right button beside a name is for the folder, on it for the file.
+// A selected file takes it on all of its row, so none is.
 fn right_at(name: *const u8, dx: i64, dy: i64) -> bool {
     let s = &window.active(m).rows
+    long_select_none(s)
     let b = long_box(s,row_of(name)-1)
     var e = input.Event { kind:InputKind.Down,time:1000,button:3,x:(b.x+dx)*scale/100,y:(b.y+dy)*scale/100 }
     e.rx = e.x+w.native.client.x

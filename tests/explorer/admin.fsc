@@ -278,6 +278,46 @@ fn whole_system() {
     work.end_job(j)
     admin.leave(a)
 }
+// A helper that somebody else than root could change. Root is this account here.
+const OWN = "/tmp/w/usr/lib/lopix/explorer-admin"
+fn is(want: admin.Helper, name: *const u8) { t.check(admin.helper_is() == want,name) }
+fn use_helper(path: *const u8) { mem_copy_bytes(&admin.helper,path,str_len(path)+1) }
+fn unsafe_helpers() {
+    let ready = admin.Helper.Ready
+    let bad = admin.Helper.Unsafe
+    use_helper(OWN)
+    is(admin.Helper.Missing,"no helper")
+    world.folder("/tmp/w/usr/lib/lopix"); world.file(OWN,"helper")
+    world.chmod(OWN,0x1a4)
+    is(admin.Helper.Missing,"a helper that cannot run")
+    world.chmod(OWN,0x1ed)
+    is(bad,"it belongs to somebody else than root")
+    a = admin.start(told,&news as *void)
+    t.check(a == null,"and is not started")
+    admin.leave(a)
+    admin.root = @syscall(102) as u32
+    is(ready,"root's own")
+    use_helper("/usr/bin/true")
+    is(bad,"a file and folders of another account")
+    use_helper(OWN)
+    // Written by its group, by everybody.
+    for mode in [0x1fd,0x1ef] { world.chmod(OWN,mode as u32); is(bad,"others can write to the file") }
+    world.chmod(OWN,0x1ed)
+    for path in ["/tmp/w/usr/lib/lopix","/tmp/w/usr/lib","/tmp/w/usr","/tmp/w"] {
+        // The same, and by everybody in a sticky folder.
+        for mode in [0x1fd,0x1ef,0x3ff] { world.chmod(path,mode as u32); is(bad,path) }
+        world.chmod(path,0x1ed)
+        is(ready,path)
+    }
+    world.symlink(OWN,"/tmp/w/usr/lib/lopix/link")
+    use_helper("/tmp/w/usr/lib/lopix/link")
+    is(bad,"a link to the helper")
+    world.symlink("/tmp/w/usr/lib","/tmp/w/usr/lib64")
+    use_helper("/tmp/w/usr/lib64/lopix/explorer-admin")
+    is(bad,"a link on the way")
+    use_helper("/tmp/w/usr/lib/lopix")
+    is(bad,"a folder in its place")
+}
 // After leave the listener waits for its helper, then everything is freed.
 fn listeners() {
     let end = os_clock_ns()+5000000000
@@ -287,8 +327,8 @@ fn main() -> i64 {
     world.fresh()
     admin.asker = "/suite/tests/explorer/pkexec"
     t.check(!admin.is_installed(),"not installed")
-    let where_ = "/suite/src/explorer_admin/main"
-    mem_copy_bytes(&admin.helper,where_,str_len(where_)+1)
+    unsafe_helpers()
+    use_helper("/suite/src/explorer_admin/main")
     t.check(admin.is_installed(),"installed")
     world.folder("/tmp/w/shut/ssh"); world.folder("/tmp/w/new"); world.folder("/tmp/w/victim")
     world.file("/tmp/w/shut/hosts","hosts"); world.file("/tmp/w/shut/name","name"); world.file("/tmp/w/mine","mine")
