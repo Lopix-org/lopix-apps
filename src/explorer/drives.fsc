@@ -106,9 +106,14 @@ fn run(w: *Watcher) {
     while !@atomic_load(&w.stop,seq_cst) {
         var p = [PollFd { fd:w.wake as i32,events:1 },PollFd { fd:mounts as i32,events:2 },PollFd { fd:-1 }]
         if w.bus != null { p[2] = PollFd { fd:sd_bus_get_fd(w.bus),events:sd_bus_get_events(w.bus) as i16 } }
+        // What came in during a call waits in the bus already: nothing would wake
+        // this thread for it.
+        var wait = 30000
+        var due: u64
+        if w.bus != null && sd_bus_get_timeout(w.bus,&due) > 0 && due == 0 { wait = 0 }
         // How full they are changes without a word.
-        let n = @syscall(7,&p,3,30000)
-        var again = n == 0 || (p[1].returned & 10) != 0
+        let n = @syscall(7,&p,3,wait)
+        var again = (n == 0 && wait > 0) || (p[1].returned & 10) != 0
         if p[0].returned != 0 { var many: u64; @syscall(0,w.wake,&many,8) }
         w.stirred = false
         while w.bus != null {

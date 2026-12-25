@@ -1,0 +1,156 @@
+// Explorer as a person uses it, under a real window manager: lopix or sonic.
+// The files say what happened. Pictures go to /output.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import explorer.home as home
+import explorer.world as world
+import help.desk as desk
+import help.check as t
+
+const CLASS = "org.lopix.Explorer"
+const DEL = 0xffffu64
+const F2 = 0xffbfu64
+const F3 = 0xffc0u64
+const ALT = 0xffe9u64
+const LEFT = 0xff51u64
+var id: u32
+var px: i64
+var py: i64
+
+fn open(args: []const *const u8) -> *Process {
+    let p = desk.run(args)
+    id = desk.window(CLASS,0)
+    if p == null || id == 0 || !desk.active(id) { desk.fail("Explorer with the keyboard"); return p }
+    if !desk.place(id,430,150,1060,680) { desk.fail("its place") }
+    desk.origin(id,&px,&py)
+    return p
+}
+// The middle of a tile of the first folder, in a window of this size.
+fn tile_x(i: i64) -> i64 { return px+259+i%8*104 }
+fn tile_y(i: i64) -> i64 { return py+90+i/8*108 }
+fn tile(i: i64, button: u32) { desk.click(tile_x(i),tile_y(i),button) }
+fn double(x: i64, y: i64) { desk.click(x,y,1); desk.button(1,true); desk.button(1,false) }
+fn alt(sym: u64) { let mods = [ALT]; desk.press(mods[..],sym) }
+fn waits(path: *const u8, there: bool) -> bool {
+    for i in 0..500 { if world.there(path) == there { os_sleep_ms(150); return true }; os_sleep_ms(10) }
+    return desk.fail(path)
+}
+fn drag(from_x: i64, from_y: i64, to_x: i64, to_y: i64, name: *const u8) {
+    desk.go(from_x,from_y); desk.button(1,true)
+    for i in 1..9 { desk.go(from_x+(to_x-from_x)*i/8,from_y+(to_y-from_y)*i/8) }
+    os_sleep_ms(200)
+    if name != null { desk.shot(name) }
+    desk.button(1,false)
+}
+fn with_the_mouse() -> bool {
+    double(tile_x(0),tile_y(0))
+    if !desk.titled(id,"Projects – Explorer") { return desk.fail("a double click opens a folder") }
+    alt(LEFT)
+    if !desk.titled(id,"Documents – Explorer") { return desk.fail("Alt+Left goes back") }
+    os_sleep_ms(200)
+    // Trail notes.txt onto Projects.
+    drag(tile_x(11),tile_y(11),tile_x(0),tile_y(0),"drag")
+    if !waits("/tmp/home/Documents/Projects/Trail notes.txt",true) || !waits("/tmp/home/Documents/Trail notes.txt",false) { return false }
+    desk.ctrl('z')
+    if !waits("/tmp/home/Documents/Trail notes.txt",true) { return false }
+    // A frame around the first two, then another one with Ctrl.
+    tile(8,3); os_sleep_ms(250); desk.shot("menu"); desk.key(desk.ESCAPE)
+    desk.click(px+600,py+500,3); os_sleep_ms(250); desk.shot("folder-menu"); desk.key(desk.ESCAPE)
+    desk.click(px+1034,py+22,1); os_sleep_ms(250); desk.shot("app-menu"); desk.key(desk.ESCAPE)
+    return true
+}
+fn with_keys() -> bool {
+    tile(8,1)
+    desk.key(DEL)
+    if !waits("/tmp/home/Documents/Meeting 14 December.txt",false) { return false }
+    desk.shot("trashed")
+    desk.ctrl('z')
+    if !waits("/tmp/home/Documents/Meeting 14 December.txt",true) { return false }
+    tile(6,1)
+    desk.key(F2); os_sleep_ms(200)
+    desk.write("Port"); desk.shot("rename"); desk.key(desk.ENTER)
+    if !waits("/tmp/home/Documents/Port.jpg",true) { return false }
+    desk.ctrl('z')
+    if !waits("/tmp/home/Documents/Harbour.jpg",true) { return false }
+    // Copy into another drive, by its path.
+    tile(5,1)
+    desk.ctrl('c')
+    desk.ctrl('l'); os_sleep_ms(150); desk.write("/other"); os_sleep_ms(300); desk.shot("path"); desk.key(desk.ENTER)
+    if !desk.titled(id,"other – Explorer") { return desk.fail("a typed path") }
+    desk.ctrl('v')
+    if !waits("/other/Demo mix.flac",true) { return false }
+    // Another program puts a file there.
+    world.file("/other/from outside.txt","x")
+    os_sleep_ms(500)
+    desk.shot("other")
+    alt(LEFT)
+    if !desk.titled(id,"Documents – Explorer") { return desk.fail("back again") }
+    desk.ctrl('t')
+    if !desk.titled(id,"Home – Explorer") { return desk.fail("a new tab") }
+    desk.key(F3); os_sleep_ms(400)
+    desk.shot("tabs-and-halves")
+    desk.key(F3)
+    desk.ctrl('w')
+    if !desk.titled(id,"Documents – Explorer") { return desk.fail("the first tab") }
+    return true
+}
+fn others() -> bool {
+    // Larp opens in the folder that is shown, from the menu of the folder.
+    desk.click(px+600,py+500,3); os_sleep_ms(250)
+    for i in 0..3 { desk.key(desk.DOWN) }
+    os_sleep_ms(150); desk.shot("larp-menu")
+    desk.key(desk.ENTER)
+    let larp = desk.window("org.lopix.Larp",0)
+    if larp == 0 || !desk.titled(larp,"Documents – Larp") { return desk.fail("Open Larp here") }
+    desk.shot("larp")
+    if !desk.active(larp) { return desk.fail("Larp with the keyboard") }
+    desk.line("exit")
+    return desk.active(id) || desk.fail("Explorer again")
+}
+fn use_it(sonic: bool) -> bool {
+    let args = ["/apps/explorer","/tmp/home/Documents"]
+    let p = open(args[..])
+    if p == null || id == 0 { return false }
+    defer proc_close(p)
+    if !desk.titled(id,"Documents – Explorer") { return desk.fail("title") }
+    os_sleep_ms(500)
+    desk.shot("explorer")
+    if !with_the_mouse() || !with_keys() || !others() { return false }
+    if !sonic {
+        desk.publish("lopix-theme 1 1\nlight=1\n"); desk.shot("explorer-light")
+        desk.publish("lopix-theme 1 1\nlight=0\nscale=200\n"); os_sleep_ms(300); desk.shot("explorer-200")
+        desk.publish("lopix-theme 1 1\nlight=0\n")
+    }
+    // A folder that goes away while it is shown.
+    world.folder("/tmp/home/Documents/Gone")
+    desk.ctrl('l'); os_sleep_ms(150); desk.line("/tmp/home/Documents/Gone")
+    if !desk.titled(id,"Gone – Explorer") { return desk.fail("into Gone") }
+    let _ = fs_rmdir("/tmp/home/Documents/Gone")
+    os_sleep_ms(600)
+    desk.shot("gone")
+    desk.ctrl('w')
+    if !desk.ended(p) { return desk.fail("the last tab closes Explorer") }
+    // What a desktop does for "show this folder", with a file.
+    let one = ["/usr/bin/gio","open","/tmp/home/Documents/Travel"]
+    let q = desk.run(one[..])
+    let new = desk.window(CLASS,0)
+    if q == null || new == 0 || !desk.titled(new,"Travel – Explorer") { return desk.fail("the desktop opens a folder with it") }
+    desk.ask_to_close(new)
+    proc_close(q)
+    return true
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 2 }
+    home.make_home()
+    let _ = desk.file("/tmp/home/mimeapps.list","[Default Applications]\ninode/directory=org.lopix.Explorer.desktop\n"[..])
+    if !desk.open(argv[1]) { return 2 }
+    let ok = use_it(str_equal(argv[1],"sonic")) && t.result() == 0
+    if !ok { desk.shot("failed") }
+    desk.close()
+    if !ok { return 1 }
+    io_print("Explorer works under "); io_println(argv[1])
+    return 0
+}

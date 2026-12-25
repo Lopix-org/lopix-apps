@@ -1,0 +1,78 @@
+// The folders of the reference layouts, with the same names, sizes and dates.
+import std.mem
+import std.os
+import explorer.words as words
+import explorer.world as world
+import help.check as t
+import shared.disk as disk
+import shared.names as names
+
+const HOME = "/tmp/home"
+const DOCS = "/tmp/home/Documents"
+fn dated(path: *const u8, days: i64, hour: i32, min: i32) {
+    var c = words.split(words.or_now(0))
+    c.day -= days as i32
+    c.hour = hour
+    c.min = min
+    c.sec = 0
+    c.summer = -1
+    let s = words.mktime(&c)
+    disk.set_times(disk.HERE,path,s*1000000000,s*1000000000)
+}
+fn on(path: *const u8, day: i32, month: i32) {
+    var c = words.split(words.or_now(0))
+    c.year = 126
+    c.month = month-1
+    c.day = day
+    c.hour = 12
+    c.summer = -1
+    let s = words.mktime(&c)
+    disk.set_times(disk.HERE,path,s*1000000000,s*1000000000)
+}
+fn inside(folder: *const u8, name: *const u8) -> names.Path {
+    var p: names.Path
+    names.path_set(&p,folder[..str_len(folder)])
+    names.path_down(&p,name[..str_len(name)])
+    return p
+}
+fn sized(folder: *const u8, name: *const u8, n: i64) -> names.Path {
+    let p = inside(folder,name)
+    let fd = os_open(&p.text,OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+    t.check(fd >= 0 && @syscall(77,fd,n) == 0,name)
+    let _ = os_close(fd)
+    return p
+}
+// A real picture that is as large as the approved one says.
+fn photo(folder: *const u8, name: *const u8, from: *const u8, n: i64) -> names.Path {
+    let p = inside(folder,name)
+    let s = t.whole_file(from)
+    world.bytes(&p.text,s)
+    heap_free(s.ptr)
+    if n > 0 { @syscall(76,&p.text,n) }
+    return p
+}
+fn documents(d: *const u8) {
+    world.folder(d)
+    var p = inside(d,"Build notes.txt")
+    p = sized(d,"Build notes.txt",14336); dated(&p.text,0,10,31)
+    p = sized(d,"Budget 2026.ods",49212); dated(&p.text,1,18,2)
+    p = sized(d,"Letter to the council.odt",22528); on(&p.text,18,12)
+    p = sized(d,"Meeting 14 December.txt",3072); on(&p.text,14,12)
+    p = photo(d,"Harbour.jpg","/tests/explorer/pictures/baseline.jpg",4299161); on(&p.text,2,10)
+    p = photo(d,"North ridge at sunrise.jpg","/tests/explorer/pictures/progressive.jpg",7130316); on(&p.text,2,10)
+    p = inside(d,"Sunset.svg")
+    world.file(&p.text,"<svg xmlns='http://www.w3.org/2000/svg' width='480' height='340'><rect width='480' height='340' fill='#ff9d6e'/><circle cx='340' cy='90' r='40' fill='#fff6cf'/><path d='M0 230 130 120l100 90 90-60 160 110v80H0Z' fill='#8b3f55'/><path d='M0 290q150-60 260-10t220-30v90H0Z' fill='#2b2340'/></svg>")
+    on(&p.text,28,9)
+    p = sized(d,"Demo mix.flac",39845888); on(&p.text,11,8)
+    p = sized(d,"Trail notes.txt",9216); on(&p.text,9,8)
+    for name in ["Projects","Receipts","Travel"] { p = inside(d,name); world.folder(&p.text) }
+    p = inside(d,"Projects"); dated(&p.text,0,9,12)
+    p = inside(d,"Receipts"); on(&p.text,12,12)
+    p = inside(d,"Travel"); on(&p.text,3,11)
+}
+fn make_home() {
+    world.safe()
+    for f in ["Downloads","Pictures","Music","Videos"] { var p = inside(HOME,f); world.folder(&p.text) }
+    documents(DOCS)
+    world.folder("/other/BACKUP/Documents")
+}

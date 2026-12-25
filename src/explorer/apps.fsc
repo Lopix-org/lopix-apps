@@ -67,6 +67,17 @@ fn launch(id: *const u8, paths: []const *const u8) -> bool {
     let kind = handlers.mime("application/octet-stream")
     let app = handlers.installed(&kind,id)
     if app == null { return false }
+    return start(app,paths)
+}
+// A program that opens no files, as a terminal, gets the folder all the same.
+fn launch_in(id: *const u8, folder: *const u8) -> bool {
+    let app = handlers.g_desktop_app_info_new(id)
+    if app == null { return false }
+    let one = [folder]
+    return start(app,one[..])
+}
+// Lets go of the app.
+fn start(app: *void, paths: []const *const u8) -> bool {
     var nodes: [AT_ONCE]handlers.Node
     let n = min_i64(paths.len,AT_ONCE)
     for i in 0..n {

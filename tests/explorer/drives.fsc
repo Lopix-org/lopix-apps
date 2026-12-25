@@ -1,0 +1,241 @@
+// The drives thread against a UDisks2 of its own, on a private bus: a stick
+// comes, is mounted, is busy, is let go, may not be mounted, and is pulled out.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.sync
+import explorer.drives as drives
+import explorer.world as world
+import help.check as t
+import lopix.service.bus
+
+extern "libsystemd.so.0" fn sd_bus_add_filter(bus: *void, slot: **void, f: fn(*void,*void,*void) -> i32, data: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(call: *void, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, out: **void, path: *const u8, face: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array(m: *void, kind: i8, at: *const void, size: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libc.so.6" fn setenv(name: *const u8, value: *const u8, replace: i32) -> i32
+
+const SOCKET = "/tmp/system-bus"
+const HERE = "/run/media/me/BACKUP"
+const STICK = "/org/freedesktop/UDisks2/block_devices/sdz1"
+const WHOLE = "/org/freedesktop/UDisks2/drives/Stick"
+const CONFIG = "<busconfig><type>system</type><listen>unix:path=/tmp/system-bus</listen><auth>EXTERNAL</auth><policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/><allow send_destination=\"*\" eavesdrop=\"true\"/><allow receive_sender=\"*\" eavesdrop=\"true\"/></policy></busconfig>"
+
+// What the mock says. Its thread owns the bus.
+var there: bool
+var mounted: bool
+var busy: bool
+var refused: bool
+var poke: bool
+var ending: bool
+var ready: i64
+var off: i64
+var told: i64
+var gone: ProcStatus
+
+fn key(m: *void, name: *const u8, sign: *const u8) {
+    sd_bus_message_open_container(m,'e',"sv")
+    sd_bus_message_append_basic(m,'s',name as *const void)
+    sd_bus_message_open_container(m,'v',sign)
+}
+fn end_key(m: *void) { sd_bus_message_close_container(m); sd_bus_message_close_container(m) }
+fn text(m: *void, name: *const u8, kind: u8, s: *const u8) {
+    let sign = [kind,0]
+    key(m,name,&sign)
+    sd_bus_message_append_basic(m,kind,s as *const void)
+    end_key(m)
+}
+fn flag(m: *void, name: *const u8, on: bool) {
+    var v: i32
+    if on { v = 1 }
+    key(m,name,"b"); sd_bus_message_append_basic(m,'b',(&v) as *const void); end_key(m)
+}
+fn number(m: *void, name: *const u8, n: u64) {
+    var v = n
+    key(m,name,"t"); sd_bus_message_append_basic(m,'t',(&v) as *const void); end_key(m)
+}
+fn begin(m: *void, face: *const u8) {
+    sd_bus_message_open_container(m,'e',"sa{sv}")
+    sd_bus_message_append_basic(m,'s',face as *const void)
+    sd_bus_message_open_container(m,'a',"{sv}")
+}
+fn end(m: *void) { sd_bus_message_close_container(m); sd_bus_message_close_container(m) }
+fn object(m: *void, path: *const u8) {
+    sd_bus_message_open_container(m,'e',"oa{sa{sv}}")
+    sd_bus_message_append_basic(m,'o',path as *const void)
+    sd_bus_message_open_container(m,'a',"{sa{sv}}")
+}
+fn part(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8) {
+    object(m,path)
+    begin(m,"org.freedesktop.UDisks2.Block")
+    // Values nobody asked for are skipped.
+    text(m,"IdUUID",'s',"1234")
+    text(m,"IdLabel",'s',label)
+    if system { text(m,"Drive",'o',"/org/freedesktop/UDisks2/drives/Disk") } else { text(m,"Drive",'o',WHOLE) }
+    number(m,"Size",64000000000)
+    flag(m,"HintSystem",system)
+    flag(m,"HintIgnore",false)
+    end(m)
+    begin(m,"org.freedesktop.UDisks2.Filesystem")
+    key(m,"MountPoints","aay")
+    sd_bus_message_open_container(m,'a',"ay")
+    if at != null { sd_bus_message_append_array(m,'y' as i8,at as *const void,str_len(at) as u64+1) }
+    sd_bus_message_close_container(m)
+    end_key(m)
+    end(m)
+    end(m)
+}
+fn objects(m: *void) {
+    sd_bus_message_open_container(m,'a',"{oa{sa{sv}}}")
+    part(m,"/org/freedesktop/UDisks2/block_devices/root","",true,"/")
+    // A part of the system without a name is not shown.
+    part(m,"/org/freedesktop/UDisks2/block_devices/efi","",true,null)
+    if @atomic_load(&there,seq_cst) {
+        var at: *const u8
+        if @atomic_load(&mounted,seq_cst) { at = HERE }
+        // Untrusted, as whoever formats a stick names it.
+        part(m,STICK,"BACK\x1b\nUP",false,at)
+        object(m,WHOLE)
+        begin(m,"org.freedesktop.UDisks2.Drive")
+        flag(m,"Ejectable",true); flag(m,"Removable",true); flag(m,"CanPowerOff",true)
+        end(m)
+        end(m)
+    }
+    sd_bus_message_close_container(m)
+}
+fn asked(m: *void, data: *void, e: *void) -> i32 {
+    let what = sd_bus_message_get_member(m)
+    let path = sd_bus_message_get_path(m)
+    if what == null || path == null { return 0 }
+    var wrong: BusError
+    var out: *void
+    if str_equal(what,"Unmount") && @atomic_load(&busy,seq_cst) { wrong = BusError { name:"org.freedesktop.UDisks2.Error.DeviceBusy",message:"target is busy" } }
+    if str_equal(what,"Mount") && @atomic_load(&refused,seq_cst) { wrong = BusError { name:"org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain",message:"Not authorized\x1b" } }
+    if wrong.name != null { sd_bus_reply_method_error(m,&wrong); return 1 }
+    let known = str_equal(what,"GetManagedObjects") || str_equal(what,"Mount") || str_equal(what,"Unmount") || str_equal(what,"PowerOff")
+    if !known || sd_bus_message_new_method_return(m,&out) < 0 { return 0 }
+    if str_equal(what,"GetManagedObjects") { objects(out) }
+    if str_equal(what,"Mount") {
+        t.check(str_equal(path,STICK),"the right part is mounted")
+        @atomic_store(&mounted,true,seq_cst)
+        sd_bus_message_append_basic(out,'s',HERE as *const void)
+    }
+    if str_equal(what,"Unmount") { t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst) }
+    if str_equal(what,"PowerOff") {
+        t.check(str_equal(path,WHOLE) && !@atomic_load(&mounted,seq_cst),"power goes off last")
+        @atomic_store(&off,1,seq_cst)
+        @atomic_store(&there,false,seq_cst)
+    }
+    var cookie: u64
+    sd_bus_send(null,out,&cookie)
+    sd_bus_message_unref(out)
+    return 1
+}
+fn serve(data: *i64) {
+    var bus: *void
+    var slot: *void
+    if sd_bus_open_system(&bus) < 0 || sd_bus_add_filter(bus,&slot,asked,null) < 0 || sd_bus_request_name(bus,"org.freedesktop.UDisks2",0) < 0 { @atomic_store(&ready,2,seq_cst); return }
+    @atomic_store(&ready,1,seq_cst)
+    while !@atomic_load(&ending,seq_cst) {
+        while sd_bus_process(bus,null) > 0 {}
+        if @atomic_load(&poke,seq_cst) {
+            @atomic_store(&poke,false,seq_cst)
+            var m: *void
+            var cookie: u64
+            if sd_bus_message_new_signal(bus,&m,"/org/freedesktop/UDisks2","org.freedesktop.DBus.ObjectManager","InterfacesAdded") >= 0 { sd_bus_send(bus,m,&cookie); sd_bus_message_unref(m) }
+        }
+        sd_bus_flush(bus)
+        os_sleep_ms(3)
+    }
+    sd_bus_close_unref(bus)
+}
+fn tell(data: *void) { @atomic_store(&told,@atomic_load(&told,seq_cst)+1,seq_cst) }
+
+var w: *drives.Watcher
+var list: [drives.DRIVES]drives.Drive
+var n: i64
+fn until(count: i64, open: bool, name: *const u8) {
+    for i in 0..1000 {
+        if drives.read_list(w,list[..],&n) && n == count && (count == 1 || (list[1].path[0] != 0) == open) { return }
+        os_sleep_ms(5)
+    }
+    t.check(false,name)
+}
+fn result(r: *drives.Result) {
+    for i in 0..1000 { if drives.take_result(w,r) { return }; os_sleep_ms(5) }
+    t.check(false,"an answer")
+}
+fn stick() {
+    var r: drives.Result
+    until(1,false,"only the system at first")
+    t.check(list[0].system && str_equal(&list[0].path,"/") && !list[0].can_eject,"the system")
+    @atomic_store(&there,true,seq_cst)
+    @atomic_store(&poke,true,seq_cst)
+    until(2,false,"a stick comes")
+    let first = list[1].key
+    t.check(first > 0 && list[1].can_eject && list[1].full == 0,"a stick that is not open yet")
+    for c in list[1].name[..str_len(&list[1].name)] { t.check(c >= 32,"its name cannot do harm") }
+    // Not allowed first.
+    @atomic_store(&refused,true,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Mount,&list[1]),"asks to open it")
+    result(&r)
+    t.check(r.end == drives.End.Refused && r.wish == drives.Wish.Mount,"not allowed")
+    for c in r.words[..str_len(&r.words)] { t.check(c >= 32,"the reason cannot do harm") }
+    @atomic_store(&refused,false,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Mount,&list[1]),"asks again")
+    result(&r)
+    t.check(r.end == drives.End.Done && str_equal(&r.path,HERE),"where it is")
+    until(2,true,"it is open")
+    t.check(list[1].key == first && str_equal(&list[1].path,HERE) && list[1].size > 0,"the same drive as before")
+    // Somebody stands in it.
+    let args = ["/usr/bin/sleep","60"]
+    let how = ProcOpts { cwd:HERE }
+    let p = proc_spawn(args[..],&how)
+    t.check(p != null,"a program on the stick")
+    if p == null { return }
+    os_sleep_ms(60)
+    @atomic_store(&busy,true,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&list[1]),"asks to let it go")
+    result(&r)
+    t.check(r.end == drives.End.Busy,"it is busy")
+    t.same(r.user[..str_len(&r.user)],"Sleep","who uses it")
+    t.check(@atomic_load(&off,seq_cst) == 0 && @atomic_load(&mounted,seq_cst),"a busy stick keeps its power")
+    proc_kill(p)
+    let _ = proc_wait(p,&gone)
+    @atomic_store(&busy,false,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&list[1]),"asks again to let it go")
+    result(&r)
+    t.check(r.end == drives.End.Done && @atomic_load(&off,seq_cst) == 1,"it may be taken out")
+    until(1,false,"it is gone")
+    t.check(@atomic_load(&told,seq_cst) >= 5,"the window hears of all this")
+}
+fn main() -> i64 {
+    for path in ["/run","/run/media","/run/media/me",HERE] { world.folder(path) }
+    world.file("/tmp/bus.conf",CONFIG)
+    let args = ["/usr/bin/dbus-daemon","--config-file=/tmp/bus.conf","--nofork","--nopidfile"]
+    let p = proc_spawn(args[..],null)
+    if p == null { io_eprintln("no bus"); return 1 }
+    setenv("DBUS_SYSTEM_BUS_ADDRESS","unix:path=/tmp/system-bus",1)
+    for i in 0..500 { if fs_exists(SOCKET) { break }; os_sleep_ms(5) }
+    var mock = thread_spawn(serve,&told)
+    for i in 0..1000 { if @atomic_load(&ready,seq_cst) != 0 { break }; os_sleep_ms(2) }
+    t.check(@atomic_load(&ready,seq_cst) == 1,"the mock is on the bus")
+    w = drives.start_watcher(tell,null)
+    if w != null {
+        stick()
+        drives.close_watcher(w)
+    } else { t.check(false,"the watcher") }
+    @atomic_store(&ending,true,seq_cst)
+    let _ = thread_join(&mock)
+    proc_kill(p)
+    let _ = proc_wait(p,&gone)
+    return t.result()
+}

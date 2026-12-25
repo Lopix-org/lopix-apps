@@ -239,6 +239,8 @@ fn renamed(m: *window.Model, w: *kit.Window, p: *pn.Pane, row: i64, name: []cons
 fn undo(m: *window.Model, w: *kit.Window, number: i64) {
     let t = tasks.undo_of(&m.jobs,number)
     if t == null { if number == 0 { kit.notice(w,window.Id.Undo,"There is nothing to undo",null) }; return }
+    // Its own offer to undo is over.
+    kit.close_notice(w)
     let _ = run(m,w,t)
 }
 fn copy(w: *kit.Window, p: *pn.Pane, cut: bool) {
@@ -443,8 +445,7 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.Undo => { undo(m,w,0) }
         window.Id.Properties => { sheets.open_properties(m,w,p) }
         window.Id.Larp => {
-            let here = [&p.path as *const u8]
-            start_app(w,about.LARP,here[..])
+            if !apps.launch_in(about.LARP,&p.path) { kit.notice(w,window.Id.Open,"Larp could not be started",null) }
         }
         window.Id.Pause => { if front != null { var s: work.Seen; work.look_at(front.job,&s); tasks.pause(front,!s.paused) } }
         window.Id.Cancel => { if front != null { front.stopping = true; work.stop(front.job) } }

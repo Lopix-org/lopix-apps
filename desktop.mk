@@ -19,5 +19,5 @@ $(ALL):
 	$(MAKE) -s install DESTDIR=$(abspath build/stage-$@) PREFIX=
 	timeout -k 3s 100s $(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --setenv QT_QPA_PLATFORM xcb --setenv LIBGL_ALWAYS_SOFTWARE 1 \
 		--perms 1777 --dir /tmp/.X11-unix --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
-		--ro-bind $(abspath build/stage-$@/share) /tmp/home/.local/share --ro-bind $(abspath tests) /tests --ro-bind $(abspath $(SERVER)) /server --ro-bind $(abspath $(WM)) /wm $(DRIVES) \
+		--ro-bind $(abspath build/stage-$@/share) /tmp/home/.local/share --ro-bind $(abspath build/stage-$@/bin) /apps --setenv PATH /apps:/usr/bin --ro-bind $(abspath tests) /tests --ro-bind $(abspath $(SERVER)) /server --ro-bind $(abspath $(WM)) /wm $(DRIVES) \
 		--bind $(abspath build/desktop/$@) /output /suite/tests/$(program)/desktop $(system)

@@ -960,7 +960,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Press => { press(m,w,a) }
         _ => { other(m,w,a) }
     }
-    if m.count > 0 { retitle(m,w) }
+    if m.count > 0 { retitle(m,w); sheets.tidy(m,w) }
 }
 fn job_told(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Job }; let _ = kit.post_to(w,&q) }
 fn drives_told(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Drives }; let _ = kit.post_to(w,&q) }
