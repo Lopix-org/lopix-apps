@@ -31,6 +31,7 @@ const CONFIG = "<busconfig><type>system</type><listen>unix:path=/tmp/system-bus<
 
 // What the mock says. Its thread owns the bus.
 var there: bool
+var inside: bool
 var mounted: bool
 var busy: bool
 var refused: bool
@@ -73,8 +74,13 @@ fn object(m: *void, path: *const u8) {
     sd_bus_message_append_basic(m,'o',path as *const void)
     sd_bus_message_open_container(m,'a',"{sa{sv}}")
 }
-fn part(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8) {
+fn part(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8) { typed(m,path,label,system,at,"0x83") }
+fn typed(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8, kind: *const u8) {
     object(m,path)
+    begin(m,"org.freedesktop.UDisks2.Partition")
+    number(m,"Offset",1048576)
+    text(m,"Type",'s',kind)
+    end(m)
     begin(m,"org.freedesktop.UDisks2.Block")
     // Values nobody asked for are skipped.
     text(m,"IdUUID",'s',"1234")
@@ -96,8 +102,18 @@ fn part(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8
 fn objects(m: *void) {
     sd_bus_message_open_container(m,'a',"{oa{sa{sv}}}")
     part(m,"/org/freedesktop/UDisks2/block_devices/root","",true,"/")
-    // A part of the system without a name is not shown.
-    part(m,"/org/freedesktop/UDisks2/block_devices/efi","",true,null)
+    // Parts for starting and repairing are not shown, open or not.
+    typed(m,"/org/freedesktop/UDisks2/block_devices/efi","",true,null,"c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+    typed(m,"/org/freedesktop/UDisks2/block_devices/repair","",true,null,"de94bba4-06d1-4d40-a16a-bfd50179d6ac")
+    part(m,"/org/freedesktop/UDisks2/block_devices/boot","",true,"/boot")
+    if @atomic_load(&inside,seq_cst) {
+        // Drives inside of the computer: in the home folder by /etc/fstab, one file system
+        // on two drives, and that of another system, which has no name.
+        part(m,"/org/freedesktop/UDisks2/block_devices/sdb1","HD",true,"/tmp/home/HD")
+        part(m,"/org/freedesktop/UDisks2/block_devices/nvme0n1p1","",true,"/data/NVME")
+        part(m,"/org/freedesktop/UDisks2/block_devices/nvme2n1p1","",true,"/data/NVME")
+        typed(m,"/org/freedesktop/UDisks2/block_devices/nvme1n1p3","",true,null,"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
+    }
     if @atomic_load(&there,seq_cst) {
         var at: *const u8
         if @atomic_load(&mounted,seq_cst) { at = HERE }
@@ -217,6 +233,31 @@ fn stick() {
     until(1,false,"it is gone")
     t.check(@atomic_load(&told,seq_cst) >= 5,"the window hears of all this")
 }
+fn has(name: *const u8, path: *const u8) -> bool {
+    for &d in list[..n] { if str_equal(&d.name,name) && str_equal(&d.path,path) && !d.can_eject && !d.system { return true } }
+    return false
+}
+fn built_in() {
+    // The mock has its drives in /tmp/home, which is no place of a person.
+    @atomic_store(&inside,true,seq_cst)
+    @atomic_store(&poke,true,seq_cst)
+    for i in 0..1000 { if drives.read_list(w,list[..],&n) && n >= 3 { break }; os_sleep_ms(5) }
+    t.check(n == 3 && has("NVME","/data/NVME") && has("64 GB drive",""),"drives inside of the computer")
+    for path in ["/home/sam/HD","/home/sam/NVME","/data","/srv/films","/run/media/me/X","/mnt/x","/varied"] { t.check(drives.is_own(path),path) }
+    for path in ["/","/home","/boot","/boot/efi","/var/tmp","/usr","/run/user/1000/doc","/tmp/x","/etc/hosts"] { t.check(!drives.is_own(path),path) }
+}
+// The lines of a computer with four drives, when UDisks2 is not there.
+const MOUNTS = "22 1 0:25 /@ / rw,noatime shared:1 - btrfs /dev/sda2 rw,subvol=/@\n23 22 0:5 / /dev rw - devtmpfs udev rw\n24 22 0:25 /@home /home rw,noatime shared:2 - btrfs /dev/sda2 rw\n25 22 0:25 /@srv /srv rw shared:3 master:2 - btrfs /dev/sda2 rw\n26 22 8:1 / /boot rw - vfat /dev/sda1 rw\n27 24 0:51 / /home/sam/HD rw shared:4 - btrfs /dev/sdb1 rw\n28 24 0:53 / /home/sam/My\\040NVME rw - btrfs /dev/nvme0n1p1 rw\n29 24 0:53 /films /home/sam/films rw - btrfs /dev/nvme0n1p1 rw\n30 22 0:60 / /run/user/1000/doc rw - fuse.portal portal rw\n31 24 0:61 / /home/sam/net rw - fuse.sshfs sam@host: rw\n"
+fn without_service() {
+    world.file("/tmp/mounts",MOUNTS)
+    drives.mounts_file = "/tmp/mounts"
+    setenv("DBUS_SYSTEM_BUS_ADDRESS","unix:path=/tmp/nobody",1)
+    w = drives.start_watcher(tell,null)
+    if w == null { t.check(false,"a watcher alone"); return }
+    for i in 0..1000 { if drives.read_list(w,list[..],&n) { break }; os_sleep_ms(5) }
+    t.check(n == 3 && has("HD","/home/sam/HD") && has("My NVME","/home/sam/My NVME"),"drives without UDisks2")
+    drives.close_watcher(w)
+}
 fn main() -> i64 {
     for path in ["/run","/run/media","/run/media/me",HERE] { world.folder(path) }
     world.file("/tmp/bus.conf",CONFIG)
@@ -231,11 +272,13 @@ fn main() -> i64 {
     w = drives.start_watcher(tell,null)
     if w != null {
         stick()
+        built_in()
         drives.close_watcher(w)
     } else { t.check(false,"the watcher") }
     @atomic_store(&ending,true,seq_cst)
     let _ = thread_join(&mock)
     proc_kill(p)
     let _ = proc_wait(p,&gone)
+    without_service()
     return t.result()
 }

@@ -87,7 +87,6 @@ fn headline(w: *kit.Window, id: i64, box: Box, name: *const u8) {
     kit.drawing(w,box,paint_headline,name as *void)
     layouts.speak(w,id,1,at.NativeRole.Heading,name,box)
 }
-fn paint_behind(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { style.paint_scrim(c,v.theme,snapped(v.box,v.percent)) }
 fn paint_edge(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
     edge_fill(c,v.box,v.percent,5,1,wash(v.theme,v.theme.base,Wash.Frame),v.theme.face)
 }
@@ -101,9 +100,7 @@ fn begin(w: *kit.Window, id: i64, name: *const u8, wide: i64, high: i64, foot: i
     let all = PAD+high+18+foot+PAD-4
     let bh = max_i64(40,min_i64(all,a.h-16))
     let box = Box { x:a.x+(a.w-bw)/2,y:a.y+(a.h-bh)/2,w:bw,h:bh }
-    kit.drawing(w,a,paint_behind,null)
-    if !kit.panel(w,id,box) { return false }
-    layouts.ground(w,box,layouts.Ground {})
+    if !kit.question_panel(w,id,box) { return false }
     let pad = pad_of(w,wide)
     out.box = box
     out.foot = Box { x:box.x+pad,y:box.y+box.h-PAD+4-foot,w:bw-2*pad,h:foot }

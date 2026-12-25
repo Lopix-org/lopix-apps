@@ -13,6 +13,7 @@ import shared.names as names
 import shared.text as txt
 
 extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, e: *BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_allow_interactive_authorization(m: *void, on: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_error_free(e: *BusError)
 extern "libsystemd.so.0" fn sd_bus_add_match(bus: *void, slot: **void, rule: *const u8, f: fn(*void,*void,*void) -> i32, data: *void) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
@@ -22,8 +23,15 @@ extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, conten
 const SERVICE = "org.freedesktop.UDisks2"
 const BLOCK = "org.freedesktop.UDisks2.Block"
 const FILES = "org.freedesktop.UDisks2.Filesystem"
+const PART = "org.freedesktop.UDisks2.Partition"
 const DRIVE = "org.freedesktop.UDisks2.Drive"
 const DRIVES = 24
+// What is mounted. Tests have their own.
+var mounts_file: *const u8
+fn open_mounts() -> i64 {
+    if mounts_file == null { mounts_file = "/proc/self/mountinfo" }
+    return @syscall(2,mounts_file,0x80000,0)
+}
 // Full is in thousandths. Key stays with a drive. Block and whole are names of UDisks2.
 struct Drive {
     key: i64, name: [128]u8, path: [1024]u8, block: [192]u8, whole: [192]u8,
@@ -101,7 +109,7 @@ fn open_bus(w: *Watcher) {
 fn close_bus(w: *Watcher) { if w.bus != null { sd_bus_close_unref(w.bus) }; w.bus = null }
 fn run(w: *Watcher) {
     open_bus(w)
-    let mounts = @syscall(2,"/proc/self/mountinfo",0x80000,0)
+    let mounts = open_mounts()
     look(w)
     while !@atomic_load(&w.stop,seq_cst) {
         var p = [PollFd { fd:w.wake as i32,events:1 },PollFd { fd:mounts as i32,events:2 },PollFd { fd:-1 }]
@@ -140,6 +148,8 @@ fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options:
     var m: *void
     var reply: *void
     if w.bus == null || sd_bus_message_new_method_call(w.bus,&m,SERVICE,path,face,name) < 0 { return null }
+    // A drive inside of the computer may need the password of an administrator.
+    if options { sd_bus_message_set_allow_interactive_authorization(m,1) }
     if options { sd_bus_message_open_container(m,'a',"{sv}"); sd_bus_message_close_container(m) }
     if sd_bus_call(w.bus,m,us,e,&reply) < 0 { reply = null }
     sd_bus_message_unref(m)
@@ -148,9 +158,9 @@ fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options:
 
 // ---- What is there ----
 
-struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, root: bool }
+struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, part: [64]u8, root: bool }
 struct Whole { name: [192]u8, ejectable: bool, removable: bool, off: bool, usb: bool }
-struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, line: [4096]u8 }
+struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, line: [4096]u8, source: [256]u8 }
 fn keep(out: []u8, s: *const u8) {
     if s == null { return }
     let n = min_i64(str_len(s),out.len-1)
@@ -191,7 +201,9 @@ fn mounts_of(m: *void, b: *Block) {
             let s = at as *const u8
             if s[n as i64-1] != 0 { continue }
             if str_equal(s,"/") { b.root = true }
-            if b.mounts == 0 || str_len(s) < str_len(&b.mount) { keep(b.mount[..],s) }
+            // A place of the person before one of the system, then the shortest.
+            let better = is_own(s) && !is_own(&b.mount)
+            if b.mounts == 0 || better || (is_own(s) == is_own(&b.mount) && str_len(s) < str_len(&b.mount)) { keep(b.mount[..],s) }
             b.mounts += 1
         }
         sd_bus_message_exit_container(m)
@@ -229,7 +241,8 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
         let block = str_equal(face,BLOCK)
         let system = str_equal(face,FILES)
         let drive = str_equal(face,DRIVE)
-        if !block && !system && !drive { sd_bus_message_skip(m,"a{sv}"); sd_bus_message_exit_container(m); continue }
+        let part = str_equal(face,PART)
+        if !block && !system && !drive && !part { sd_bus_message_skip(m,"a{sv}"); sd_bus_message_exit_container(m); continue }
         if block { is_block = true }
         if system { files = true }
         if drive { is_drive = true }
@@ -242,6 +255,7 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
                 else if block && str_equal(key,"Size") { b.drive.size = number_of(m) }
                 else if block && str_equal(key,"HintIgnore") { b.ignore = flag_of(m) }
                 else if block && str_equal(key,"HintSystem") { b.hint_system = flag_of(m) }
+                else if part && str_equal(key,"Type") { text_of(m,'s',b.part[..]) }
                 else if system && str_equal(key,"MountPoints") { mounts_of(m,&b) }
                 else if drive && str_equal(key,"Ejectable") { q.ejectable = flag_of(m) }
                 else if drive && str_equal(key,"Removable") { q.removable = flag_of(m) }
@@ -260,6 +274,20 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
 fn starts(s: *const u8, with: *const u8) -> bool { return str_len(s) >= str_len(with) && mem_cmp_bytes(s,with,str_len(with)) == 0 }
 // Where people have their drives, not parts of the system.
 fn is_place(path: *const u8) -> bool { return starts(path,"/run/media/") || starts(path,"/media/") || starts(path,"/mnt") }
+fn below(path: *const u8, top: *const u8) -> bool { let n = str_len(top); return starts(path,top) && (path[n] == 0 || path[n] == '/') }
+// Any place where somebody put a drive, also by hand in /etc/fstab: /data, or a
+// folder in the home folder. Not where the system has its own parts.
+fn is_own(path: *const u8) -> bool {
+    if is_place(path) { return true }
+    if path[0] != '/' || path[1] == 0 || str_equal(path,"/home") { return false }
+    for top in ["/boot","/efi","/usr","/var","/etc","/opt","/root","/tmp","/proc","/sys","/dev","/run","/bin","/sbin","/lib","/lib64","/nix","/snap","/gnu"] { if below(path,top) { return false } }
+    return true
+}
+// For starting the computer or repairing it: nobody keeps files there.
+fn is_service(kind: *const u8) -> bool {
+    for one in ["c12a7328-f81f-11d2-ba4b-00a0c93ec93b","de94bba4-06d1-4d40-a16a-bfd50179d6ac","e3c9e316-0b5c-4db8-817d-f92df00215ae","21686148-6449-6e6f-744e-656564454649","bc13c2ff-59e6-4262-a352-b275fd6f7172","0xef","0x27"] { if str_equal(kind,one) { return true } }
+    return false
+}
 fn name_it(d: *Drive, label: *const u8) {
     if label[0] != 0 { names.shown(label[..str_len(label)],d.name[..]); return }
     var t = txt.Text { at:&d.name,room:128 }
@@ -298,9 +326,12 @@ fn look(w: *Watcher) {
     for &b in f.blocks[..f.block_count] {
         if b.ignore || b.root || n == DRIVES { continue }
         let mounted = b.mounts > 0
-        if mounted && !is_place(&b.mount) { continue }
-        // Parts of the system that nobody opens have no name.
-        if !mounted && b.hint_system && b.label[0] == 0 { continue }
+        if mounted && !is_own(&b.mount) { continue }
+        if !mounted && is_service(&b.part) { continue }
+        // One file system on several drives is one place.
+        var twice = false
+        for q in list[..n] { if mounted && str_equal(&q.path,&b.mount) { twice = true } }
+        if twice { continue }
         let d = &list[n]
         *d = b.drive
         keep(d.path[..],&b.mount)
@@ -308,7 +339,7 @@ fn look(w: *Watcher) {
         for q in f.wholes[..f.whole_count] { if str_equal(&q.name,&d.whole) && (q.ejectable || q.removable || q.off) && !b.hint_system { d.can_eject = true } }
         n += 1
     }
-    n = others(f,list,n)
+    n = others(f,list,n,w.has_service)
     // In the order of their names, the system first.
     for i in 2..n {
         var j = i
@@ -339,9 +370,9 @@ fn str_cmp(a: *const u8, b: *const u8) -> i64 {
     return a[i] as i64-b[i] as i64
 }
 // Mounted by hand or over the network, which UDisks2 does not tell.
-fn others(f: *Found, list: *Drive, from: i64) -> i64 {
+fn others(f: *Found, list: *Drive, from: i64, service: bool) -> i64 {
     var n = from
-    let fd = @syscall(2,"/proc/self/mountinfo",0x80000,0)
+    let fd = open_mounts()
     if fd < 0 { return n }
     var used = 0
     loop {
@@ -351,7 +382,7 @@ fn others(f: *Found, list: *Drive, from: i64) -> i64 {
         var start = 0
         for i in 0..used {
             if f.line[i] != '\n' { continue }
-            if n < DRIVES { n = one_mount(f.line[start..i],list,n) }
+            if n < DRIVES { n = one_mount(f,f.line[start..i],list,n,service) }
             start = i+1
         }
         // A line that is longer than the room is left out.
@@ -362,8 +393,25 @@ fn others(f: *Found, list: *Drive, from: i64) -> i64 {
     @syscall(3,fd)
     return n
 }
-fn one_mount(line: []const u8, list: *Drive, n: i64) -> i64 {
-    // 36 35 98:0 /root /mount/point options ...
+// Word n of a line, or nothing.
+fn word_of(line: []const u8, n: i64) -> []const u8 {
+    var at = 0
+    for i in 0..n { while at < line.len && line[at] != ' ' { at += 1 }; at += 1 }
+    if at >= line.len { return line[..0] }
+    var end = at
+    while end < line.len && line[end] != ' ' { end += 1 }
+    return line[at..end]
+}
+fn is_text(a: []const u8, b: *const u8) -> bool { return a.len == str_len(b) && mem_cmp_bytes(a.ptr,b,a.len) == 0 }
+fn one_mount(f: *Found, line: []const u8, list: *Drive, n: i64, service: bool) -> i64 {
+    // 36 35 98:0 /root /mount/point options ... - kind /dev/sdb1 options
+    var dash = 6
+    while word_of(line,dash).len > 0 && !is_text(word_of(line,dash),"-") { dash += 1 }
+    let source = word_of(line,dash+2)
+    if is_text(word_of(line,4),"/") && source.len < 256 { mem_copy_bytes(&f.source,source.ptr,source.len); f.source[source.len] = 0 }
+    // UDisks2 knows every drive. Without it a whole one counts, not a part of one that
+    // is shown somewhere else, and not the one of the system.
+    let whole = !service && source.len > 5 && mem_cmp_bytes(source.ptr,"/dev/",5) == 0 && is_text(word_of(line,3),"/") && !is_text(source,&f.source)
     var at = 0
     for i in 0..4 { while at < line.len && line[at] != ' ' { at += 1 }; at += 1 }
     var path: [1024]u8
@@ -377,7 +425,7 @@ fn one_mount(line: []const u8, list: *Drive, n: i64) -> i64 {
         at += 1
     }
     path[k] = 0
-    if !is_place(&path) { return n }
+    if !is_place(&path) && !(whole && is_own(&path)) { return n }
     for i in 0..n { if str_equal(&list[i].path,&path) { return n } }
     let d = list+n
     *d = Drive {}

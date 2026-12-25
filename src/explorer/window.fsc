@@ -31,6 +31,7 @@ import lopix.ui.commands as strip
 import lopix.ui.edit_menu
 import lopix.ui.fields as fields
 import lopix.ui.layout
+import lopix.theme.metrics
 import lopix.ui.long_rows
 import lopix.ui.menu as menus
 import lopix.ui.state
@@ -45,7 +46,7 @@ enum Id {
     Pause, Cancel, Answer, Again, BusyClose, BusyAgain, Stop, Reload, GoBack, GoHome, GoNear, InHome, Everywhere, Restore, Empty,
     // Rows of menus and keys.
     Open, OpenTab, OpenWindow, OpenWith, With, Choose, Cut, Copy, Paste, CopyPath, Rename, Trash, Delete, Properties, Show,
-    NewFolder, NewFile, Larp, SortMenu, Sort, Mixed, Hidden, NewWindow, Undo, Split, Aside, Keys,
+    NewFolder, NewFile, Larp, SortMenu, ViewMenu, Sort, Mixed, Hidden, NewWindow, Undo, Split, Aside, Keys,
     SideOpen, SideTab, SideWindow, SideEject, SideProperties, SideEmpty, CloseTab, CloseRest,
     TypePath, CloseKey, UpKey, BackKey, Refresh, Larger, Smaller, Normal, AsTiles, AsList,
     // Panels and their parts.
@@ -1413,6 +1414,12 @@ fn context(m: *Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
     match a.id {
         Id.Files,Id.Others,0 => {
             pn.tally(p)
+            if a.row > 0 && is_beside(w,p,a.row-1) {
+                long_select_none(&p.rows)
+                pn.tally(p)
+                if p.state == pn.State.Ready { folder_menu(m,w,p) }
+                return
+            }
             if a.row > 0 { file_menu(m,w,p) } else if p.state == pn.State.Ready { folder_menu(m,w,p) }
         }
         Id.Tabs => {
@@ -1466,12 +1473,43 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if !kit.can_paste(w) { paste.reason = "No files were copied" }
     var larp = item(Id.Larp,icons.Icon.Terminal,"Open Larp here",null)
     if !commands.has_larp(m) { larp.reason = "Larp is not installed" }
-    let rows = [new_folder(p),file,paste,line(1),larp,sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),
+    var view_ = item(Id.ViewMenu,icons.Icon.Eye,"View",null)
+    view_.role = menus.MenuRole.Submenu
+    let rows = [new_folder(p),file,paste,line(1),view_,sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),larp,
         item(Id.Properties,icons.Icon.Info,"Properties","Alt+Enter")]
     kit.menu(w,0,rows[..])
     var by: [6]menus.MenuItem
     sort_items(p,&by)
     kit.submenu(w,Id.SortMenu,1,by[..])
+    let t = current(m)
+    let looks_ = [menus.MenuItem { target:kit.key(Id.AsTiles,1),role:menus.MenuRole.Radio,name:"Icons",shortcut:"Ctrl+1",checked:p.tiles },
+        menus.MenuItem { target:kit.key(Id.AsList,1),role:menus.MenuRole.Radio,name:"List",shortcut:"Ctrl+2",checked:!p.tiles },line(3),
+        item(Id.Larger,icons.Icon.Plus,"Larger icons","Ctrl++"),item(Id.Smaller,icons.Icon.Minus,"Smaller icons","Ctrl+-"),item(Id.Normal,icons.Icon.Reset,"Normal size","Ctrl+0"),line(4),
+        check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),check(Id.Split,icons.Icon.Tile,"Split view","F3",t != null && t.two != null)]
+    kit.submenu(w,Id.ViewMenu,1,looks_[..])
+}
+// Whether the pointer was beside the picture and the name of a file. Kit rows and
+// tiles are larger than what is seen of a file, and that room belongs to the folder.
+fn is_beside(w: *kit.Window, p: *const pn.Pane, row: i64) -> bool {
+    // From the keyboard the spot is the name itself. Several selected ones stay together.
+    if w.drag.spot.w != 1 || p.chosen > 1 || row < 0 || row >= p.l.row_count { return false }
+    let s = &p.rows
+    let v = &s.view
+    let b = long_box(s,row)
+    let name = listing.row(&p.l,row).shown
+    let near = 4
+    let y = v.py-b.y
+    var x = v.px-b.x
+    if v.view.rtl { x = b.w-1-x }
+    if v.shape == LongShape.Rows { return x > long_lead(&v.metrics)+v.picture+long_beside(&v.metrics)+layouts.measure(w,name,TypeRole.Body,0).w+near }
+    let side = abs_i64(2*x-b.w)
+    if y < v.metrics.mark_gap || side > b.w { return true }
+    let text = long_name_box(s,row)
+    let top = text.y+(text.h-v.line)/2-b.y
+    if y < top-near { return side > v.picture+2*near }
+    let wide = layouts.measure(w,name,TypeRole.Body,0).w
+    if wide <= b.w-12 { return y > top+v.line+near || side > wide+2*near }
+    return false
 }
 fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     let e = pn.one(p)

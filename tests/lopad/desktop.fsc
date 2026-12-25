@@ -76,7 +76,7 @@ fn use_it(sonic: bool) -> bool {
     // Closing with changes asks. The keyboard begins on Cancel.
     desk.write("!"); desk.ask_to_close(id); os_sleep_ms(400)
     desk.shot("question")
-    desk.key(0xff09); desk.key(0xff09)
+    desk.key(0xff09)
     desk.key(desk.ENTER)
     if !desk.ended(again) { return desk.fail("closes after saving") }
     if !waits("/tmp/home/third.txt","!three lost") { return false }

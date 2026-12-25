@@ -17,6 +17,7 @@ import explorer.work as work
 import explorer.home as home
 import explorer.world as world
 import help.check as t
+import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.app.rounds as rounds
@@ -25,6 +26,7 @@ import lopix.config.values as values
 import lopix.theme.index
 import lopix.ui.commands
 import lopix.ui.long_rows
+import lopix.ui.state
 import shared.disk as disk
 import shared.names as names
 import shared.text as txt
@@ -72,13 +74,9 @@ fn row_of(name: *const u8) -> i64 {
 fn only(name: *const u8) {
     let r = row_of(name)
     if r == 0 { t.check(false,name); return }
-    if scale == 100 { t.check(trial.click(w,window.files_id(m),r),name); return }
-    // The clicks of the kit miss the rows of a long list at another size ().
-    let p = window.active(m)
-    long_go(&p.rows,r-1); pn.tally(p)
-    kit.focus(w,window.files_id(m)); kit.refresh(w); trial.settle(w)
+    t.check(trial.click(w,window.files_id(m),r),name)
 }
-fn menu_of(name: *const u8) { only(name); if scale == 100 { trial.right_click(w,window.Id.Files,row_of(name)) } else { trial.key(w,0xff67,0) } }
+fn menu_of(name: *const u8) { only(name); trial.right_click(w,window.Id.Files,row_of(name)) }
 fn also(name: *const u8) { let r = row_of(name); if r > 0 { long_add(&window.active(m).rows,r-1); pn.tally(window.active(m)) } else { t.check(false,name) } }
 fn press(id: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:1 }; window.act(m as *void,w,&a); kit.refresh(w); trial.settle(w) }
 fn at(path: *const u8) { let p = window.active(m); t.same((&p.path)[..str_len(&p.path)],path,"folder") }
@@ -141,6 +139,7 @@ fn walking() {
     press(window.Id.Aside)
     picture("explorer-details")
     press(window.Id.Aside)
+    beside()
     menu_of("Meeting 14 December.txt")
     picture("explorer-menu")
     trial.key(w,0xff1b,0)
@@ -459,6 +458,32 @@ fn moments() {
     while m.count > 1 { window.drop_tab(m,w,m.count-1) }
     read()
     if scale == 200 { trial.resize(w,1116,800); picture("explorer-narrow") }
+}
+// The right button beside a name is for the folder, on it for the file.
+fn right_at(name: *const u8, dx: i64, dy: i64) -> bool {
+    let s = &window.active(m).rows
+    let b = long_box(s,row_of(name)-1)
+    var e = input.Event { kind:InputKind.Down,time:1000,button:3,x:(b.x+dx)*scale/100,y:(b.y+dy)*scale/100 }
+    e.rx = e.x+w.native.client.x
+    e.ry = e.y+w.native.client.y
+    input.event(w,&e); trial.settle(w)
+    e.kind = InputKind.Up
+    input.event(w,&e); trial.settle(w)
+    // Only a file stays selected.
+    let file = window.active(m).chosen == 1
+    if out != null && !file && dx == 8 { picture("explorer-beside") }
+    trial.key(w,0xff1b,0)
+    return file
+}
+fn beside() {
+    let tile = window.active(m).rows.view.tile
+    t.check(right_at("Projects",tile/2,30) && right_at("Projects",tile/2,75),"on the picture and the name")
+    t.check(!right_at("Projects",8,30) && !right_at("Projects",tile-8,75) && !right_at("Projects",tile/2,99),"beside them in a tile")
+    t.check(right_at("Meeting 14 December.txt",tile/2,92),"the second line of a name")
+    t.check(!right_at("Projects",tile+2,30),"between two tiles")
+    press(window.Id.AsList)
+    t.check(right_at("Projects",60,14) && !right_at("Projects",300,14) && !right_at("Projects",window.active(m).rows.view.body.w-40,14),"beside a name in the list")
+    press(window.Id.AsTiles)
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
