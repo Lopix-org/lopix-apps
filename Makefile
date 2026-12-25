@@ -34,6 +34,16 @@ install-larp install-explorer install-lopad: install-%: %
 	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
 	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg
+# Administrator mode of Explorer: a helper that runs as root after a password. It is not
+# part of install. Without it Explorer says that the mode is not installed.
+HELPER := $(PREFIX)/lib/lopix/explorer-admin
+.PHONY: explorer-admin install-explorer-admin
+explorer-admin: $(BUILD)/src/explorer_admin/main
+install-explorer-admin: explorer-admin
+	install -Dm755 $(BUILD)/src/explorer_admin/main $(DESTDIR)$(HELPER)
+	install -d $(SHARE)/polkit-1/actions
+	sed 's|@HELPER@|$(HELPER)|' data/org.lopix.Explorer.policy > $(SHARE)/polkit-1/actions/org.lopix.Explorer.policy
+	chmod 644 $(SHARE)/polkit-1/actions/org.lopix.Explorer.policy
 # The libraries of the commit in dependencies.lock, never of a working copy.
 $(LIBS)/.ready: dependencies.lock
 	mkdir -p $(LIBS)

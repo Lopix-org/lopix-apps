@@ -87,7 +87,7 @@ fn watching() {
 fn searching() {
     w.fresh()
     w.folder("/tmp/w/a/one/two/three"); w.file("/tmp/w/a/one/two/three/Notes.TXT","n"); w.file("/tmp/w/a/my notes","n"); w.file("/tmp/w/a/.notes","n"); w.symlink("..","/tmp/w/a/one/notes-link")
-    let s = search.start_search("/tmp/w/a","nOTes",false,quiet,null)
+    let s = search.start_search(null,"/tmp/w/a","nOTes",false,quiet,null)
     if s == null { t.check(false,"starts"); return }
     let end = os_clock_ns()+5000000000
     while search.take_found(s,&l) && os_clock_ns() < end { thread_yield() }
@@ -96,7 +96,7 @@ fn searching() {
     if l.count == 3 { t.check(str_equal(l.at[0].name,"my notes") && str_equal(l.at[2].name,"one/two/three/Notes.TXT") && str_equal(l.at[2].shown,"Notes.TXT"),"the nearest first, every folder once") }
     list.close_listing(&l)
     // Everything of the system, stopped at once.
-    let all = search.start_search("/","zzzz",true,quiet,null)
+    let all = search.start_search(null,"/","zzzz",true,quiet,null)
     if all == null { return }
     os_sleep_ms(20)
     let from = os_clock_ns()

@@ -102,6 +102,13 @@ fn undo_of(s: *Tasks, number: i64) -> *Task {
     s.done_count -= 1
     return t
 }
+// What administrator mode did cannot be undone without it.
+fn forget_far(s: *Tasks) {
+    var n = 0
+    for i in 0..s.done_count { let t = s.done[i]; if t.job.office != null { drop_task(t) } else { s.done[n] = t; n += 1 } }
+    s.done_count = n
+}
+fn has_far(s: *const Tasks) -> bool { for t in s.list[..s.count] { if t.job.office != null { return true } }; return false }
 fn close_all(s: *Tasks) {
     for t in s.list[..s.count] { work.stop(t.job) }
     for t in s.list[..s.count] { if t.of != null { let was = t.of; drop_task(t); drop_task(was) } else { drop_task(t) } }

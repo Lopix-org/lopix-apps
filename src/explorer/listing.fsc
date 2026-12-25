@@ -3,6 +3,7 @@
 import std.math
 import std.mem
 import std.os
+import explorer.admin as admin
 import shared.disk as disk
 import shared.names as names
 import explorer.trash as trash
@@ -81,6 +82,21 @@ fn fill(l: *Listing, e: *Entry, dir: i64, file: *const u8, name: []const u8, i: 
     e.name = bag_text(&l.keep,name)
     e.shown = e.name
     return e.name != null
+}
+// One that the helper of administrator mode found, name below the folder.
+fn add_far(l: *Listing, name: []const u8, last: []const u8, i: *const admin.Item) -> bool {
+    let e = add_entry(l)
+    if e == null { return false }
+    e.size = i.info.size
+    e.changed = i.info.changed
+    e.mode = i.info.mode
+    e.kind = i.info.kind
+    e.folder = i.folder
+    e.broken = i.broken
+    e.name = bag_text(&l.keep,name)
+    e.shown = e.name
+    if e.name == null || !show(l,e,last) { l.count -= 1; l.error = disk.NO_MEMORY; return false }
+    return true
 }
 // The name for the eye, and what sorting needs. Last is the last part of name.
 fn show(l: *Listing, e: *Entry, last: []const u8) -> bool {

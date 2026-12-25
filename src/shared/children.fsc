@@ -1,0 +1,23 @@
+// Child processes that several threads start and wait for. A new Process may get the
+// memory of the last one, so making and freeing them goes one after the other.
+import std.process
+import std.sync
+
+var turn: Mutex
+fn spawn(words: []const *const u8, how: *const ProcOpts) -> *Process {
+    mutex_lock(&turn)
+    let p = proc_spawn(words,how)
+    mutex_unlock(&turn)
+    return p
+}
+// Waits for the end without holding up the others.
+fn wait(p: *Process, out: *ProcStatus) {
+    mutex_lock(&turn)
+    let pid = proc_pid(p)
+    mutex_unlock(&turn)
+    // P_PID, WEXITED and WNOWAIT.
+    while @syscall(247,1,pid,null,0x1000004,null) == -4 {}
+    mutex_lock(&turn)
+    let _ = proc_wait(p,out)
+    mutex_unlock(&turn)
+}

@@ -1,0 +1,395 @@
+// Administrator mode, the side of the window. The window never gets more rights: a
+// small helper does the work, started by pkexec after the desktop asked for a
+// password. A folder is read with each, a Job is handed over with adopt.
+import std.mem
+import std.os
+import std.process
+import std.sync
+import explorer.wire as wire
+import explorer.work as work
+import shared.bag
+import shared.children as children
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+// Asking: the password. Ended: also when it was refused, then code says why.
+enum State { Asking, On, Ended }
+type Tell = fn(*void)
+// Somebody waits for frames with this number. Flag counts them.
+struct Wait { next: *Wait, id: i64, first: *wire.Frame, last: *wire.Frame, flag: i32, over: bool }
+const JOBS = 64
+struct Admin {
+    lock: Mutex, sending: Mutex, thread: Thread, refs: i64, fd: i64, pid: i64, child: *Process,
+    state: State, closed: bool, code: i64, was_on: bool,
+    jobs: [JOBS]*work.Job, job_count: i64, waits: *Wait, last_id: i64, tell: Tell, data: *void,
+}
+// What starts it, and where it is. Tests have others.
+var asker: *const u8
+var helper: [4096]u8
+// How many are not freed yet. A listener lives until its helper is gone.
+var living: i64
+
+fn find_helper() {
+    if helper[0] != 0 { return }
+    var own: [4096]u8
+    let n = disk.read_link(disk.HERE,"/proc/self/exe",own[..])
+    var p: names.Path
+    var bin: names.Path
+    var last: [256]u8
+    if n <= 0 || !names.split(own[..n],&p,&last) || !names.split(p.text[..p.len],&bin,&last) { return }
+    names.path_down(&bin,"lib/lopix/explorer-admin"[..])
+    if !bin.cut { mem_copy_bytes(&helper,&bin.text,4096) }
+}
+fn runs(path: *const u8) -> bool { return @syscall(439,disk.HERE,path,1,0) == 0 }
+fn is_installed() -> bool {
+    find_helper()
+    if asker == null { asker = "/usr/bin/pkexec" }
+    return helper[0] != 0 && runs(&helper) && runs(asker)
+}
+// Tell comes from another thread whenever the state is another one.
+fn start(tell: Tell, data: *void) -> *Admin {
+    if !is_installed() { return null }
+    let a = heap_alloc_zeroed(sizeof(Admin)) as *Admin
+    if a == null { return null }
+    a.tell = tell
+    a.data = data
+    a.refs = 2
+    let _ = @atomic_fetch_add(&living,1,relaxed)
+    if !begin(a) { heap_free(a as *u8); let _ = @atomic_fetch_sub(&living,1,release); return null }
+    return a
+}
+fn begin(a: *Admin) -> bool {
+    var pair: [2]i32
+    if @syscall(53,1,0x80001,0,&pair) < 0 { return false }
+    let theirs = pair[1] as i64
+    let words = [asker,"--disable-internal-agent",&helper as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdout_mode:PROC_STDIO_FD,stderr_mode:PROC_STDIO_NULL,stdin_fd:theirs,stdout_fd:theirs }
+    a.fd = pair[0] as i64
+    a.child = children.spawn(words[..],&how)
+    disk.shut(theirs)
+    if a.child == null { disk.shut(a.fd); return false }
+    a.pid = proc_pid(a.child)
+    a.thread = thread_spawn(listen,a)
+    if !thread_valid(a.thread) {
+        let _ = proc_kill(a.child)
+        var s: ProcStatus
+        children.wait(a.child,&s)
+        disk.shut(a.fd)
+        return false
+    }
+    let _ = thread_detach(&a.thread)
+    return true
+}
+// For everybody who may still use it when the window has left it.
+fn hold(a: *Admin) -> *Admin {
+    if a == null { return null }
+    mutex_lock(&a.lock)
+    a.refs += 1
+    mutex_unlock(&a.lock)
+    return a
+}
+fn release(a: *Admin) {
+    if a == null { return }
+    mutex_lock(&a.lock)
+    a.refs -= 1
+    let last = a.refs == 0
+    mutex_unlock(&a.lock)
+    if !last { return }
+    disk.shut(a.fd)
+    heap_free(a as *u8)
+    let _ = @atomic_fetch_sub(&living,1,release)
+}
+// The helper ends by itself: what is complete stays, what is not goes away. Close the
+// jobs first. A password prompt that is still open goes too.
+fn leave(a: *Admin) {
+    if a == null { return }
+    mutex_lock(&a.lock)
+    a.data = null
+    if a.state == State.Asking && a.pid > 0 { @syscall(62,a.pid,15) }
+    @syscall(48,a.fd,2)
+    mutex_unlock(&a.lock)
+    release(a)
+}
+fn state_of(a: *Admin) -> State { mutex_lock(&a.lock); let s = a.state; mutex_unlock(&a.lock); return s }
+// 0 when it is gone.
+fn pid_of(a: *Admin) -> i64 { mutex_lock(&a.lock); let p = a.pid; mutex_unlock(&a.lock); return p }
+
+// ---- Frames ----
+
+fn listen(a: *Admin) {
+    loop {
+        let f = wire.next_frame(a.fd)
+        if f == null { break }
+        if !heard(a,f) { break }
+    }
+    let c = a.child
+    mutex_lock(&a.lock)
+    a.closed = true
+    a.pid = 0
+    for j in a.jobs[..a.job_count] { cut_off(j) }
+    var w = a.waits
+    while w != null { w.over = true; wake(w); w = w.next }
+    mutex_unlock(&a.lock)
+    @syscall(48,a.fd,2)
+    var s: ProcStatus
+    children.wait(c,&s)
+    mutex_lock(&a.lock)
+    a.code = s.exit_code
+    if !s.exited { a.code = -1 }
+    a.state = State.Ended
+    if a.data != null { a.tell(a.data) }
+    mutex_unlock(&a.lock)
+    release(a)
+}
+fn wake(w: *Wait) { w.flag += 1; @syscall(202,&w.flag,1,1,null,null,0) }
+// Takes the frame. False when this is not our helper.
+fn heard(a: *Admin, @consume f: *wire.Frame) -> bool {
+    mutex_lock(&a.lock)
+    if a.state != State.On {
+        let ours = f.kind == wire.HELLO && wire.take_number(f) == wire.VERSION && wire.take_number(f) == sizeof(work.Seen) && !f.bad
+        if ours { a.state = State.On; a.was_on = true; if a.data != null { a.tell(a.data) } }
+        mutex_unlock(&a.lock)
+        heap_free(f as *u8)
+        return ours
+    }
+    var w = a.waits
+    while w != null && w.id != f.id { w = w.next }
+    if w != null {
+        if w.last != null { w.last.next = f } else { w.first = f }
+        w.last = f
+        wake(w)
+        mutex_unlock(&a.lock)
+        return true
+    }
+    for j in a.jobs[..a.job_count] { if j.id == f.id { about(j,f); break } }
+    mutex_unlock(&a.lock)
+    heap_free(f as *u8)
+    return true
+}
+fn send(a: *Admin, o: *wire.Out) -> bool {
+    mutex_lock(&a.sending)
+    let ok = wire.send(a.fd,o)
+    mutex_unlock(&a.sending)
+    return ok
+}
+fn small(a: *Admin, kind: i64, id: i64) { var o: wire.Out; wire.begin(&o,kind,id); let _ = send(a,&o); wire.close_out(&o) }
+
+// ---- Jobs ----
+
+// Before it is started. Its items, target and name are sent then.
+fn adopt(a: *Admin, j: *work.Job) { j.far = pass_on; j.office = a as *void }
+fn pass_on(j: *work.Job, order: work.Order) -> bool {
+    let a = j.office as *Admin
+    var o: wire.Out
+    // The listener may write there at the same time.
+    mutex_lock(&j.lock)
+    let given = j.answer
+    let same = j.same
+    let paused = j.seen.paused
+    mutex_unlock(&j.lock)
+    match order {
+        work.Order.Start => { return hand_over(a,j) }
+        work.Order.Answer => {
+            var all = 0
+            if same { all = 1 }
+            wire.begin(&o,wire.ANSWER,j.id); wire.put_byte(&o,wire.answer_number(given)); wire.put_byte(&o,all)
+        }
+        work.Order.Pause => { var on = 0; if paused { on = 1 }; wire.begin(&o,wire.PAUSE,j.id); wire.put_byte(&o,on) }
+        work.Order.Stop => { wire.begin(&o,wire.STOP,j.id) }
+        work.Order.Drop => {
+            if j.id == 0 { return true }
+            mutex_lock(&a.lock)
+            for i in 0..a.job_count { if a.jobs[i] == j { a.jobs[i] = a.jobs[a.job_count-1]; a.job_count -= 1; break } }
+            mutex_unlock(&a.lock)
+            wire.begin(&o,wire.DROP,j.id)
+        }
+    }
+    if j.id != 0 { let _ = send(a,&o) }
+    wire.close_out(&o)
+    return true
+}
+fn hand_over(a: *Admin, j: *work.Job) -> bool {
+    mutex_lock(&a.lock)
+    let ok = a.state == State.On && !a.closed && a.job_count < JOBS
+    if ok { a.last_id += 1; j.id = a.last_id; a.jobs[a.job_count] = j; a.job_count += 1 }
+    mutex_unlock(&a.lock)
+    if !ok { return false }
+    var o: wire.Out
+    var of: i64
+    if j.of != null { of = j.of.id }
+    wire.begin(&o,wire.JOB,j.id)
+    wire.put_byte(&o,wire.work_number(j.work))
+    wire.put_number(&o,of)
+    wire.put_text(&o,j.target)
+    wire.put_text(&o,j.name)
+    var good = send(a,&o)
+    wire.begin(&o,wire.ITEMS,j.id)
+    for i in 0..j.items.count {
+        wire.put_text(&o,j.items.at[i])
+        if o.len > 65536 { good = good && send(a,&o); wire.begin(&o,wire.ITEMS,j.id) }
+    }
+    good = good && send(a,&o)
+    wire.close_out(&o)
+    // When the helper is gone meanwhile, the listener ends this job as it ends all.
+    if good { small(a,wire.START,j.id) }
+    return true
+}
+// A word about a job, in the thread that listens.
+fn about(j: *work.Job, f: *wire.Frame) {
+    match f.kind {
+        wire.STEPS => {
+            while wire.more(f) {
+                let list = wire.dids()
+                let d = wire.take_byte(f)
+                let from = wire.take_text(f)
+                let to = wire.take_text(f)
+                let s = bag_room(&j.keep,sizeof(work.Step)) as *work.Step
+                if f.bad || d >= 4 || s == null { return }
+                *s = work.Step { next:j.steps,did:list[d],from:bag_text(&j.keep,from[..str_len(from)]) }
+                if to[0] != 0 { s.to = bag_text(&j.keep,to[..str_len(to)]) }
+                j.steps = s
+            }
+        }
+        wire.PROBLEMS => {
+            while wire.more(f) {
+                let e = wire.take_number(f)
+                let path = wire.take_text(f)
+                let p = bag_room(&j.keep,sizeof(work.Problem)) as *work.Problem
+                if f.bad || p == null { return }
+                *p = work.Problem { next:j.problems,path:bag_text(&j.keep,path[..str_len(path)]),error:e }
+                if p.path == null { return }
+                j.problems = p
+            }
+        }
+        wire.SEEN => {
+            let back = wire.take_byte(f) != 0
+            let of_back = wire.take_byte(f) != 0
+            var s: work.Seen
+            if !wire.take(f,&s as *u8,sizeof(work.Seen)) { return }
+            j.back = back
+            if j.of != null && s.phase == work.Phase.Done { j.of.back = of_back }
+            mutex_lock(&j.lock)
+            s.paused = j.seen.paused
+            j.seen = s
+            j.answer = work.Answer.None
+            mutex_unlock(&j.lock)
+            work.tell(j)
+        }
+        _ => {}
+    }
+}
+fn cut_off(j: *work.Job) {
+    j.back = false
+    if work.phase_of(j) == work.Phase.Done { return }
+    work.problem(j,"",-disk.ENDED)
+    work.phase(j,work.Phase.Done)
+}
+
+// ---- Folders ----
+
+// Folder is also true for a link to one. The size of a link is that of its file.
+struct Item { name: *const u8, info: disk.Info, folder: bool, broken: bool }
+type Visit = fn(*void, *const Item) -> bool
+// Real is the folder without links, for work in it.
+struct Facts { error: i64, free: i64, dev: u64, may_write: bool, real: [4096]u8 }
+// Every name in a folder, in the thread of the caller. Ends early when visit says
+// false or when stop becomes true.
+fn each(a: *Admin, path: *const u8, visit: Visit, data: *void, stop: *const bool, out: *Facts) {
+    *out = Facts { free:-1,error:disk.ENDED }
+    var o: wire.Out
+    wire.begin(&o,wire.READ,0)
+    wire.put_text(&o,path)
+    let w = ask(a,&o)
+    if w == null { return }
+    loop {
+        if @atomic_load(stop,relaxed) { break }
+        let f = next(a,w)
+        if f == null { if w.over { break }; continue }
+        var go = true
+        if f.kind == wire.FACTS {
+            out.error = wire.take_number(f)
+            out.free = wire.take_number(f)
+            out.dev = wire.take_number(f) as u64
+            out.may_write = wire.take_byte(f) != 0
+            let real = wire.take_text(f)
+            if str_len(real) < 4096 { mem_copy_bytes(&out.real,real,str_len(real)+1) }
+            go = false
+        }
+        while go && f.kind == wire.NAMES && wire.more(f) {
+            var i: Item
+            let marks = wire.take_byte(f)
+            i.folder = marks == 1
+            i.broken = marks == 2
+            wire.take(f,&i.info as *u8,sizeof(disk.Info))
+            i.name = wire.take_text(f)
+            if f.bad || !visit(data,&i) { out.error = 0; go = false }
+        }
+        heap_free(f as *u8)
+        if !go { break }
+    }
+    small(a,wire.STOP,w.id)
+    forget(a,w)
+}
+// One file, as disk.look gives it. Waits for the answer.
+fn look(a: *Admin, path: *const u8, follow: bool, out: *disk.Info) -> i64 {
+    var o: wire.Out
+    var yes = 0
+    if follow { yes = 1 }
+    *out = disk.Info {}
+    wire.begin(&o,wire.LOOK,0)
+    wire.put_byte(&o,yes)
+    wire.put_text(&o,path)
+    let w = ask(a,&o)
+    if w == null { return -disk.ENDED }
+    var e = -disk.ENDED
+    loop {
+        let f = next(a,w)
+        if f == null { if w.over { break }; continue }
+        e = -wire.take_number(f)
+        wire.take(f,out as *u8,sizeof(disk.Info))
+        heap_free(f as *u8)
+        break
+    }
+    forget(a,w)
+    return e
+}
+// Takes the frame that o has begun, and puts the number of the answer into it.
+fn ask(a: *Admin, o: *wire.Out) -> *Wait {
+    let w = heap_alloc_zeroed(sizeof(Wait)) as *Wait
+    if w == null { wire.close_out(o); return null }
+    mutex_lock(&a.lock)
+    let ok = a.state == State.On && !a.closed && !o.bad
+    if ok { a.last_id += 1; w.id = a.last_id; w.next = a.waits; a.waits = w }
+    mutex_unlock(&a.lock)
+    if ok { mem_copy_bytes(o.at+5,&w.id as *const u8,8); let _ = send(a,o) }
+    wire.close_out(o)
+    if !ok { heap_free(w as *u8); return null }
+    return w
+}
+struct Time { sec: i64, nsec: i64 }
+// Null after a tenth of a second without one, and when there will be none.
+fn next(a: *Admin, w: *Wait) -> *wire.Frame {
+    for i in 0..2 {
+        mutex_lock(&a.lock)
+        let f = w.first
+        let seen = w.flag
+        let over = w.over
+        if f != null { w.first = f.next; if w.first == null { w.last = null } }
+        mutex_unlock(&a.lock)
+        if f != null || over || i == 1 { return f }
+        let time = Time { nsec:100000000 }
+        @syscall(202,&w.flag,0,seen,&time,null,0)
+    }
+    return null
+}
+fn forget(a: *Admin, w: *Wait) {
+    mutex_lock(&a.lock)
+    var at = &a.waits
+    while *at != null && *at != w { let q = *at; at = &q.next }
+    if *at == w { *at = w.next }
+    mutex_unlock(&a.lock)
+    var f = w.first
+    while f != null { let later = f.next; heap_free(f as *u8); f = later }
+    heap_free(w as *u8)
+}

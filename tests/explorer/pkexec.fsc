@@ -1,0 +1,29 @@
+// Stands for pkexec in the sandbox. "Root" is the root of a namespace of its own, who
+// may open files of this account that have no rights, and nothing else. What the person
+// answers is in /tmp/answer: no, wait, or nothing for yes.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import help.check as t
+
+extern "libc.so.6" fn setenv(@reads_cstr name: *const u8, @reads_cstr value: *const u8, over: i32) -> i32
+extern "libc.so.6" fn execv(@reads_cstr path: *const u8, argv: **u8) -> i32
+fn put(path: *const u8, s: *const u8) -> bool {
+    let fd = os_open(path,OS_O_WRONLY,0)
+    let ok = fd >= 0 && os_write(fd,s,str_len(s)) == str_len(s)
+    let _ = os_close(fd)
+    return ok
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let s = t.whole_file("/tmp/answer")
+    if argc != 3 || !str_equal(argv[1],"--disable-internal-agent") { return 127 }
+    if s.len > 0 && s[0] == 'n' { return 126 }
+    if s.len > 0 && s[0] == 'w' { os_sleep_ms(20000); return 126 }
+    if @syscall(272,0x10000000) < 0 { return 127 }
+    if !put("/proc/self/setgroups","deny") || !put("/proc/self/uid_map","0 1000 1") || !put("/proc/self/gid_map","0 1000 1") { return 127 }
+    setenv("HOME","/tmp/root",1)
+    let _ = fs_mkdir_p("/tmp/root",0x1c0)
+    execv(argv[2],argv+2)
+    return 127
+}

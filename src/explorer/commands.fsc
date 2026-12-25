@@ -3,6 +3,7 @@
 import std.math
 import std.mem
 import explorer.about as about
+import explorer.admin as admin
 import shared.apps as apps
 import explorer.drives as drives
 import explorer.listing as listing
@@ -99,6 +100,10 @@ fn desktop_file(id: *const u8) -> bool {
 fn run(m: *window.Model, w: *kit.Window, @consume t: *tasks.Task) -> bool {
     t.job.tell = window.job_told
     t.job.data = w as *void
+    // What is in the trash of the person stays theirs, also in administrator mode.
+    var far = m.office != null && t.kind != work.Work.Trash && t.kind != work.Work.Restore && t.kind != work.Work.Forget
+    if t.of != null { far = t.of.job.office != null }
+    if far { admin.adopt(m.office,t.job) }
     if !tasks.put(&m.jobs,t) {
         kit.notice(w,window.Id.Work,"Wait until the other work is done",null)
         if t.of != null { let was = t.of; tasks.drop_task(t); tasks.push(&m.jobs,was) } else { tasks.drop_task(t) }
@@ -122,10 +127,34 @@ fn place_of(m: *const window.Model, path: *const u8, out: []u8) {
     var t = txt.Text { at:out.ptr,room:out.len }
     txt.add(&t,&name)
 }
+// The helper follows no link on the way to a file. So the way is made plain here, with
+// the rights of the person: for what is only read, and for a place on the left.
+fn plain(w: *kit.Window, path: *const u8, whole: bool) -> *const u8 {
+    var folder: names.Path
+    var name: [256]u8
+    var real: [4096]u8
+    names.path_set(&folder,path[..str_len(path)])
+    name[0] = 0
+    if !whole && !names.split(path[..str_len(path)],&folder,&name) { return path }
+    let fd = disk.open_shown(&folder.text,real[..])
+    disk.shut(fd)
+    if fd < 0 || real[0] == 0 { return path }
+    names.path_set(&folder,(&real)[..str_len(&real)])
+    if name[0] != 0 { names.path_down(&folder,(&name)[..str_len(&name)]) }
+    if folder.cut { return path }
+    let p = kit.text(w,folder.text[..folder.len])
+    if p == null { return path }
+    return p
+}
 fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *const u8, moving: bool, pane: i64, cut: bool) {
     var kind = work.Work.Copy
     if moving { kind = work.Work.Move }
-    let t = with_items(kind,paths)
+    var from = paths
+    if m.office != null && !moving {
+        let own = kit.many[*const u8](w,paths.len)
+        if own.ptr != null { for i in 0..paths.len { own[i] = plain(w,paths[i],false) }; from = own }
+    }
+    let t = with_items(kind,from)
     if t == null { return }
     t.pane = pane
     t.cut = cut
@@ -165,6 +194,7 @@ fn dropped(m: *window.Model, w: *kit.Window, a: *const kit.Action) {
         if path == null || path[0] == 0 { kit.refuse_drop(w); return }
         if places.is_trash(path) { throw_away(m,w,a.files,p.number); return }
         names.path_set(&folder,path[..str_len(path)])
+        if m.office != null { let q = plain(w,path,true); names.path_set(&folder,q[..str_len(q)]) }
     } else {
         if p == null || p.show != pn.Show.Folder { kit.refuse_drop(w); return }
         names.path_set(&folder,(&p.path)[..str_len(&p.path)])
@@ -175,6 +205,7 @@ fn dropped(m: *window.Model, w: *kit.Window, a: *const kit.Action) {
     carry(m,w,a.files,&folder.text,moving,p.number,false)
 }
 fn throw_away(m: *window.Model, w: *kit.Window, paths: []const *const u8, pane: i64) {
+    if m.office != null { ask_for(m,w,paths); return }
     let t = with_items(work.Work.Trash,paths)
     if t == null { return }
     t.pane = pane
@@ -270,8 +301,23 @@ fn copy_path(w: *kit.Window, p: *pn.Pane) {
 // ---- Deleting ----
 
 // Only here something goes for good, and never without this question.
+fn ask_for(m: *window.Model, w: *kit.Window, paths: []const *const u8) {
+    if paths.len == 0 { return }
+    var b: [400]u8
+    var shown: [1024]u8
+    var out = txt.Text { at:&b,room:400 }
+    words.last_name(paths[0],shown[..])
+    txt.add(&out,"Delete ")
+    if paths.len == 1 { words.quoted(&out,&shown) } else { words.many(&out,paths.len,"item","items") }
+    txt.add(&out," for good?")
+    sheets.keep_doomed(m,paths,false)
+    let buttons = ["Cancel","Delete"]
+    let q = kit.Question { title:&b,body:"Files of the system do not go to the trash. This cannot be undone.",buttons:buttons[..] }
+    kit.ask(w,window.Id.Sure,&q)
+}
 fn ask_delete(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
     if p.chosen == 0 { return }
+    if m.office != null && p.show != pn.Show.Trash { ask_for(m,w,pn.chosen(p,w)); return }
     var b: [400]u8
     var out = txt.Text { at:&b,room:400 }
     txt.add(&out,"Delete ")

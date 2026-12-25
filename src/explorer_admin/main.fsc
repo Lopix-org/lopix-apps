@@ -1,0 +1,319 @@
+// The helper of Explorer for administrator mode. It runs as root, after the desktop
+// asked for a password, has no window and draws nothing. It serves only the Explorer
+// that started it, over the socket that is its input, and ends with it.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+import explorer.wire as wire
+import explorer.work as work
+import shared.disk as disk
+import shared.names as names
+
+extern "libc.so.6" fn geteuid() -> u32
+const SOCKET = 0
+const READS = 128
+const JOBS = 64
+const ITEMS = 1000000
+// Steps and problems that are told. Undo knows all of them.
+const TOLD = 2000
+var sending: Mutex
+struct Reading { next: *Reading, id: i64, thread: Thread, path: [4096]u8, look: bool, follow: bool, stop: bool, done: bool }
+struct Task { next: *Task, id: i64, job: *work.Job, of: *Task, started: bool, dropped: bool }
+var readings: *Reading
+var reading_count: i64
+var tasks: *Task
+var task_count: i64
+
+fn send(o: *wire.Out) {
+    mutex_lock(&sending)
+    let _ = wire.send(SOCKET,o)
+    mutex_unlock(&sending)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 1 || geteuid() != 0 { io_eprintln("Explorer starts this itself, for administrator mode."); return 2 }
+    @syscall(95,0x12)
+    let _ = @syscall(80,"/")
+    // Ctrl+C in the terminal of Explorer is not for this one.
+    @syscall(112)
+    disk.strict = true
+    var o: wire.Out
+    wire.begin(&o,wire.HELLO,0)
+    wire.put_number(&o,wire.VERSION)
+    wire.put_number(&o,sizeof(work.Seen))
+    send(&o)
+    wire.close_out(&o)
+    loop {
+        let f = wire.next_frame(SOCKET)
+        if f == null { break }
+        let ok = handle(f)
+        heap_free(f as *u8)
+        if !ok { break }
+        tidy(false)
+    }
+    // What is complete stays, what is not goes away.
+    var t = tasks
+    while t != null { t.dropped = true; if t.started { work.stop(t.job) }; t = t.next }
+    var r = readings
+    while r != null { @atomic_store(&r.stop,true,relaxed); r = r.next }
+    tidy(true)
+    return 0
+}
+// False: this is not Explorer, or not the same version.
+fn handle(f: *wire.Frame) -> bool {
+    match f.kind {
+        wire.READ,wire.LOOK => { return begin_reading(f) }
+        wire.JOB => { return new_task(f) }
+        _ => {}
+    }
+    if f.kind == wire.STOP {
+        var r = readings
+        while r != null { if r.id == f.id { @atomic_store(&r.stop,true,relaxed); return true }; r = r.next }
+    }
+    let t = task_of(f.id)
+    // Its end and a word about it may cross each other on the way.
+    if t == null { return !f.bad && (f.kind == wire.STOP || f.kind == wire.DROP) }
+    match f.kind {
+        wire.ITEMS => {
+            if t.started { return false }
+            while wire.more(f) {
+                let path = wire.take_text(f)
+                if f.bad || !wire.good_path(path) || path[1] == 0 || t.job.items.count >= ITEMS || !work.add_item(t.job,path) { return false }
+            }
+            return !f.bad
+        }
+        wire.START => {
+            if t.started { return false }
+            t.started = true
+            if !work.start_job(t.job) { work.problem(t.job,"",-disk.NO_MEMORY); work.phase(t.job,work.Phase.Done) }
+        }
+        wire.ANSWER => {
+            let n = wire.take_byte(f)
+            let all = wire.take_byte(f) != 0
+            let list = wire.answers()
+            if f.bad || n < 0 || n >= 6 { return false }
+            work.answer(t.job,list[n],all)
+        }
+        wire.PAUSE => { let on = wire.take_byte(f) != 0; if f.bad { return false }; work.pause(t.job,on) }
+        wire.STOP => { work.stop(t.job) }
+        wire.DROP => { t.dropped = true; if t.started { work.stop(t.job) } }
+        _ => { return false }
+    }
+    return true
+}
+
+// ---- Looking ----
+
+fn begin_reading(f: *wire.Frame) -> bool {
+    let follow = f.kind == wire.LOOK && wire.take_byte(f) != 0
+    let path = wire.take_text(f)
+    if f.bad || !wire.good_path(path) || reading_count >= READS { return false }
+    let r = heap_alloc_zeroed(sizeof(Reading)) as *Reading
+    if r == null { return false }
+    r.id = f.id
+    r.look = f.kind == wire.LOOK
+    r.follow = follow
+    mem_copy_bytes(&r.path,path,str_len(path)+1)
+    r.thread = thread_spawn(read,r)
+    if !thread_valid(r.thread) { heap_free(r as *u8); return false }
+    r.next = readings
+    readings = r
+    reading_count += 1
+    return true
+}
+fn read(r: *Reading) {
+    var o: wire.Out
+    if r.look {
+        var i: disk.Info
+        let e = disk.look(disk.HERE,&r.path,r.follow,&i)
+        wire.begin(&o,wire.LOOKED,r.id)
+        wire.put_number(&o,-e)
+        wire.put(&o,&i as *const u8,sizeof(disk.Info))
+    } else { read_folder(r,&o) }
+    send(&o)
+    wire.close_out(&o)
+    @atomic_store(&r.done,true,release)
+}
+// Names on the way, and the facts are left in o.
+fn read_folder(r: *Reading, o: *wire.Out) {
+    var real: [4096]u8
+    var error: i64
+    var free = -1
+    var dev: u64
+    var may_write = false
+    let dir = disk.open_shown(&r.path,real[..])
+    if dir < 0 { error = -dir }
+    else {
+        wire.begin(o,wire.NAMES,r.id)
+        var b: disk.Reader
+        if disk.start_reading(&b,dir) {
+            loop {
+                let n = disk.next_name(&b)
+                if n == null || @atomic_load(&r.stop,relaxed) { break }
+                var i: disk.Info
+                if disk.look(dir,n,false,&i) == -disk.NOT_THERE { continue }
+                var marks = 0
+                if i.kind == disk.Kind.Folder { marks = 1 }
+                if i.kind == disk.Kind.Link {
+                    var to: disk.Info
+                    if disk.look(dir,n,true,&to) == 0 { i.size = to.size; if to.kind == disk.Kind.Folder { marks = 1 } } else { marks = 2 }
+                }
+                wire.put_byte(o,marks)
+                wire.put(o,&i as *const u8,sizeof(disk.Info))
+                wire.put_text(o,n)
+                if o.len > 65536 { send(o); wire.begin(o,wire.NAMES,r.id) }
+            }
+            disk.end_reading(&b)
+        }
+        if b.bad < 0 { error = -b.bad }
+        send(o)
+        var i: disk.Info
+        free = disk.free_bytes(dir)
+        if disk.look_at(dir,&i) == 0 { dev = i.dev }
+        may_write = @syscall(439,dir,".",2,0x200) == 0
+        disk.shut(dir)
+    }
+    wire.begin(o,wire.FACTS,r.id)
+    wire.put_number(o,error)
+    wire.put_number(o,free)
+    wire.put_number(o,dev as i64)
+    var yes = 0
+    if may_write { yes = 1 }
+    wire.put_byte(o,yes)
+    wire.put_text(o,&real)
+}
+
+// ---- Working ----
+
+fn task_of(id: i64) -> *Task {
+    var t = tasks
+    while t != null { if t.id == id && !t.dropped { return t }; t = t.next }
+    return null
+}
+fn new_task(f: *wire.Frame) -> bool {
+    let kind = wire.take_byte(f)
+    let of = wire.take_number(f)
+    let target = wire.take_text(f)
+    let name = wire.take_text(f)
+    let list = wire.works()
+    if f.bad || kind < 0 || kind >= 7 || task_count >= JOBS || task_of(f.id) != null { return false }
+    if target[0] != 0 && !wire.good_path(target) { return false }
+    if name[0] != 0 && !names.good_name(name[..str_len(name)]) { return false }
+    let k = list[kind]
+    let makes = k == work.Work.Folder || k == work.Work.File
+    if (makes || k == work.Work.Copy || k == work.Work.Move) && target[0] == 0 { return false }
+    if (makes || k == work.Work.Rename) && name[0] == 0 { return false }
+    var was: *Task
+    if k == work.Work.Undo {
+        was = task_of(of)
+        if was == null || !was.started || work.phase_of(was.job) != work.Phase.Done { return false }
+        var u = tasks
+        while u != null { if u.of == was && work.phase_of(u.job) != work.Phase.Done { return false }; u = u.next }
+    }
+    let j = work.new_job(k)
+    if j == null { return false }
+    if was != null { j.of = was.job }
+    let filled = (target[0] == 0 || work.set_target(j,target)) && (name[0] == 0 || work.set_name(j,name))
+    if !filled || !keep_task(f.id,j,was) { work.close_job(j); return false }
+    return true
+}
+fn keep_task(id: i64, j: *work.Job, was: *Task) -> bool {
+    let t = heap_alloc_zeroed(sizeof(Task)) as *Task
+    if t == null { return false }
+    t.id = id
+    t.of = was
+    t.job = j
+    j.tell = told
+    j.data = t as *void
+    t.next = tasks
+    tasks = t
+    task_count += 1
+    return true
+}
+// From the thread of the job.
+fn told(data: *void) {
+    let t = data as *Task
+    let j = t.job
+    var s: work.Seen
+    var o: wire.Out
+    work.look_at(j,&s)
+    var back = 0
+    var of_back = 0
+    if s.phase == work.Phase.Done {
+        tell_steps(t,&o)
+        tell_problems(t,&o)
+        if work.can_undo(j) { back = 1 }
+        if j.of != null && work.can_undo(j.of) { of_back = 1 }
+    }
+    wire.begin(&o,wire.SEEN,t.id)
+    wire.put_byte(&o,back)
+    wire.put_byte(&o,of_back)
+    wire.put(&o,&s as *const u8,sizeof(work.Seen))
+    send(&o)
+    wire.close_out(&o)
+}
+// The oldest first, so that the other side can put each one in front.
+fn tell_steps(t: *Task, o: *wire.Out) {
+    var n = 0
+    var s = t.job.steps
+    while s != null { n += 1; s = s.next }
+    let most = min_i64(n,TOLD)
+    wire.begin(o,wire.STEPS,t.id)
+    var i = most-1
+    while i >= 0 {
+        s = t.job.steps
+        for k in 0..i { s = s.next }
+        wire.put_byte(o,wire.did_number(s.did))
+        wire.put_text(o,s.from)
+        wire.put_text(o,s.to)
+        if o.len > 65536 { send(o); wire.begin(o,wire.STEPS,t.id) }
+        i -= 1
+    }
+    send(o)
+}
+fn tell_problems(t: *Task, o: *wire.Out) {
+    var n = 0
+    var p = t.job.problems
+    while p != null { n += 1; p = p.next }
+    let most = min_i64(n,TOLD)
+    wire.begin(o,wire.PROBLEMS,t.id)
+    var i = most-1
+    while i >= 0 {
+        p = t.job.problems
+        for k in 0..i { p = p.next }
+        wire.put_number(o,p.error)
+        wire.put_text(o,p.path)
+        if o.len > 65536 { send(o); wire.begin(o,wire.PROBLEMS,t.id) }
+        i -= 1
+    }
+    send(o)
+}
+// Everything that is over goes. All waits for the rest too.
+fn tidy(all: bool) {
+    var at = &readings
+    while *at != null {
+        let r = *at
+        if !all && !@atomic_load(&r.done,acquire) { at = &r.next; continue }
+        let _ = thread_join(&r.thread)
+        *at = r.next
+        heap_free(r as *u8)
+        reading_count -= 1
+    }
+    // An Undo before the job that it undoes: newer ones are in front.
+    var to = &tasks
+    while *to != null {
+        let t = *to
+        let over = !t.started || work.phase_of(t.job) == work.Phase.Done
+        if !t.dropped || (!all && (!over || is_needed(t))) { to = &t.next; continue }
+        *to = t.next
+        work.close_job(t.job)
+        heap_free(t as *u8)
+        task_count -= 1
+    }
+}
+fn is_needed(t: *const Task) -> bool {
+    var u = tasks
+    while u != null { if u.of == t { return true }; u = u.next }
+    return false
+}

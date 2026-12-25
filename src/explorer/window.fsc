@@ -3,6 +3,7 @@
 import std.math
 import std.mem
 import explorer.about as about
+import explorer.admin as admin
 import shared.apps as apps
 import explorer.commands as commands
 import explorer.drives as drives
@@ -53,6 +54,8 @@ enum Id {
     Chooser = 220, ChooserHead, ChooserFind, ChooserList, Always, ChooserOpen, ChooserCancel,
     // Questions, timers, messages, descriptors.
     Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, WatchOne, WatchTwo,
+    // Administrator mode.
+    Mode, Leave, Admin, ModeTold,
     Undone = 1000,
 }
 const TABS = 32
@@ -71,6 +74,8 @@ struct Model {
     larp: i64, title: [400]u8,
     // Of the command line, or a tab that moved here.
     starts: [16]*u8, start_count: i64, guest: *Tab,
+    // Administrator mode: called is the helper, office the same once it answers.
+    called: *admin.Admin, office: *admin.Admin,
     // One row of a list is written here while it is drawn.
     cells: [4][400]u8,
 }
@@ -127,6 +132,7 @@ fn view(data: *void, w: *kit.Window) {
     if t == null { return }
     let p = active(m)
     var room = w.area
+    if m.office != null { mode_bar(w,&room) }
     if m.count > 1 { tab_row(m,w,&room) }
     tools(m,w,&room,t,p)
     side(m,w,&room,p)
@@ -146,6 +152,11 @@ fn view(data: *void, w: *kit.Window) {
         half(m,w,second,t.two,true,two.first.w == 0)
     }
     sheets.view(m,w)
+}
+fn mode_bar(w: *kit.Window, room: *Box) {
+    let buttons = [layouts.Button { id:Id.Leave,name:"Leave" }]
+    let b = layouts.Banner { id:Id.Mode,icon:icons.Icon.Shield,title:"Administrator mode",text:"You can change files of the system and of other users.",caution:true,buttons:buttons[..] }
+    layouts.banner(w,room,&b)
 }
 fn tab_row(m: *Model, w: *kit.Window, room: *Box) {
     let own = kit.many[layouts.Tab](w,m.count)
@@ -479,7 +490,9 @@ fn failed(m: *Model, w: *kit.Window, p: *pn.Pane, s: *layouts.Screen, buttons: *
             s.text = "It belongs to the system. Administrators can open it."
             if places.inside(&p.path,"/home") { s.text = "It belongs to somebody else. Administrators can open it." }
             buttons[0] = layouts.Button { id:Id.GoBack,name:"Go back" }
-            return 1
+            if m.office != null || !admin.is_installed() { return 1 }
+            buttons[1] = layouts.Button { id:Id.Admin,name:"Open as administrator",primary:true }
+            return 2
         }
         disk.NOT_THERE => {
             s.title = "This folder is not there any more"
@@ -856,7 +869,8 @@ fn typed(m: *Model, w: *kit.Window) {
     else if !places.typed(s.bytes[..s.len],&p.path,&m.home,&to) { m.lost = "This is not a path" }
     if m.lost == null {
         var i: disk.Info
-        let e = disk.look(disk.HERE,&to.text,true,&i)
+        var e = disk.look(disk.HERE,&to.text,true,&i)
+        if m.office != null { e = admin.look(m.office,&to.text,true,&i) }
         if s.len >= 6 && mem_cmp_bytes(&s.bytes,"trash:",6) == 0 { go(m,w,places.TRASH,null); return }
         if e == 0 || e == -disk.DENIED {
             var folder: names.Path
@@ -986,12 +1000,16 @@ fn fs_there(path: *const u8) -> bool { var i: disk.Info; return disk.look(disk.H
 fn stop(m: *Model) {
     tasks.close_all(&m.jobs)
     sheets.close(m)
+    let office = m.called
+    m.called = null
+    m.office = null
     for t in m.tabs[..m.count] {
         pn.close_pane(t.one)
         if t.two != null { pn.close_pane(t.two) }
         heap_free(t as *u8)
     }
     m.count = 0
+    admin.leave(office)
     if m.watcher != null { drives.close_watcher(m.watcher) }
     m.watcher = null
     views.leave(m.w)
@@ -1010,11 +1028,63 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         }
         pn.FOUND => { let p = pane_of(m,a.value); if p != null { pn.take_found(p) } }
         Id.Job => { commands.look(m,w) }
+        Id.ModeTold => { mode_told(m,w) }
         Id.Drives => { heard_drives(m,w) }
         Id.Measured => {}
         Id.Views => { views.settle() }
         _ => { kit.still(w) }
     }
+}
+// ---- Administrator mode ----
+
+fn told_mode(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.ModeTold }; let _ = kit.post_to(w,&q) }
+// The desktop asks for the password. Until then nothing is different.
+fn ask_mode(m: *Model, w: *kit.Window) {
+    if m.office != null { return }
+    if m.called != null { kit.notice(w,Id.Mode,"The question for your password is open already",null); return }
+    m.called = admin.start(told_mode,w as *void)
+    if m.called == null { kit.notice(w,Id.Mode,"Administrator mode could not start",null) }
+}
+fn mode_told(m: *Model, w: *kit.Window) {
+    let a = m.called
+    if a == null { return }
+    if admin.state_of(a) == admin.State.On { if m.office == null { m.office = a; share_mode(m,w) }; return }
+    if admin.state_of(a) != admin.State.Ended { return }
+    // 126 is a person who changed their mind.
+    let was_on = a.was_on
+    let code = a.code
+    commands.look(m,w)
+    end_mode(m,w)
+    if was_on { kit.notice(w,Id.Mode,"Administrator mode ended",null) }
+    else if code != 126 { kit.notice(w,Id.Mode,"Administrator mode was not allowed",null) }
+}
+fn leave_mode(m: *Model, w: *kit.Window) {
+    if tasks.has_far(&m.jobs) { kit.notice(w,Id.Mode,"Files are still being changed. Wait or cancel it first.",null); return }
+    end_mode(m,w)
+}
+fn end_mode(m: *Model, w: *kit.Window) {
+    let a = m.called
+    if a == null { return }
+    kit.close_notice(w)
+    tasks.forget_far(&m.jobs)
+    let shown = m.office != null
+    m.called = null
+    m.office = null
+    if shown { share_mode(m,w) }
+    admin.leave(a)
+}
+// Every folder is read again with the rights that count now.
+fn share_mode(m: *Model, w: *kit.Window) {
+    for t in m.tabs[..m.count] { again_as(m,w,t.one); if t.two != null { again_as(m,w,t.two) } }
+    focus(m,w)
+}
+fn again_as(m: *Model, w: *kit.Window, p: *pn.Pane) {
+    p.office = m.office
+    if p.show == pn.Show.Search { if p == active(m) { search(m,w) }; return }
+    if p.show == pn.Show.Trash { return }
+    pn.leave_reading(p)
+    pn.refresh(p)
+    waits(w,p)
 }
 fn after_reading(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if !p.rename { return }
@@ -1258,6 +1328,8 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Mixed => { p.mixed = !p.mixed; remember(p); pn.arrange(p) }
         Id.Sort => { let r = kit.Action { row:a.row }; if p.show == pn.Show.Folder { sort(m,p,&r) } }
         Id.Keys => { show_keys(w) }
+        Id.Admin => { ask_mode(m,w) }
+        Id.Leave => { leave_mode(m,w) }
         _ => { commands.press(m,w,p,a) }
     }
 }
@@ -1325,10 +1397,13 @@ fn no_new(p: *const pn.Pane) -> *const u8 {
 fn window_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     var undo = item(Id.Undo,icons.Icon.Undo,"Undo","Ctrl+Z")
     if m.jobs.done_count == 0 { undo.reason = "There is nothing to undo" } else { undo.name = tasks.undo_name(m.jobs.done[m.jobs.done_count-1].kind) }
+    var mode = item(Id.Admin,icons.Icon.Shield,"Administrator mode…",null)
+    if m.office != null { mode = item(Id.Leave,icons.Icon.Shield,"Leave administrator mode",null) }
+    else if !admin.is_installed() { mode.reason = "It is not installed" }
     let t = current(m)
     let rows = [item(Id.NewTab,icons.Icon.Plus,"New tab","Ctrl+T"),item(Id.NewWindow,icons.Icon.Windows,"New window","Ctrl+N"),new_folder(p),undo,line(1),
         check(Id.Split,icons.Icon.Tile,"Split view","F3",t.two != null),check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),
-        sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),item(Id.Keys,icons.Icon.Info,"Keyboard shortcuts",null)]
+        sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),mode,item(Id.Keys,icons.Icon.Info,"Keyboard shortcuts",null)]
     layouts.open_menu(w,Id.More,rows[..])
     var by: [6]menus.MenuItem
     sort_items(p,&by)
@@ -1438,6 +1513,7 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     rows[n+4] = item(Id.Rename,icons.Icon.Edit,"Rename…","F2")
     if !only { rows[n+4].reason = "Select only one" }
     rows[n+5] = item(Id.Trash,icons.Icon.Trash,"Move to trash","Delete")
+    if m.office != null { rows[n+5].name = "Delete for good…"; rows[n+5].shortcut = "Delete"; rows[n+5].danger = true }
     rows[n+6] = line(2)
     rows[n+7] = item(Id.Properties,icons.Icon.Info,"Properties","Alt+Enter")
     if !p.may_write && p.show == pn.Show.Folder {

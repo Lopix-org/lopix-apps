@@ -35,6 +35,9 @@ struct Step { next: *Step, did: Did, from: *const u8, to: *const u8, dev: u64, i
 struct Problem { next: *Problem, path: *const u8, error: i64 }
 
 type Tell = fn(*void)
+// For a Job that works in the helper of administrator mode, see explorer.admin.
+enum Order { Start, Answer, Pause, Stop, Drop }
+type Far = fn(*Job, Order) -> bool
 struct Job {
     // Set before start_job. Items and target are whole paths; for Restore
     // and Forget items are notes. Name is for Rename, Folder and File. Of is the job to undo.
@@ -44,6 +47,8 @@ struct Job {
     lock: Mutex, turn: CondVar, thread: Thread, seen: Seen, answer: Answer, same: bool, stop: bool,
     // Of the thread, for others after Done.
     keep: Bag, steps: *Step, problems: *Problem, told: i64,
+    // Null when it works here. Back: its steps can be undone there.
+    far: Far, office: *void, id: i64, back: bool,
 }
 // Never copy or move a Job after it started.
 fn new_job(work: Work) -> *Job {
@@ -57,6 +62,7 @@ fn set_target(j: *Job, folder: *const u8) -> bool { j.target = bag_text(&j.keep,
 fn set_name(j: *Job, name: *const u8) -> bool { j.name = bag_text(&j.keep,name[..str_len(name)]); return j.name != null }
 fn start_job(j: *Job) -> bool {
     j.seen.phase = Phase.Counting
+    if j.office != null { if j.far(j,Order.Start) { return true }; j.seen.phase = Phase.Ready; return false }
     j.thread = thread_spawn(work_through,j)
     if !thread_valid(j.thread) { j.seen.phase = Phase.Ready; return false }
     return true
@@ -78,9 +84,11 @@ fn phase_of(j: *Job) -> Phase {
 // All means the same for every question of this kind.
 fn answer(j: *Job, a: Answer, all: bool) {
     mutex_lock(&j.lock)
-    if j.seen.phase == Phase.Asking && j.answer == Answer.None { j.answer = a; j.same = all }
+    let first = j.seen.phase == Phase.Asking && j.answer == Answer.None
+    if first { j.answer = a; j.same = all }
     cond_notify_all(&j.turn)
     mutex_unlock(&j.lock)
+    if first && j.office != null { let _ = j.far(j,Order.Answer) }
 }
 // What is complete stays, what is not goes away. Undo is still possible.
 fn stop(j: *Job) {
@@ -88,23 +96,27 @@ fn stop(j: *Job) {
     j.stop = true
     cond_notify_all(&j.turn)
     mutex_unlock(&j.lock)
+    if j.office != null { let _ = j.far(j,Order.Stop) }
 }
 fn pause(j: *Job, on: bool) {
     mutex_lock(&j.lock)
     j.seen.paused = on
     cond_notify_all(&j.turn)
     mutex_unlock(&j.lock)
+    if j.office != null { let _ = j.far(j,Order.Pause) }
 }
 // Waits for the end. For a window only after Done, or after stop.
 fn close_job(j: *Job) { end_job(j); heap_free(j as *u8) }
 // The same for a Job that is part of something else. It is ready for another work.
 fn end_job(j: *Job) {
+    if j.office != null { let _ = j.far(j,Order.Drop) }
     if thread_valid(j.thread) { let _ = thread_join(&j.thread) }
     bag_close(&j.items)
     bag_close(&j.keep)
     mem_set_bytes(j as *u8,0,sizeof(Job))
 }
 fn can_undo(j: *const Job) -> bool {
+    if j.office != null { return j.back }
     var s = j.steps
     while s != null { if !s.back { return true }; s = s.next }
     return false

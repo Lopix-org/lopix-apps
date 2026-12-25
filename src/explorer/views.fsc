@@ -10,6 +10,7 @@ import explorer.painter as painter
 import explorer.window as window
 import lopix.app.kit as kit
 import lopix.draw.canvas
+import shared.children as children
 import shared.names as names
 
 extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
@@ -239,7 +240,7 @@ fn start_child(h: *Helper) -> *Process {
     if self == null { self = "/proc/self/exe" }
     let words = [self,painter.OPTION as *const u8]
     let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
-    let c = proc_spawn(words[..],&how)
+    let c = children.spawn(words[..],&how)
     if c == null { return null }
     mutex_lock(&h.m.lock)
     h.pid = proc_pid(c)
@@ -253,7 +254,7 @@ fn end_child(h: *Helper, c: *Process) {
     mutex_unlock(&h.m.lock)
     let _ = proc_kill(c)
     var s: ProcStatus
-    let _ = proc_wait(c,&s)
+    children.wait(c,&s)
 }
 struct Poll { fd: i32, events: i16, back: i16 }
 fn read_in_time(fd: i64, out: *u8, n: i64, until: i64) -> bool {

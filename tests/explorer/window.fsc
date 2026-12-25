@@ -4,6 +4,7 @@ import std.fs
 import std.io
 import std.mem
 import std.os
+import explorer.admin as admin
 import explorer.drives as drives
 import explorer.pane as pn
 import explorer.painter as painter
@@ -17,6 +18,7 @@ import explorer.home as home
 import explorer.world as world
 import help.check as t
 import lopix.app.kit as kit
+import lopix.app.layouts as layouts
 import lopix.app.rounds as rounds
 import lopix.app.trial as trial
 import lopix.config.values as values
@@ -61,6 +63,7 @@ fn asked(id: i64) {
     let end = soon()
     while !kit.panel_open(w,id) { if late(end,"a panel comes") { return }; turn() }
 }
+fn sure() { t.check(trial.question(w) != null,"a question") }
 fn row_of(name: *const u8) -> i64 {
     let p = window.active(m)
     for i in 0..p.l.row_count { if str_equal(window.name_of(p as *void,i),name) { return i+1 } }
@@ -261,7 +264,6 @@ fn the_trash() {
     window.go(m,w,"/tmp/w/private",null)
     let end = soon()
     while window.active(m).state == pn.State.Reading { if late(end,"private") { break }; turn() }
-    picture("explorer-denied")
 }
 // Helpers that die, as a broken picture may do to them, take nothing with them.
 fn helpers_die() {
@@ -310,6 +312,105 @@ fn full_drive() {
     trial.key(w,'z',CTRL); done()
     t.check(!world.there("/small/Photos 2026/Harbour.jpg"),"and back")
     m.drives[1] = was
+}
+// A folder that only administrators may open, with the pretended pkexec of the sandbox.
+const ETC = "/tmp/w/etc"
+fn mode_is(on: bool) -> bool {
+    let end = soon()
+    while (m.office != null) != on { if late(end,"administrator mode") { return false }; turn() }
+    read()
+    return true
+}
+fn there(path: *const u8) -> bool { world.chmod(ETC,0x1c0); let ok = world.there(path); world.chmod(ETC,0); return ok }
+fn administrator() {
+    let p = window.active(m)
+    world.folder("/tmp/w/etc/lopix"); world.folder("/tmp/w/etc/ssh")
+    for name in ["fstab","hosts","hosts.old","locale.conf","makepkg.conf","pacman.conf","profile"] { let one = home.sized(ETC,name,900); home.on(&one.text,14,11) }
+    world.file("/tmp/w/mine.txt","mine")
+    world.chmod(ETC,0)
+    window.go(m,w,"/tmp/w",null); read()
+    window.go(m,w,ETC,null)
+    let end = soon()
+    while p.state == pn.State.Reading { if late(end,"denied") { return }; turn() }
+    t.check(p.state == pn.State.Failed && p.error == disk.DENIED,"it is shut")
+    press(window.Id.Admin)
+    t.check(m.called == null,"without the helper there is no such mode")
+    trial.key(w,0xff1b,0)
+    admin.asker = "/suite/tests/explorer/pkexec"
+    let where_ = "/suite/src/explorer_admin/main"
+    mem_copy_bytes(&admin.helper,where_,str_len(where_)+1)
+    // No is no, without a word.
+    kit.close_notice(w)
+    world.file("/tmp/answer","no")
+    kit.refresh(w); trial.settle(w)
+    picture("explorer-denied")
+    t.check(trial.click(w,window.Id.Admin,1),"Open as administrator")
+    let more = soon()
+    while m.called != null { if late(more,"no") { return }; turn() }
+    t.check(m.office == null && p.state == pn.State.Failed,"still shut")
+    let _ = fs_unlink("/tmp/answer")
+    trial.click(w,window.Id.Admin,1)
+    if !mode_is(true) { return }
+    at(ETC)
+    t.check(p.l.row_count == 9 && p.may_write,"the folder is open")
+    press(window.Id.AsList)
+    only("hosts")
+    picture("explorer-admin")
+    // The delete key asks, and Cancel has the focus.
+    only("hosts.old")
+    trial.key(w,0xffff,0); sure()
+    picture("explorer-admin-delete")
+    trial.key(w,0xff0d,0)
+    t.check(there("/tmp/w/etc/hosts.old"),"Cancel deletes nothing")
+    trial.key(w,0xffff,0); sure()
+    t.check(trial.answer(w,1),"Delete"); done()
+    t.check(!there("/tmp/w/etc/hosts.old") && row_of("hosts.old") == 0,"deleted")
+    // Copy a file of the person into it, rename, undo.
+    window.go(m,w,"/tmp/w",null); read()
+    only("mine.txt"); trial.key(w,'c',CTRL)
+    window.go(m,w,ETC,null); read()
+    trial.key(w,'v',CTRL); done()
+    t.check(there("/tmp/w/etc/mine.txt") && row_of("mine.txt") > 0,"copied into it")
+    trial.key(w,'z',CTRL); done()
+    t.check(!there("/tmp/w/etc/mine.txt"),"and undone")
+    press(window.Id.NewFolder); done()
+    t.check(there("/tmp/w/etc/New folder"),"a new folder")
+    trial.key(w,0xff1b,0)
+    // A search and Properties look with the same eyes.
+    press(window.Id.Search)
+    let q = "pacman"
+    layouts.put_text(&m.query,q); window.search(m,w)
+    let found = soon()
+    while p.finding { if late(found,"the search ends") { return }; turn() }
+    t.check(p.l.row_count == 1,"found")
+    window.end_search(m,w); read()
+    only("lopix"); trial.key(w,0xff0d,COMMAND_ALT); asked(window.Id.Sheet)
+    t.check(m.sheet.info.kind == disk.Kind.Folder,"properties")
+    trial.key(w,0xff1b,0)
+    // The trash of the person is still theirs.
+    window.go(m,w,places.TRASH,null); read()
+    t.check(p.state == pn.State.Ready,"the trash")
+    window.go(m,w,ETC,null); read()
+    trial.click(w,window.Id.Leave,1)
+    t.check(m.office == null && m.called == null && m.jobs.done_count >= 0 && !tasks.has_far(&m.jobs),"left")
+    let shut = soon()
+    while p.state != pn.State.Failed { if late(shut,"shut again") { return }; turn() }
+    // A helper that dies ends the mode, and says so.
+    trial.click(w,window.Id.Admin,1)
+    if !mode_is(true) { return }
+    @syscall(62,admin.pid_of(m.called),9)
+    if !mode_is_off() { return }
+    t.check(p.state == pn.State.Failed,"and shut again")
+    // The window closes with the mode on.
+    trial.click(w,window.Id.Admin,1)
+    let _ = mode_is(true)
+    press(window.Id.AsTiles)
+    window.go(m,w,DOCS,null); read()
+}
+fn mode_is_off() -> bool {
+    let end = soon()
+    while m.office != null || window.active(m).state == pn.State.Reading || window.active(m).reading != null { if late(end,"the mode ends") { return false }; turn() }
+    return true
 }
 // What takes long or needs a drive, with the state set by hand.
 fn moments() {
@@ -386,7 +487,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
     full_drive()
     helpers_die()
     if out != null { moments() }
+    administrator()
     trial.close(w)
     window.sweep()
+    let end = soon()
+    while @atomic_load(&admin.living,acquire) != 0 { if late(end,"the helper ends with the window") { break }; os_sleep_ms(1) }
     return t.result()
 }

@@ -235,6 +235,8 @@ fn reason(error: i64) -> *const u8 {
         disk.MOUNTED => { return "Another drive is in this folder" }
         disk.BAD_TRASH => { return "The trash does not say where it was" }
         disk.NO_MEMORY => { return "There is not enough memory" }
+        disk.LOOP => { return "A link is in its path. Open the real folder first" }
+        disk.ENDED => { return "Administrator mode ended before it was complete" }
         27 => { return "The file is too large for this drive" }
         5 => { return "The drive could not be read or written" }
         16,26 => { return "Another program is using it" }

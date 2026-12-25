@@ -6,6 +6,7 @@ import std.os
 import std.sync
 import lopix.app.kit as kit
 import lopix.ui.long_rows
+import explorer.admin as admin
 import explorer.listing as listing
 import explorer.places as places
 import explorer.search as search
@@ -26,7 +27,7 @@ const FOUND = 901
 struct Reading {
     lock: Mutex, thread: Thread, stop: bool, left: bool, done: bool,
     trash: bool, path: [4096]u8, l: listing.Listing, w: *kit.Window, number: i64,
-    free: i64, dev: u64, may_write: bool, began: i64, took: i64,
+    free: i64, dev: u64, may_write: bool, began: i64, took: i64, office: *admin.Admin,
 }
 const WAYS = 60
 // A place in the history, with the file that had the cursor.
@@ -45,6 +46,8 @@ struct Pane {
     // Of the selected rows.
     chosen: i64, chosen_bytes: i64, chosen_files: i64,
     offset: i64,
+    // In administrator mode, else null. It belongs to the window.
+    office: *admin.Admin,
 }
 var last_number: i64
 fn new_pane(w: *kit.Window, watch_id: i64) -> *Pane {
@@ -70,7 +73,7 @@ fn close_pane(p: *Pane) {
     forget_ways(&p.on,&p.on_count)
     heap_free(p as *u8)
 }
-fn like(p: *Pane, q: *const Pane) { p.tiles = q.tiles; p.order = q.order; p.down = q.down; p.hidden = q.hidden; p.mixed = q.mixed; p.zoom = q.zoom }
+fn like(p: *Pane, q: *const Pane) { p.tiles = q.tiles; p.order = q.order; p.down = q.down; p.hidden = q.hidden; p.mixed = q.mixed; p.zoom = q.zoom; p.office = q.office }
 
 // ---- The way back ----
 
@@ -168,16 +171,35 @@ fn read(p: *Pane) {
         r.trash = p.show == Show.Trash
         mem_copy_bytes(&r.path,&p.path,4096)
         r.began = kit.now()
+        if !r.trash { r.office = admin.hold(p.office) }
         r.thread = thread_spawn(read_through,r)
         if thread_valid(r.thread) { p.reading = r; return }
+        admin.release(r.office)
         heap_free(r as *u8)
     }
     p.state = State.Failed
     p.error = disk.NO_MEMORY
 }
+fn listed(data: *void, i: *const admin.Item) -> bool {
+    let l = data as *listing.Listing
+    let name = i.name[..str_len(i.name)]
+    return listing.add_far(l,name,name,i)
+}
+fn read_far(r: *Reading) {
+    var f: admin.Facts
+    admin.each(r.office,&r.path,listed,&r.l as *void,&r.stop,&f)
+    admin.release(r.office)
+    if r.l.error == 0 { r.l.error = f.error }
+    r.free = f.free
+    r.dev = f.dev
+    r.may_write = f.may_write
+    // From here on without links, as the helper follows none when it works.
+    if f.real[0] != 0 { mem_copy_bytes(&r.path,&f.real,4096) }
+}
 fn read_through(r: *Reading) {
     r.free = -1
     if r.trash { listing.read_trash(&r.l) }
+    else if r.office != null { read_far(r) }
     else {
         listing.read_folder(&r.l,&r.path,&r.stop)
         let fd = disk.open_folder(disk.HERE,&r.path,true)
@@ -232,6 +254,7 @@ fn take(p: *Pane) -> bool {
     p.free = r.free
     p.dev = r.dev
     p.may_write = r.may_write || r.trash
+    if r.office != null { mem_copy_bytes(&p.path,&r.path,4096) }
     var new = r.l
     heap_free(r as *u8)
     let failed = new.error != 0 && new.count == 0
@@ -376,7 +399,7 @@ fn search_now(p: *Pane, home: *const u8, word: []const u8) {
     p.query[0] = 0
     txt.add_bytes(&q,word)
     if word.len == 0 || p.top[0] == 0 { return }
-    p.find = search.start_search(&p.top,&p.query,p.hidden,found,p as *void)
+    p.find = search.start_search(p.office,&p.top,&p.query,p.hidden,found,p as *void)
     p.finding = p.find != null
 }
 fn end_search(p: *Pane) {

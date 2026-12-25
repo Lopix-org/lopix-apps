@@ -20,6 +20,9 @@ $(QUICK_TESTS:%=quick-run/%): quick-run/%: $(BUILD)/tests/%
 	@$(ISOLATE) $(DRIVES) --chdir /tmp/home --ro-bind $(abspath tests) /tests /usr/bin/timeout $(PATIENCE) /suite/tests/$*
 	@echo "PASS $*"
 
+# They start the helper of administrator mode, with a pretended pkexec.
+$(BUILD)/tests/explorer/admin $(BUILD)/tests/explorer/window: | $(BUILD)/tests/explorer/pkexec $(BUILD)/src/explorer_admin/main
+
 # Many more jobs by chance than in quick, eight at a time.
 MANY := 1 2 3 4 5 6 7 8
 .PHONY: chances $(MANY:%=chances/%)

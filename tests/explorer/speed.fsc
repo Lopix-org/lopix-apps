@@ -95,7 +95,7 @@ fn main() -> i64 {
     window_of(true)
     window_of(false)
     start()
-    let s = search.start_search("/work","harbour.c",false,quiet,null)
+    let s = search.start_search(null,"/work","harbour.c",false,quiet,null)
     if s == null { return 1 }
     while search.take_found(s,&l) { os_sleep_ms(1) }
     tell("look for a name in all of them")

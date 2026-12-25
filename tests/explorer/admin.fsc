@@ -1,0 +1,306 @@
+// Administrator mode without a window: the real helper, started by a pretended pkexec
+// (tests/explorer/pkexec.fsc), in folders of the sandbox.
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import explorer.admin as admin
+import explorer.wire as wire
+import explorer.work as work
+import explorer.world as world
+import help.check as t
+import shared.children as children
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+const SHUT = "/tmp/w/shut"
+var a: *admin.Admin
+var news: i64
+fn told(data: *void) { @atomic_store(&news,1,relaxed) }
+fn until(want: admin.State) -> bool {
+    let end = os_clock_ns()+5000000000
+    while admin.state_of(a) != want { if os_clock_ns() > end { t.check(false,"another state"); return false }; os_sleep_ms(1) }
+    return true
+}
+fn begin() -> bool {
+    a = admin.start(told,&news as *void)
+    if a == null { t.check(false,"it starts"); return false }
+    return until(admin.State.On)
+}
+fn far(kind: work.Work, item: *const u8, target: *const u8) -> *work.Job { let j = world.job(kind,item,target); admin.adopt(a,j); return j }
+fn go(kind: work.Work, item: *const u8, target: *const u8) -> *work.Job { return world.finish(far(kind,item,target)) }
+fn good(j: *work.Job, name: *const u8) {
+    if j.seen.problems > 0 { io_eprint("  "); io_eprint(j.problems.path); io_eprint(" "); world.number(j.problems.error) }
+    t.check(j.seen.problems == 0 && !j.seen.stopped,name)
+}
+fn back(j: *work.Job, name: *const u8) {
+    let u = world.spare()
+    u.work = work.Work.Undo
+    u.of = j
+    admin.adopt(a,u)
+    t.check(work.can_undo(j),name)
+    good(world.finish(u),name)
+    t.check(!work.can_undo(j),name)
+    work.end_job(u)
+}
+struct Sum { files: i64, folders: i64, bytes: i64 }
+fn add(data: *void, i: *const admin.Item) -> bool { let s = data as *Sum; if i.folder { s.folders += 1 } else { s.files += 1; s.bytes += i.info.size }; return true }
+fn count_in(path: *const u8, f: *admin.Facts) -> Sum { var s: Sum; var stop: bool; admin.each(a,path,add,&s as *void,&stop,f); return s }
+// What the person may not see, but the helper: opens it for a look.
+fn seen(path: *const u8, text: *const u8) -> bool { world.chmod(SHUT,0x1c0); let ok = world.has(path,text); world.chmod(SHUT,0); return ok }
+fn is_there(path: *const u8) -> bool { world.chmod(SHUT,0x1c0); let ok = world.there(path); world.chmod(SHUT,0); return ok }
+
+fn reading() {
+    var f: admin.Facts
+    var s = count_in(SHUT,&f)
+    t.check(f.error == 0 && s.files == 2 && s.folders == 1 && s.bytes == 9 && f.may_write && f.free > 0,"a folder without rights")
+    t.same((&f.real)[..str_len(&f.real)],SHUT,"its real path")
+    s = count_in("/tmp/w/way",&f)
+    t.same((&f.real)[..str_len(&f.real)],SHUT,"a link is looked through, and told")
+    s = count_in("/tmp/w/none",&f)
+    t.check(f.error == disk.NOT_THERE,"a folder that is not there")
+    var i: disk.Info
+    t.check(admin.look(a,"/tmp/w/shut/hosts",false,&i) == 0 && i.size == 5,"one file")
+    t.check(admin.look(a,"/tmp/w/shut/no",false,&i) == -disk.NOT_THERE,"no file")
+    world.folder("/tmp/w/many")
+    for k in 0..3000 {
+        var b: [64]u8
+        var p = txt.Text { at:&b,room:64 }
+        txt.add(&p,"/tmp/w/many/a file with a longer name "); txt.add_number(&p,k)
+        world.file(&b,"x")
+    }
+    s = count_in("/tmp/w/many",&f)
+    t.check(s.files == 3000,"many files")
+}
+fn working() {
+    var j = go(work.Work.Copy,"/tmp/w/mine",SHUT)
+    good(j,"copy into it")
+    t.check(seen("/tmp/w/shut/mine","mine") && j.steps != null && j.steps.did == work.Did.Made,"it is there")
+    back(j,"copy undone")
+    t.check(!is_there("/tmp/w/shut/mine"),"it is gone again")
+    work.end_job(j)
+    // A name that is taken: the question comes over, and nothing is lost.
+    world.reply(work.Answer.Replace)
+    j = go(work.Work.Copy,"/tmp/w/new/hosts",SHUT)
+    good(j,"replace")
+    t.check(world.asked == 1 && world.last.ask == work.Ask.Exists && world.last.there.size == 5,"the question")
+    t.check(seen("/tmp/w/shut/hosts","new hosts"),"replaced")
+    t.check(world.there("/tmp/root/.local/share/Trash/files/hosts"),"the old one is in the trash of the administrator")
+    back(j,"replace undone")
+    t.check(seen("/tmp/w/shut/hosts","hosts"),"the old one is back")
+    work.end_job(j)
+    j = far(work.Work.Rename,"/tmp/w/shut/hosts",null)
+    work.set_name(j,"hosts.old")
+    good(world.finish(j),"rename")
+    t.check(is_there("/tmp/w/shut/hosts.old"),"renamed")
+    back(j,"rename undone")
+    work.end_job(j)
+    j = far(work.Work.Folder,null,SHUT)
+    work.set_name(j,"new one")
+    good(world.finish(j),"new folder")
+    t.check(is_there("/tmp/w/shut/new one"),"made")
+    work.end_job(j)
+    j = go(work.Work.Delete,"/tmp/w/shut/ssh",null)
+    good(j,"delete")
+    t.check(!is_there("/tmp/w/shut/ssh") && !work.can_undo(j),"deleted for good")
+    work.end_job(j)
+    // A program that runs as its owner must not become one that runs as root.
+    world.file("/tmp/w/tool","#!"); world.chmod("/tmp/w/tool",0x9ed)
+    j = go(work.Work.Copy,"/tmp/w/tool","/tmp/w/new")
+    good(j,"copy a program")
+    var i: disk.Info
+    disk.look(disk.HERE,"/tmp/w/new/tool",false,&i)
+    t.check((i.mode & 0xe00) == 0 && (i.mode & 0x1ff) == 0x1ed,"without the right of its owner")
+    work.end_job(j)
+}
+// Somebody swaps a folder for a link that leads elsewhere.
+fn links() {
+    for q in [["/tmp/w/way/hosts",null as *const u8],["/tmp/w/new/to victim/precious",null as *const u8]] {
+        world.reply(work.Answer.Skip)
+        let j = go(work.Work.Delete,q[0],q[1])
+        t.check(j.seen.problems == 1 && j.problems.error == disk.LOOP && world.last.error == disk.LOOP,"never through a link")
+        work.end_job(j)
+    }
+    let j = go(work.Work.Copy,"/tmp/w/mine","/tmp/w/new/to victim")
+    t.check(j.seen.problems == 1 && !world.there("/tmp/w/victim/mine"),"nor into one")
+    work.end_job(j)
+    // The link itself goes, not what it leads to.
+    let k = go(work.Work.Delete,"/tmp/w/new/to victim",null)
+    good(k,"the link itself")
+    work.end_job(k)
+    t.check(world.has("/tmp/w/victim/precious","precious") && is_there("/tmp/w/shut/hosts"),"nothing behind links was touched")
+}
+// Paused somewhere in the middle, however fast the drive is.
+fn half_way(j: *work.Job) {
+    let end = os_clock_ns()+5000000000
+    var s: work.Seen
+    t.check(work.start_job(j),"starts")
+    loop {
+        work.pause(j,true)
+        os_sleep_ms(15)
+        work.look_at(j,&s)
+        if s.files > 0 && s.phase == work.Phase.Working { return }
+        if s.phase == work.Phase.Done || os_clock_ns() > end { t.check(false,"it moves"); return }
+        work.pause(j,false)
+        os_sleep_ms(1)
+    }
+}
+fn ends(j: *work.Job) {
+    let end = os_clock_ns()+5000000000
+    while work.phase_of(j) != work.Phase.Done { if os_clock_ns() > end { t.check(false,"it ends"); os_exit(1) }; os_sleep_ms(1) }
+}
+fn stopping() {
+    var j = far(work.Work.Copy,"/tmp/w/many","/other")
+    half_way(j)
+    var s: work.Seen
+    work.look_at(j,&s)
+    let was = s.files
+    os_sleep_ms(50)
+    work.look_at(j,&s)
+    t.check(s.files == was && s.phase == work.Phase.Working,"pause")
+    work.stop(j)
+    ends(j)
+    t.check(j.seen.stopped && !world.there("/other/many") && world.rest("/other") == 0,"stop leaves nothing half")
+    work.end_job(j)
+    // The window closes while it works.
+    j = far(work.Work.Copy,"/tmp/w/many","/other")
+    half_way(j)
+    work.stop(j)
+    work.end_job(j)
+    let pid = admin.pid_of(a)
+    admin.leave(a)
+    let end = os_clock_ns()+5000000000
+    while @syscall(62,pid,0) == 0 { if os_clock_ns() > end { t.check(false,"the helper ends with the window"); return }; os_sleep_ms(2) }
+    t.check(!world.there("/other/many") && world.rest("/other") == 0,"and leaves nothing half")
+}
+fn dying() {
+    if !begin() { return }
+    let j = far(work.Work.Copy,"/tmp/w/many","/other")
+    half_way(j)
+    @syscall(62,admin.pid_of(a),9)
+    ends(j)
+    t.check(j.seen.problems == 1 && j.problems.error == disk.ENDED && !work.can_undo(j),"a helper that died is told")
+    until(admin.State.Ended)
+    work.end_job(j)
+    var f: admin.Facts
+    count_in(SHUT,&f)
+    t.check(f.error == disk.ENDED,"then no folder is read")
+    let k = far(work.Work.Delete,"/tmp/w/mine",null)
+    t.check(!work.start_job(k),"and no job starts")
+    work.end_job(k)
+    admin.leave(a)
+    t.check(world.there("/tmp/w/mine") && world.there("/tmp/w/many"),"the files are there")
+    world.wipe("/other")
+}
+fn refused() {
+    world.file("/tmp/answer","no")
+    a = admin.start(told,&news as *void)
+    if a == null { t.check(false,"it asks"); return }
+    until(admin.State.Ended)
+    t.check(a.code == 126 && !a.was_on,"no is no")
+    admin.leave(a)
+    world.file("/tmp/answer","wait")
+    a = admin.start(told,&news as *void)
+    if a == null { t.check(false,"it asks"); return }
+    os_sleep_ms(30)
+    let pid = admin.pid_of(a)
+    t.check(admin.state_of(a) == admin.State.Asking,"it waits")
+    admin.leave(a)
+    let end = os_clock_ns()+3000000000
+    while @syscall(62,pid,0) == 0 { if os_clock_ns() > end { t.check(false,"the open prompt goes with the window"); break }; os_sleep_ms(2) }
+    let _ = fs_unlink("/tmp/answer")
+}
+
+// ---- Somebody else talks to the helper ----
+
+// Sends it and says whether the helper hung up. Null for how: only these bytes.
+fn hung_up(o: *wire.Out, raw: []const u8) -> bool {
+    var pair: [2]i32
+    if @syscall(53,1,0x80001,0,&pair) < 0 { return false }
+    let words = [admin.asker,"--disable-internal-agent",&admin.helper as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdout_mode:PROC_STDIO_FD,stderr_mode:PROC_STDIO_NULL,stdin_fd:pair[1] as i64,stdout_fd:pair[1] as i64 }
+    let p = children.spawn(words[..],&how)
+    disk.shut(pair[1] as i64)
+    let fd = pair[0] as i64
+    let hello = wire.next_frame(fd)
+    t.check(hello != null && hello.kind == wire.HELLO,"hello")
+    if hello != null { heap_free(hello as *u8) }
+    if o != null { wire.send(fd,o) } else { @syscall(44,fd,raw.ptr,raw.len,0x4000,0,0) }
+    // It has to hang up although this side stays open.
+    hears(fd)
+    var gone = false
+    loop {
+        var one: [4096]u8
+        let k = @syscall(45,fd,&one,4096,0x40,0,0)
+        if k == -11 { break }
+        if k <= 0 { gone = true; break }
+    }
+    disk.shut(fd)
+    if p != null { var s: ProcStatus; children.wait(p,&s) }
+    return gone
+}
+struct Poll { fd: i32, events: i16, back: i16 }
+fn hears(fd: i64) { var one = Poll { fd:fd as i32,events:1 }; @syscall(7,&one,1,2000) }
+fn job_frame(o: *wire.Out, kind: i64, of: i64, target: *const u8, name: *const u8) {
+    wire.begin(o,wire.JOB,1); wire.put_byte(o,kind); wire.put_number(o,of); wire.put_text(o,target); wire.put_text(o,name)
+}
+fn strangers() {
+    var o: wire.Out
+    wire.begin(&o,99,1); t.check(hung_up(&o,""[..]),"a kind that is not there")
+    for path in ["tmp/w","/tmp/../etc","/tmp//w","/tmp/w/.","/tmp/w/",""] {
+        wire.begin(&o,wire.READ,1); wire.put_text(&o,path); t.check(hung_up(&o,""[..]),path)
+        job_frame(&o,0,0,path,""); t.check(hung_up(&o,""[..]),"a target that is no whole path")
+    }
+    job_frame(&o,7,0,"/tmp/w",""); t.check(hung_up(&o,""[..]),"a work that is not there")
+    job_frame(&o,6,5,"",""); t.check(hung_up(&o,""[..]),"undo of nothing")
+    job_frame(&o,3,0,"","a/b"); t.check(hung_up(&o,""[..]),"a name with a slash")
+    job_frame(&o,3,0,"",".."); t.check(hung_up(&o,""[..]),"a name that leads up")
+    wire.begin(&o,wire.START,8); t.check(hung_up(&o,""[..]),"start of nothing")
+    wire.begin(&o,wire.READ,1); wire.put_number(&o,1 << 62); t.check(hung_up(&o,""[..]),"a text longer than its frame")
+    wire.begin(&o,wire.READ,1); wire.put_number(&o,-5); t.check(hung_up(&o,""[..]),"a text shorter than nothing")
+    wire.begin(&o,wire.READ,1); wire.put_number(&o,6); wire.put(&o,"/tm\0/w",7); t.check(hung_up(&o,""[..]),"a zero in a path")
+    let huge = [255u8,255,255,255,1,1]
+    t.check(hung_up(null,huge[..]),"a frame larger than the limit")
+    let small = [3u8,0,0,0,1,1,1]
+    t.check(hung_up(null,small[..]),"a frame smaller than its head")
+    // The items of a job that deletes: not the whole system.
+    wire.close_out(&o)
+}
+fn whole_system() {
+    if !begin() { return }
+    let j = far(work.Work.Delete,"/",null)
+    t.check(work.start_job(j),"starts")
+    ends(j)
+    t.check(j.seen.problems == 1 && world.there("/tmp/w/mine"),"never the whole system")
+    work.end_job(j)
+    admin.leave(a)
+}
+// After leave the listener waits for its helper, then everything is freed.
+fn listeners() {
+    let end = os_clock_ns()+5000000000
+    while @atomic_load(&admin.living,acquire) != 0 { if os_clock_ns() > end { t.check(false,"every listener ends"); return }; os_sleep_ms(1) }
+}
+fn main() -> i64 {
+    world.fresh()
+    admin.asker = "/suite/tests/explorer/pkexec"
+    t.check(!admin.is_installed(),"not installed")
+    let where_ = "/suite/src/explorer_admin/main"
+    mem_copy_bytes(&admin.helper,where_,str_len(where_)+1)
+    t.check(admin.is_installed(),"installed")
+    world.folder("/tmp/w/shut/ssh"); world.folder("/tmp/w/new"); world.folder("/tmp/w/victim")
+    world.file("/tmp/w/shut/hosts","hosts"); world.file("/tmp/w/shut/name","name"); world.file("/tmp/w/mine","mine")
+    world.file("/tmp/w/new/hosts","new hosts"); world.file("/tmp/w/victim/precious","precious")
+    world.symlink(SHUT,"/tmp/w/way"); world.symlink("/tmp/w/victim","/tmp/w/new/to victim")
+    world.chmod(SHUT,0)
+    if begin() { reading(); working(); links(); stopping() }
+    dying()
+    refused()
+    strangers()
+    whole_system()
+    world.chmod(SHUT,0x1c0)
+    listeners()
+    return t.result()
+}

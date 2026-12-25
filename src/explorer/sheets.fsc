@@ -3,6 +3,7 @@
 import std.math
 import std.mem
 import shared.apps as apps
+import explorer.admin as admin
 import explorer.drives as drives
 import explorer.listing as listing
 import explorer.measure as measure
@@ -337,7 +338,7 @@ fn begin_properties(m: *window.Model, w: *kit.Window, paths: []const *const u8, 
     s.look = looks.Look { thing:pictures.Thing.Document }
     s.what = words.What.File
 }
-fn look_into(s: *Sheets, path: *const u8) {
+fn look_into(office: *admin.Admin, s: *Sheets, path: *const u8) {
     var folder: names.Path
     var name: [256]u8
     if names.split(path[..str_len(path)],&folder,&name) { places.keep(s.folder[..],&folder.text) }
@@ -345,8 +346,14 @@ fn look_into(s: *Sheets, path: *const u8) {
     words.last_name(path,big[..])
     if big[0] == 0 { places.keep(big[..],"System") }
     places.keep(s.name[..],&big)
-    let broken = disk.look(disk.HERE,path,true,&s.info) != 0
-    if broken { disk.look(disk.HERE,path,false,&s.info) }
+    var broken: bool
+    if office != null {
+        broken = admin.look(office,path,true,&s.info) != 0
+        if broken { admin.look(office,path,false,&s.info) }
+    } else {
+        broken = disk.look(disk.HERE,path,true,&s.info) != 0
+        if broken { disk.look(disk.HERE,path,false,&s.info) }
+    }
     s.what = words.kind_of((&name)[..str_len(&name)],s.info.kind == disk.Kind.Folder,broken,s.info.mode)
     s.look = looks.Look { thing:words.thing(s.what),folder:s.info.kind == disk.Kind.Folder }
 }
@@ -376,14 +383,14 @@ fn open_for(m: *window.Model, w: *kit.Window, paths: []const *const u8) {
     let s = &m.sheet
     if paths.len == 0 { return }
     begin_properties(m,w,paths,false)
-    look_into(s,paths[0])
+    look_into(m.office,s,paths[0])
     if !s.one {
         var out = txt.Text { at:&s.name,room:256 }
         s.name[0] = 0
         words.many(&out,paths.len,"item","items")
         s.look = looks.Look { thing:pictures.Thing.Document }
     }
-    if !s.one || s.info.kind == disk.Kind.Folder { s.sum = measure.start_measure(paths,window.measured,w as *void) }
+    if !s.one || s.info.kind == disk.Kind.Folder { s.sum = measure.start_measure(m.office,paths,window.measured,w as *void) }
     else if s.what != words.What.Link {
         s.kind = handlers.local(paths[0])
         s.fit_count = apps.fitting(&s.kind,s.fits[..])

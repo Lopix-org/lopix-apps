@@ -4,6 +4,7 @@
 // folder on the way for a link while we work. Numbers are those of x86-64.
 import std.mem
 import std.os
+import shared.text as txt
 
 const HERE = -100
 const NOT_THERE = 2
@@ -33,6 +34,7 @@ const TOO_LARGE = 1009
 const NOT_TEXT = 1010
 const UNFIT = 1011
 const DAMAGED = 1012
+const ENDED = 1013
 
 enum Kind: u8 { Other, File, Folder, Link }
 // Times are nanoseconds since 1970. Mounted: another drive begins here.
@@ -79,11 +81,27 @@ fn same_file(a: *const Info, b: *const Info) -> bool { return a.ino == b.ino && 
 
 // ---- Open ----
 
+// Set once at the start of the helper for administrator mode: a whole path may not
+// lead through any link. Else the owner of a folder could send it elsewhere.
+var strict: bool
 // A folder to look names up in. Its own name may not be a link unless follow.
 fn open_folder(dir: i64, name: *const u8, follow: bool) -> i64 {
+    if strict && dir == HERE { let how: [3]u64 = [0x90000,0,0x06]; return @syscall(437,dir,name,&how,24) }
     var flags = 0x90000
     if !follow { flags |= 0x20000 }
     return @syscall(257,dir,name,flags,0)
+}
+// Only to look into it. Links lead there also when strict. Real is where it is.
+fn open_shown(path: *const u8, real: []u8) -> i64 {
+    let fd = @syscall(257,HERE,path,0x90000,0)
+    real[0] = 0
+    if fd < 0 { return fd }
+    var link: [64]u8
+    var t = txt.Text { at:&link,room:64 }
+    txt.add(&t,"/proc/self/fd/")
+    txt.add_number(&t,fd)
+    if read_link(HERE,&link,real) <= 0 || real[0] != '/' { real[0] = 0 }
+    return fd
 }
 // Never waits for the other end of a pipe, never follows a link.
 fn open_file(dir: i64, name: *const u8) -> i64 { return @syscall(257,dir,name,0xa0800,0) }

@@ -3,6 +3,7 @@
 import std.mem
 import std.os
 import std.sync
+import explorer.admin as admin
 import shared.disk as disk
 import explorer.listing as listing
 import shared.names as names
@@ -18,21 +19,24 @@ struct Search {
     lock: Mutex, thread: Thread, stop: bool, done: bool, looked: i64,
     // Take them with take_found. Name is the path below the folder.
     found: listing.Listing, told: i64,
+    // In administrator mode, else null. Below: the folder that is looked through.
+    office: *admin.Admin, wait: Bag, below: *const u8, total: i64,
 }
 // Also a part of a name, and capitals do not matter.
-fn start_search(folder: *const u8, word: *const u8, hidden: bool, tell: Tell, data: *void) -> *Search {
+fn start_search(office: *admin.Admin, folder: *const u8, word: *const u8, hidden: bool, tell: Tell, data: *void) -> *Search {
     let s = heap_alloc_zeroed(sizeof(Search)) as *Search
     if s == null { return null }
     s.tell = tell
     s.data = data
     s.hidden = hidden
+    s.office = admin.hold(office)
     s.folder = bag_text(&s.keep,folder[..str_len(folder)])
     var b: [1024]u8
     names.shown(word[..str_len(word)],b[..])
     let fold = g_utf8_casefold(&b,-1)
     if fold != null { s.word = bag_text(&s.keep,fold[..str_len(fold)]); g_free(fold as *void) }
     if s.folder != null && s.word != null { s.thread = thread_spawn(search_through,s) }
-    if !thread_valid(s.thread) { bag_close(&s.keep); heap_free(s as *u8); return null }
+    if !thread_valid(s.thread) { admin.release(s.office); bag_close(&s.keep); heap_free(s as *u8); return null }
     return s
 }
 fn close_search(s: *Search) {
@@ -40,6 +44,7 @@ fn close_search(s: *Search) {
     let _ = thread_join(&s.thread)
     listing.close_listing(&s.found)
     bag_close(&s.keep)
+    admin.release(s.office)
     heap_free(s as *u8)
 }
 // What was found since the last time goes to the end of into. False at the end
@@ -86,10 +91,49 @@ fn contains(name: *const u8, word: *const u8) -> bool {
     g_free(fold as *void)
     return yes
 }
+// The same with the eyes of the helper.
+fn search_far(s: *Search) {
+    if !bag_add(&s.wait,""[..]) { return }
+    var i = 0
+    while i < s.wait.count && s.total < FOUND_LIMIT && !@atomic_load(&s.stop,relaxed) {
+        var p: names.Path
+        names.path_set(&p,s.folder[..str_len(s.folder)])
+        s.below = s.wait.at[i]
+        if s.below[0] != 0 { names.path_down(&p,s.below[..str_len(s.below)]) }
+        i += 1
+        if p.cut { continue }
+        // Those of the kernel can be told apart without more rights.
+        let dir = disk.open_folder(disk.HERE,&p.text,false)
+        let skip = dir >= 0 && is_kernels(dir)
+        disk.shut(dir)
+        if skip { continue }
+        var f: admin.Facts
+        admin.each(s.office,&p.text,meet,s as *void,&s.stop,&f)
+    }
+    bag_close(&s.wait)
+}
+fn meet(data: *void, i: *const admin.Item) -> bool {
+    let s = data as *Search
+    let name = i.name[..str_len(i.name)]
+    if (i.name[0] == '.' && !s.hidden) || name.len == 0 { return true }
+    var p: names.Path
+    names.path_set(&p,s.below[..str_len(s.below)])
+    if p.len == 0 { names.path_set(&p,name) } else { names.path_down(&p,name) }
+    if p.cut { return true }
+    if i.info.kind == disk.Kind.Folder { let _ = bag_add(&s.wait,p.text[..p.len]) }
+    if !contains(i.name,s.word) { return true }
+    mutex_lock(&s.lock)
+    let ok = listing.add_far(&s.found,p.text[..p.len],name,i)
+    mutex_unlock(&s.lock)
+    s.total += 1
+    tell_now(s,false)
+    return ok && s.total < FOUND_LIMIT
+}
 fn search_through(s: *Search) {
     // Folders that wait, as paths below the first one.
     var wait: Bag
-    let root = disk.open_folder(disk.HERE,s.folder,true)
+    var root = -1
+    if s.office != null { search_far(s) } else { root = disk.open_folder(disk.HERE,s.folder,true) }
     var total = 0
     var next = 0
     if root >= 0 && bag_add(&wait,"."[..]) {
@@ -127,6 +171,7 @@ fn search_through(s: *Search) {
     }
     disk.shut(root)
     bag_close(&wait)
+    total += s.total
     mutex_lock(&s.lock)
     s.done = true
     s.found.cut = total >= FOUND_LIMIT

@@ -1,0 +1,153 @@
+// What Explorer and its helper for administrator mode say to each other over one
+// socket. A frame is its length, a kind, a number and what the kind needs. The
+// helper trusts nothing in it: every reading of a frame checks its room.
+import std.math
+import std.mem
+import std.os
+import explorer.work as work
+import shared.bag
+import shared.disk as disk
+
+const VERSION = 1
+const LIMIT = 1048576
+// From Explorer. Read: path. Look: follow, path. Job: work, of, target, name.
+// Items: paths. Answer: answer, all. Pause: on. The rest have only a number.
+const READ = 1
+const LOOK = 2
+const JOB = 3
+const ITEMS = 4
+const START = 5
+const ANSWER = 6
+const PAUSE = 7
+const STOP = 8
+const DROP = 9
+// From the helper. Hello: version, size of Seen. Names: marks, info, name, again and
+// again. Facts: end of Read. Looked: error, info. Steps: did, from, to. Problems: error,
+// path. Seen: whether it can be undone, whether its of can, a work.Seen.
+const HELLO = 20
+const NAMES = 21
+const FACTS = 22
+const LOOKED = 23
+const STEPS = 24
+const PROBLEMS = 25
+const SEEN = 26
+
+struct Out { at: *u8, len: i64, room: i64, bad: bool }
+fn new_room(n: i64) -> *u8 {
+    if n < 1 || n > LIMIT+4096 { return null }
+    return heap_alloc(n)
+}
+fn put(o: *Out, s: *const u8, n: i64) {
+    if o.bad || n < 0 || o.len+n > LIMIT { o.bad = true; return }
+    if o.len+n > o.room {
+        let room = min_i64(LIMIT,max_i64(4096,max_i64(o.room*2,o.len+n)))
+        let p = new_room(room)
+        if p == null { o.bad = true; return }
+        if o.at != null { mem_copy_bytes(p,o.at,o.len); heap_free(o.at) }
+        o.at = p
+        o.room = room
+    }
+    if n > 0 { mem_copy_bytes(o.at+o.len,s,n) }
+    o.len += n
+}
+fn put_byte(o: *Out, b: i64) { let one = [b as u8]; put(o,&one,1) }
+fn put_number(o: *Out, n: i64) { let one = n; put(o,&one as *const u8,8) }
+fn put_text(o: *Out, s: *const u8) {
+    if s == null { put_number(o,0); put_byte(o,0); return }
+    let n = str_len(s)
+    put_number(o,n)
+    put(o,s,n+1)
+}
+fn begin(o: *Out, kind: i64, id: i64) {
+    o.len = 0
+    o.bad = false
+    let none = [0u8,0,0,0]
+    put(o,&none,4)
+    put_byte(o,kind)
+    put_number(o,id)
+}
+fn close_out(o: *Out) { if o.at != null { heap_free(o.at) }; *o = Out {} }
+// One sender at a time.
+fn send(fd: i64, o: *Out) -> bool {
+    if o.bad || o.len < 13 { return false }
+    let n = (o.len-4) as u32
+    mem_copy_bytes(o.at,&n as *const u8,4)
+    var at = 0
+    while at < o.len {
+        // Never the signal for a closed end.
+        let k = @syscall(44,fd,o.at+at,o.len-at,0x4000,0,0)
+        if k == -4 { continue }
+        if k <= 0 { return false }
+        at += k
+    }
+    return true
+}
+
+// The bytes follow it. At is how far it was read. Bad: it did not hold what it should.
+struct Frame { next: *Frame, kind: i64, id: i64, len: i64, at: i64, bad: bool }
+fn bytes_of(f: *const Frame) -> *u8 { return (f as *u8)+sizeof(Frame) }
+fn get(fd: i64, out: *u8, n: i64) -> bool {
+    var at = 0
+    while at < n {
+        let k = os_read(fd,out+at,n-at)
+        if k == -4 { continue }
+        if k <= 0 { return false }
+        at += k
+    }
+    return true
+}
+// Null at the end and for anything that is not a frame. Free it with heap_free.
+fn next_frame(fd: i64) -> *Frame {
+    var n: u32
+    if !get(fd,&n as *u8,4) || n < 9 || n as i64 > LIMIT { return null }
+    let p = new_room(sizeof(Frame)+n as i64)
+    if p == null { return null }
+    let f = p as *Frame
+    *f = Frame { len:n as i64 }
+    if !get(fd,bytes_of(f),f.len) { heap_free(p); return null }
+    f.kind = take_byte(f)
+    f.id = take_number(f)
+    return f
+}
+fn take(f: *Frame, out: *u8, n: i64) -> bool {
+    if f.bad || n < 0 || n > f.len-f.at { f.bad = true; mem_set_bytes(out,0,max_i64(n,0)); return false }
+    mem_copy_bytes(out,bytes_of(f)+f.at,n)
+    f.at += n
+    return true
+}
+fn take_byte(f: *Frame) -> i64 { var b: u8; take(f,&b,1); return b as i64 }
+fn take_number(f: *Frame) -> i64 { var n: i64; take(f,&n as *u8,8); return n }
+// Valid as long as the frame. Never null, and without a zero in it.
+fn take_text(f: *Frame) -> *const u8 {
+    let n = take_number(f)
+    if f.bad || n < 0 || n >= f.len-f.at { f.bad = true; return "" }
+    let s = bytes_of(f)+f.at
+    for i in 0..n { if s[i] == 0 { f.bad = true; return "" } }
+    if s[n] != 0 { f.bad = true; return "" }
+    f.at += n+1
+    return s
+}
+fn more(f: *const Frame) -> bool { return !f.bad && f.at < f.len }
+
+// Works and answers as numbers. Those that are not here the helper does not take.
+fn works() -> [7]work.Work { return [work.Work.Copy,work.Work.Move,work.Work.Delete,work.Work.Rename,work.Work.Folder,work.Work.File,work.Work.Undo] }
+fn work_number(k: work.Work) -> i64 { let all = works(); for i in 0..7 { if all[i] == k { return i } }; return -1 }
+fn answers() -> [6]work.Answer { return [work.Answer.Go,work.Answer.Skip,work.Answer.Replace,work.Answer.Both,work.Answer.Merge,work.Answer.Stop] }
+fn answer_number(a: work.Answer) -> i64 { let all = answers(); for i in 0..6 { if all[i] == a { return i } }; return 5 }
+fn dids() -> [4]work.Did { return [work.Did.Made,work.Did.Moved,work.Did.Trashed,work.Did.Removed] }
+fn did_number(d: work.Did) -> i64 { let all = dids(); for i in 0..4 { if all[i] == d { return i } }; return 0 }
+
+// A whole path without tricks: no empty part, no "." and "..".
+fn good_path(s: *const u8) -> bool {
+    let n = str_len(s)
+    if n < 1 || n > 4095 || s[0] != '/' { return false }
+    if n == 1 { return true }
+    var from = 1
+    for i in 1..n+1 {
+        if i < n && s[i] != '/' { continue }
+        let k = i-from
+        if k == 0 || k > 255 || (k == 1 && s[from] == '.') || (k == 2 && s[from] == '.' && s[from+1] == '.') { return false }
+        from = i+1
+    }
+    return true
+}

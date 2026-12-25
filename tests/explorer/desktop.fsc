@@ -110,15 +110,36 @@ fn others() -> bool {
     desk.line("exit")
     return desk.active(id) || desk.fail("Explorer again")
 }
+// A folder without rights, opened with the pretended password prompt.
+fn administrator() -> bool {
+    world.folder("/tmp/w/etc"); world.file("/tmp/w/etc/hosts","hosts"); world.chmod("/tmp/w/etc",0)
+    desk.ctrl('l'); os_sleep_ms(150); desk.line("/tmp/w/etc")
+    if !desk.titled(id,"etc – Explorer") { return desk.fail("into etc") }
+    os_sleep_ms(300); desk.shot("denied")
+    desk.click(px+682,py+407,1); os_sleep_ms(600)
+    desk.shot("administrator")
+    let shift = [desk.CTRL,desk.SHIFT]
+    desk.press(shift[..],'n'); os_sleep_ms(500)
+    desk.write("made"); desk.key(desk.ENTER); os_sleep_ms(500)
+    world.chmod("/tmp/w/etc",0x1c0)
+    let ok = world.there("/tmp/w/etc/made") && world.there("/tmp/w/etc/hosts")
+    world.chmod("/tmp/w/etc",0)
+    if !ok { return desk.fail("a folder made as administrator") }
+    desk.click(px+1016,py+20,1); os_sleep_ms(500)
+    desk.shot("left")
+    world.chmod("/tmp/w/etc",0x1c0)
+    alt(LEFT)
+    return desk.titled(id,"Documents – Explorer") || desk.fail("back from etc")
+}
 fn use_it(sonic: bool) -> bool {
-    let args = ["/apps/explorer","/tmp/home/Documents"]
+    let args = ["/stage/bin/explorer","/tmp/home/Documents"]
     let p = open(args[..])
     if p == null || id == 0 { return false }
     defer proc_close(p)
     if !desk.titled(id,"Documents – Explorer") { return desk.fail("title") }
     os_sleep_ms(500)
     desk.shot("explorer")
-    if !with_the_mouse() || !with_keys() || !others() { return false }
+    if !with_the_mouse() || !with_keys() || !others() || !administrator() { return false }
     if !sonic {
         desk.publish("lopix-theme 1 1\nlight=1\n"); desk.shot("explorer-light")
         desk.publish("lopix-theme 1 1\nlight=0\nscale=200\n"); os_sleep_ms(300); desk.shot("explorer-200")
