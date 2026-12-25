@@ -1,0 +1,220 @@
+// One terminal: its grid, its program and its name. The window is larp.window.
+import std.env
+import std.math
+import std.mem
+import std.os
+import larp.keys as keys
+import larp.names as names
+import larp.shell as shell
+import larp.term as term
+import lopix.app.grid as grid
+import shared.text as txt
+
+// New waits for the window to tell its size.
+enum State { New, Running, Ended, Failed }
+const WORDS = 32
+struct Tab {
+    // Never used again in this program.
+    row: i64,
+    grid: grid.Grid, term: term.Term, shell: shell.Shell, state: State,
+    // What to run in place of the shell. The words live as long as Larp.
+    argv: [WORDS]*const u8, argc: i64,
+    // A shell in place of the usual one, which did not start.
+    instead: *const u8,
+    folder: [4096]u8,
+    // The name a person gave, the one to show, and whether a program runs.
+    own: [names.NAME]u8, name: [names.NAME]u8, busy: bool, fresh: bool,
+    code: i64, signal: i64, error: i64, why: [4400]u8,
+    // What the window of poll was told, see interest.
+    asked: u32,
+    // The button that the program knows is down, and the cell it heard last.
+    button: i64, row_at: i64, col_at: i64, focused: bool,
+}
+var next_row: i64
+
+// Linux x86-64 epoll. An event is 12 bytes: what, and 64 bits of ours.
+fn new_poll() -> i64 { return @syscall(291,0x80000) }
+fn control(poll: i64, what: i64, fd: i64, events: u32, data: i64) {
+    let e: [3]u32 = [events,data as u32,(data >> 32) as u32]
+    @syscall(233,poll,what,fd,&e)
+}
+const IN = 1u32
+const OUT = 4u32
+
+fn new_tab(folder: *const u8, argv: []const *const u8) -> *Tab {
+    let t = heap_alloc_zeroed(sizeof(Tab)) as *Tab
+    if t == null { return null }
+    if !grid.open(&t.grid,0) { heap_free(t as *u8); return null }
+    term.open_term(&t.term,&t.grid.cells)
+    t.shell = shell.new_shell()
+    next_row += 1
+    t.row = next_row
+    if folder != null { shell.keep_path(&t.folder,folder) }
+    t.argc = min_i64(argv.len,WORDS)
+    for i in 0..t.argc { t.argv[i] = argv[i] }
+    look(t)
+    return t
+}
+fn free_tab(t: *Tab) {
+    shell.close_shell(&t.shell)
+    grid.close(&t.grid)
+    heap_free(t as *u8)
+}
+fn begin(t: *Tab, poll: i64) {
+    let c = &t.grid.cells
+    var other = [t.instead]
+    var argv = t.argv[..t.argc]
+    if t.argc == 0 && t.instead != null { argv = other[..] }
+    var place = &t.folder as *const u8
+    if t.folder[0] == 0 { place = null }
+    t.error = shell.start_shell(&t.shell,argv,place,c.cols,c.rows)
+    if t.error != 0 { t.state = State.Failed; explain(t); return }
+    t.state = State.Running
+    t.fresh = true
+    watch(t,poll)
+}
+// Also after it moved to another window.
+fn watch(t: *Tab, poll: i64) {
+    if t.state != State.Running { return }
+    t.asked = IN
+    control(poll,1,t.shell.fd,IN,t.row*2)
+    control(poll,1,t.shell.child,IN,t.row*2+1)
+}
+fn unwatch(t: *Tab, poll: i64) {
+    if t.state != State.Running { return }
+    control(poll,2,t.shell.fd,0,0)
+    control(poll,2,t.shell.child,0,0)
+}
+// While something waits for the program, its readiness matters, too.
+fn interest(t: *Tab, poll: i64) {
+    if t.state != State.Running { return }
+    var want = IN
+    if t.shell.len > 0 { want |= OUT }
+    if want == t.asked { return }
+    t.asked = want
+    control(poll,3,t.shell.fd,want,t.row*2)
+}
+fn explain(t: *Tab) {
+    var path: [shell.PATH_ROOM]u8
+    var whose = "It is set as the shell of this session."
+    if t.argc > 0 { shell.keep_path(&path,t.argv[0]); whose = "" }
+    else {
+        match shell.wanted_shell(&path) {
+            shell.Source.Account => { whose = "It is set as the login shell of this account." }
+            shell.Source.System => { whose = "" }
+            _ => {}
+        }
+    }
+    var out = txt.Text { at:&t.why,room:4400 }
+    names.failed(&path,shell.is_there(&path),t.error,whose,&out)
+}
+
+// ---- Output ----
+
+const SLICE_NS = 4000000
+var room: [65536]u8
+// Reads for a moment, so that keys and the other tabs get their turn. True when something came.
+fn read(t: *Tab, poll: i64) -> bool { return read_for(t,poll,SLICE_NS) }
+fn read_for(t: *Tab, poll: i64, ns: i64) -> bool {
+    let end = os_clock_ns()+ns
+    var some = false
+    loop {
+        let n = shell.take_output(&t.shell,room[..])
+        if n < 0 {
+            // Nothing can come any more. The end of the program is another event.
+            if t.shell.open { control(poll,2,t.shell.fd,0,0) }
+            break
+        }
+        if n == 0 { break }
+        some = true
+        t.fresh = true
+        term.feed(&t.term,room[..n])
+        shell.give_answer(&t.shell,term.answers(&t.term))
+        if os_clock_ns() >= end { break }
+    }
+    shell.give_more(&t.shell)
+    interest(t,poll)
+    return some
+}
+// True when the program is over. Its last output is there then.
+fn over(t: *Tab, poll: i64) -> bool {
+    if t.state != State.Running || !shell.has_ended(&t.shell) { return false }
+    let _ = read_for(t,poll,200000000)
+    t.code = t.shell.code
+    t.signal = t.shell.signal
+    unwatch(t,poll)
+    t.state = State.Ended
+    t.busy = false
+    t.button = 0
+    shell.close_shell(&t.shell)
+    // It left the screen as it was. The next one begins on the usual one.
+    if t.grid.cells.alternate { term.feed(&t.term,"\x1b[?1049l"[..]) }
+    term.feed(&t.term,"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?25l"[..])
+    return true
+}
+fn again(t: *Tab) {
+    term.feed(&t.term,"\x1b[!p\x1b[?25h\r\n"[..])
+    t.state = State.New
+}
+fn send(t: *Tab, poll: i64, s: []const u8) {
+    if t.state != State.Running { return }
+    shell.give(&t.shell,s)
+    interest(t,poll)
+}
+
+// ---- Name ----
+
+// Whether closing it would stop something.
+fn runs(t: *Tab) -> bool {
+    if t.state != State.Running { return false }
+    if t.argc > 0 { return true }
+    return shell.running(&t.shell,room[..64])
+}
+// Looks again at what runs and where. True when the name is another one.
+fn look(t: *Tab) -> bool {
+    var next: [names.NAME]u8
+    var out = txt.Text { at:&next,room:names.NAME }
+    t.fresh = false
+    t.busy = false
+    if t.state == State.Running {
+        var words: [1024]u8
+        var short: [32]u8
+        if shell.running(&t.shell,short[..]) {
+            t.busy = true
+            let n = shell.command_of(&t.shell,words[..])
+            names.command(words[..n],short[..str_len(&short)],&out)
+        }
+        var place: [4096]u8
+        if shell.folder_of(&t.shell,place[..]) > 0 { shell.keep_path(&t.folder,&place) }
+    }
+    if t.argc > 0 {
+        if out.len == 0 { for i in 0..t.argc { if i > 0 { txt.add(&out," ") }; names.add_clean(&out,words_of(t,i)) } }
+        t.busy = t.state == State.Running
+    }
+    if t.busy && t.term.title.len > 0 && names.names_itself(names.program(next[..out.len])) {
+        out.len = 0
+        names.add_clean(&out,t.term.title.text[..t.term.title.len])
+    }
+    if out.len == 0 { place_name(t,&out) }
+    if t.own[0] != 0 { out.len = 0; txt.add(&out,&t.own) }
+    if out.len == 0 { txt.add(&out,"shell") }
+    if str_equal(&t.name,&next) { return false }
+    mem_copy_bytes(&t.name,&next,names.NAME)
+    return true
+}
+fn words_of(t: *const Tab, i: i64) -> []const u8 {
+    let s = t.argv[i]
+    if i == 0 { return names.after_slash(s[..str_len(s)]) }
+    return s[..str_len(s)]
+}
+fn place_name(t: *const Tab, out: *txt.Text) {
+    var home: [4096]u8
+    shell.home_folder(&home)
+    if t.folder[0] == 0 { names.folder(&home,&home,out) } else { names.folder(&t.folder,&home,out) }
+}
+fn rename(t: *Tab, s: []const u8) {
+    var out = txt.Text { at:&t.own,room:names.NAME }
+    t.own[0] = 0
+    names.add_clean(&out,s)
+    look(t)
+}

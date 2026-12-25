@@ -1,0 +1,732 @@
+// The window of Larp: tabs, find bar, menus and questions. One terminal is
+// larp.tab.
+import std.math
+import std.mem
+import larp.about as about
+import larp.keys as keys
+import larp.names as names
+import larp.shell as shell
+import larp.tab as tb
+import larp.term as term
+import lopix.app.grid as grid
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.handlers as handlers
+import lopix.theme.terminal
+import lopix.ui.cells as cl
+import lopix.ui.commands as strip
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.push_button as push
+import lopix.ui.state
+import shared.text as txt
+
+enum Id {
+    Screen = 1, Tabs, NewTab, Find, FindShow, More, Ended, CloseEnded, Again, Bash, Failed,
+    // Rows of menus.
+    Copy, Paste, All, FindRow, Show, NewRow, WindowRow, Forget, Keys, Rename, Detach, CloseRow, CloseRest,
+    // Keys without a control of their own.
+    TabKey, WindowKey, CloseKey,
+    // The panel for a name.
+    Naming, Name, NameHead, NameDone, NameCancel,
+    // Questions, timers, descriptors.
+    Closing, Pasting, Poll, Begin, Hold, Look,
+}
+enum What { Tab, Rest, Window }
+const TABS = 64
+struct Model {
+    tabs: [TABS]*tb.Tab, count: i64, now: i64, poll: i64,
+    // For the first tab.
+    folder: [4096]u8, argv: [tb.WORDS]*const u8, argc: i64, guest: *tb.Tab,
+    finding: bool, find: fields.FieldState, exact: bool,
+    name: fields.FieldState, naming: i64,
+    closing: What, row: i64, paste: *u8, paste_len: i64,
+    looking: bool, title: [256]u8,
+    // Which program shows folders: 0 not asked yet, 1 none, 2 one.
+    shows: i64, shower: [256]u8, shower_name: [128]u8,
+}
+
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:1060,height:680,least_width:320,least_height:200,
+        view:view,act:act,closing:closing,many:true }
+}
+fn new_model(folder: *const u8, argv: []const *const u8) -> *Model {
+    let m = heap_alloc_zeroed(sizeof(Model)) as *Model
+    if m == null { return null }
+    if folder != null { shell.keep_path(&m.folder,folder) }
+    m.argc = min_i64(argv.len,tb.WORDS)
+    for i in 0..m.argc { m.argv[i] = argv[i] }
+    m.poll = -1
+    return m
+}
+// The kit may look at a model until its window is gone, so the last one is
+// freed later.
+var left: *Model
+fn sweep() { if left != null { heap_free(left as *u8); left = null } }
+
+fn at(m: *const Model, row: i64) -> i64 {
+    for i in 0..m.count { if m.tabs[i].row == row { return i } }
+    return -1
+}
+fn current(m: *const Model) -> *tb.Tab {
+    if m.now < 0 || m.now >= m.count { return null }
+    return m.tabs[m.now]
+}
+
+// ---- What is in the window ----
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    let tabs = kit.many[layouts.Tab](w,m.count)
+    var row = 0
+    for i, &t in tabs { *t = layouts.Tab { row:m.tabs[i].row,name:kit.text(w,m.tabs[i].name[..str_len(&m.tabs[i].name)]) } }
+    let t = current(m)
+    if t != null { row = t.row }
+    let bar = [
+        strip.Command { key:kit.key(Id.FindShow,1),part:strip.CommandPart.Context,name:"Find",icon:icons.Icon.Search,toggle:true,on:m.finding,
+            sym:'f',modifiers:strip.COMMAND_CTRL | strip.COMMAND_SHIFT,shortcut:"Ctrl+Shift+F" },
+        strip.Command { key:kit.key(Id.More,1),part:strip.CommandPart.More,name:"Menu",icon:icons.Icon.Dots }]
+    let line = layouts.TabRow { id:Id.Tabs,name:"Tabs",tabs:tabs,selected:row,new_id:Id.NewTab,new_name:"New tab",commands:bar[..] }
+    layouts.tabs(w,&room,&line)
+    if m.finding && t != null { let f = find_bar(m,w,t); layouts.find(w,&room,&f) }
+    let with = strip.COMMAND_CTRL | strip.COMMAND_SHIFT
+    kit.shortcut(w,Id.TabKey,'t',with)
+    kit.shortcut(w,Id.WindowKey,'n',with)
+    kit.shortcut(w,Id.CloseKey,'w',with)
+    naming(m,w)
+    if t == null { return }
+    if t.state == tb.State.Failed { failed(w,room,t); return }
+    if t.state == tb.State.Ended { ended(w,&room,t) }
+    if grid.place(w,Id.Screen,room,&t.grid,"Terminal",input) {
+        term.resized(&t.term)
+        let c = &t.grid.cells
+        shell.tell_size(&t.shell,c.cols,c.rows,c.cols*t.grid.pen.w,c.rows*t.grid.pen.h)
+    }
+    t.term.colors = grid_colors(&w.theme)
+    // Now the size is known.
+    if t.state == tb.State.New { kit.after(w,Id.Begin,0) }
+    let drops = kit.Drops { files:true,text:true }
+    kit.takes(w,Id.Screen,&drops)
+}
+fn find_bar(m: *Model, w: *kit.Window, t: *tb.Tab) -> layouts.Find {
+    var line: [64]u8
+    var out = txt.Text { at:&line,room:64 }
+    let g = &t.grid
+    let count = grid.find_count(g)
+    var f = layouts.Find { id:Id.Find,text:&m.find,exact:m.exact }
+    if m.find.edit.line.text.len == 0 { return f }
+    if count == 0 && !grid.find_busy(g) { f.note = "Nothing found"; f.none = true; return f }
+    if grid.find_place(g) > 0 { txt.add_number(&out,grid.find_place(g)); txt.add(&out," of ") }
+    txt.add_number(&out,count)
+    f.note = kit.text(w,line[..out.len])
+    return f
+}
+fn ended(w: *kit.Window, room: *Box, t: *tb.Tab) {
+    let buttons = [layouts.Button { id:Id.CloseEnded,name:"Close tab" },layouts.Button { id:Id.Again,name:"Start again",primary:true }]
+    let words = kit.many[u8](w,256)
+    var out = txt.Text { at:words.ptr,room:256 }
+    var name: *const u8
+    if t.argc > 0 { name = &t.name }
+    names.ended(name,t.code,t.signal,&out)
+    let b = layouts.Banner { id:Id.Ended,icon:icons.Icon.Info,title:words.ptr,text:"",below:true,buttons:buttons[..] }
+    layouts.banner(w,room,&b)
+}
+fn failed(w: *kit.Window, room: Box, t: *tb.Tab) {
+    var title = "The shell could not start"
+    var other = "Use bash for now"
+    if t.argc > 0 { title = "The program could not start"; other = "Close tab" }
+    var main = Id.Bash
+    if t.argc > 0 { main = Id.CloseEnded }
+    let buttons = [layouts.Button { id:Id.Again,name:"Try again" },layouts.Button { id:main,name:other,primary:true }]
+    let s = layouts.Screen { id:Id.Failed,icon:icons.Icon.Warning,title:title,text:&t.why,bad:true,buttons:buttons[..] }
+    layouts.screen(w,room,&s)
+}
+fn naming(m: *Model, w: *kit.Window) {
+    let g = kit.gap(w)
+    let high = kit.line(w)
+    let wide = min_i64(360,w.area.w-2*g)
+    if !kit.panel(w,Id.Naming,Box { x:(w.area.w-wide)/2,y:min_i64(80,w.area.h/8),w:wide,h:3*high+6*g }) { return }
+    var room = Box { x:(w.area.w-wide)/2+2*g,y:min_i64(80,w.area.h/8)+g,w:wide-4*g,h:3*high+4*g }
+    kit.heading(w,Id.NameHead,kit.cut_top(w,&room,high),"Name of the tab")
+    kit.field_as(w,kit.cut_top(w,&room,high),fields.FieldSpec { key:kit.key(Id.Name,1),name:"Name of the tab",placeholder:"What runs in it" },&m.name)
+    room.y += 2*g
+    room.h = high
+    let done = push.PushButton { name:"Rename",primary:true }
+    let stop = push.PushButton { name:"Cancel" }
+    var right = room
+    let last = kit.cut_end(w,&right,kit.button_width(w,done))
+    right.w -= g
+    if w.view.rtl { right.x += g }
+    kit.button(w,Id.NameCancel,kit.cut_end(w,&right,kit.button_width(w,stop)),stop,null)
+    kit.button(w,Id.NameDone,last,done,null)
+    kit.end_panel(w)
+}
+
+// ---- Keys and mouse for the program ----
+
+fn tab_of(m: *Model, g: *void) -> *tb.Tab {
+    for t in m.tabs[..m.count] { if (&t.grid) as *void == g { return t } }
+    return null
+}
+fn input(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let m = data as *Model
+    let t = tab_of(m,e.data)
+    if t == null { return false }
+    if pointer(m,t,w,e) { kit.still(w); return true }
+    if e.kind == kit.AreaKind.Down && e.button == 3 { terminal_menu(m,w,t,0); return true }
+    if e.kind == kit.AreaKind.Key && e.sym == 0xff67 { terminal_menu(m,w,t,Id.Screen); return true }
+    if grid.input(w,&t.grid,e) { return true }
+    var bytes: [keys.KEY_ROOM]u8
+    match e.kind {
+        kit.AreaKind.Text => { tb.send(t,m.poll,e.text) }
+        kit.AreaKind.Key => {
+            // The shell is gone. The key that ends a shell closes the tab as well.
+            if t.state == tb.State.Ended {
+                if e.sym == 'd' && e.mods == keys.CTRL { close_tab(m,w,t.row); return true }
+                return false
+            }
+            let n = keys.key(&t.term,e.sym,e.mods,&bytes)
+            if n == 0 { kit.still(w); return false }
+            tb.send(t,m.poll,bytes[..n])
+        }
+        kit.AreaKind.Focus => { attend(m,t,true) }
+        kit.AreaKind.Blur => { attend(m,t,false) }
+        _ => { return false }
+    }
+    kit.still(w)
+    return true
+}
+fn attend(m: *Model, t: *tb.Tab, on: bool) {
+    if t.focused == on { return }
+    t.focused = on
+    var bytes: [keys.KEY_ROOM]u8
+    let n = keys.focus(&t.term,on,&bytes)
+    if n > 0 { tb.send(t,m.poll,bytes[..n]) }
+}
+// Whether the program got it. Shift keeps the mouse for selecting, as everywhere.
+fn pointer(m: *Model, t: *tb.Tab, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if e.kind != kit.AreaKind.Down && e.kind != kit.AreaKind.Up && e.kind != kit.AreaKind.Move && e.kind != kit.AreaKind.Wheel { return false }
+    var bytes: [keys.KEY_ROOM]u8
+    let g = &t.grid
+    let mine = t.state == tb.State.Running && keys.wants_mouse(&t.term) && (e.mods & keys.SHIFT) == 0 && g.cells.offset == 0
+    let spot = grid.hit(g,e)
+    var button = e.button
+    var kind = keys.Move.Down
+    match e.kind {
+        kit.AreaKind.Wheel => {
+            if mine { kind = keys.Move.Wheel }
+            else {
+                if !keys.wheel_arrows(&t.term) || button > 5 || t.state != tb.State.Running { return false }
+                var sym = 0xff54u32
+                if button == 4 { sym = 0xff52 }
+                let n = keys.key(&t.term,sym,0,&bytes)
+                for i in 0..3 { tb.send(t,m.poll,bytes[..n]) }
+                return true
+            }
+        }
+        kit.AreaKind.Down => {
+            let r = g.rail.track.logical
+            if !mine || button > 3 || (g.rail.enabled && e.x >= r.x-g.box.logical.x && e.x < r.x-g.box.logical.x+r.w) { return false }
+            t.button = button
+        }
+        kit.AreaKind.Up => {
+            if t.button == 0 || button != t.button { return false }
+            t.button = 0
+            kind = keys.Move.Up
+        }
+        _ => {
+            if t.button == 0 && (!mine || g.drag != grid.Drag.None) { return false }
+            if spot.line == t.row_at && spot.col == t.col_at { return true }
+            button = t.button
+            kind = keys.Move.Move
+        }
+    }
+    t.row_at = spot.line
+    t.col_at = spot.col
+    let n = keys.mouse(&t.term,kind,button,spot.line,spot.col,e.mods,&bytes)
+    if n > 0 { tb.send(t,m.poll,bytes[..n]) }
+    return true
+}
+
+// ---- Tabs ----
+
+fn add_tab(m: *Model, w: *kit.Window, folder: *const u8, argv: []const *const u8) {
+    if m.count == TABS { kit.notice(w,Id.Tabs,"There is no room for more tabs in this window",null); return }
+    let t = tb.new_tab(folder,argv)
+    if t == null { kit.notice(w,Id.Tabs,"There is not enough memory for another tab",null); return }
+    put_tab(m,w,t,m.count)
+}
+fn put_tab(m: *Model, w: *kit.Window, t: *tb.Tab, place: i64) {
+    var i = m.count
+    while i > place { m.tabs[i] = m.tabs[i-1]; i -= 1 }
+    m.tabs[place] = t
+    m.count += 1
+    if m.now >= place && m.count > 1 { m.now += 1 }
+    select(m,w,place)
+}
+fn select(m: *Model, w: *kit.Window, i: i64) {
+    let before = current(m)
+    let on = before != null && before.focused
+    if before != null && i != m.now { attend(m,before,false); before.button = 0 }
+    m.now = i
+    let t = current(m)
+    if t == null { return }
+    if on { attend(m,t,true) }
+    kit.focus(w,Id.Screen)
+    if m.finding { search(m,w) }
+}
+// Takes it out of the window. It still exists.
+fn take_out(m: *Model, w: *kit.Window, row: i64) -> *tb.Tab {
+    let i = at(m,row)
+    if i < 0 { return null }
+    let t = m.tabs[i]
+    attend(m,t,false)
+    for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
+    m.count -= 1
+    let was = m.now
+    if was > i || was == m.count { m.now -= 1 }
+    if was == i && m.count > 0 { select(m,w,m.now) }
+    return t
+}
+fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
+    let t = take_out(m,w,row)
+    if t == null { return }
+    tb.unwatch(t,m.poll)
+    tb.free_tab(t)
+    if m.count == 0 { kit.close_now(w) }
+}
+// Whether this tab is meant.
+fn meant(m: *const Model, t: *const tb.Tab, what: What, row: i64) -> bool {
+    match what {
+        What.Tab => { return t.row == row }
+        What.Rest => { return t.row != row }
+        What.Window => { return true }
+    }
+}
+// Asks when a program would stop. True when nothing does.
+fn may_close(m: *Model, w: *kit.Window, what: What, row: i64) -> bool {
+    var running: [TABS]*const u8
+    var n = 0
+    var one: *tb.Tab
+    for t in m.tabs[..m.count] {
+        if !meant(m,t,what,row) || !tb.runs(t) { continue }
+        tb.look(t)
+        one = t
+        running[n] = &t.name
+        n += 1
+    }
+    if n == 0 { return true }
+    m.closing = what
+    m.row = row
+    var title: [400]u8
+    var body: [1024]u8
+    var a = txt.Text { at:&title,room:400 }
+    var b = txt.Text { at:&body,room:1024 }
+    var thing = "the tab"
+    if what == What.Rest { thing = "the other tabs" }
+    if what == What.Window { thing = "the window" }
+    if n == 1 {
+        txt.add(&a,"Stop “"); txt.add(&a,running[0]); txt.add(&a,"” and close "); txt.add(&a,thing); txt.add(&a,"?")
+        var place: [names.NAME]u8
+        var p = txt.Text { at:&place,room:names.NAME }
+        tb.place_name(one,&p)
+        txt.add(&b,"It is still running in “"); txt.add(&b,&place); txt.add(&b,"”. Closing "); txt.add(&b,thing); txt.add(&b," ends it.")
+    } else {
+        txt.add(&a,"Stop "); txt.add_number(&a,n); txt.add(&a," programs and close "); txt.add(&a,thing); txt.add(&a,"?")
+        names.list(running[..n],&b)
+        txt.add(&b," are still running.")
+    }
+    let answers = ["Keep open","Stop and close"]
+    let q = kit.Question { title:&title,body:&body,buttons:answers[..] }
+    kit.ask(w,Id.Closing,&q)
+    return false
+}
+fn close_tab(m: *Model, w: *kit.Window, row: i64) {
+    if at(m,row) >= 0 && may_close(m,w,What.Tab,row) { drop_tab(m,w,row) }
+}
+fn close_rest(m: *Model, w: *kit.Window, row: i64) {
+    var i = m.count-1
+    while i >= 0 { if m.tabs[i].row != row { drop_tab(m,w,m.tabs[i].row) }; i -= 1 }
+}
+fn closing(data: *void, w: *kit.Window) -> bool { return may_close(data as *Model,w,What.Window,0) }
+
+fn here(m: *Model) -> *const u8 {
+    let t = current(m)
+    if t == null { return null }
+    tb.look(t)
+    if t.folder[0] == 0 { return null }
+    return &t.folder
+}
+fn open_window(m: *Model, w: *kit.Window, guest: *tb.Tab) -> bool {
+    sweep()
+    let n = new_model(here(m),(null as **const u8)[..0])
+    if n == null { return false }
+    n.guest = guest
+    var p = program()
+    p.style = w.program.style
+    if kit.open_window(w.app,&p,n) != null { return true }
+    // Stop already looked after what was in it when the window had begun.
+    if left != n { heap_free(n as *u8) }
+    return false
+}
+fn detach(m: *Model, w: *kit.Window, row: i64) {
+    if m.count < 2 { return }
+    let t = take_out(m,w,row)
+    if t == null { return }
+    tb.unwatch(t,m.poll)
+    // Its timers belonged to this window.
+    t.grid.due = 0
+    if open_window(m,w,t) { return }
+    tb.watch(t,m.poll)
+    put_tab(m,w,t,m.count)
+    kit.notice(w,Id.Tabs,"The new window could not open",null)
+}
+
+// ---- Menus ----
+
+fn item(id: Id, icon: icons.Icon, name: *const u8, keys_: *const u8) -> menus.MenuItem {
+    return menus.MenuItem { target:kit.key(id,1),icon:icon,name:name,shortcut:keys_ }
+}
+fn line(n: i64) -> menus.MenuItem { return menus.MenuItem { target:kit.key(900+n,1),role:menus.MenuRole.Separator } }
+// "Show this folder in Explorer", or in the program that this desktop uses.
+fn show_item(m: *Model, w: *kit.Window) -> menus.MenuItem {
+    if m.shows == 0 { find_shower(m) }
+    var name: [200]u8
+    var out = txt.Text { at:&name,room:200 }
+    txt.add(&out,"Show this folder in ")
+    if m.shows == 2 { txt.add(&out,&m.shower_name) } else { txt.add(&out,"Explorer") }
+    var i = item(Id.Show,icons.Icon.OpenFolder,kit.text(w,name[..out.len]),null)
+    if m.shows == 1 { i.reason = "No program for folders is installed" }
+    return i
+}
+fn find_shower(m: *Model) {
+    let what = handlers.folder()
+    var all = handlers.discover(&what)
+    defer handlers.release(&all)
+    m.shows = 1
+    var c: handlers.Candidate
+    while handlers.next_candidate(&all,&c) {
+        let ours = str_equal(c.id,about.EXPLORER)
+        if m.shows == 1 || c.current || ours {
+            var id = txt.Text { at:&m.shower,room:256 }
+            var name = txt.Text { at:&m.shower_name,room:128 }
+            m.shower[0] = 0
+            m.shower_name[0] = 0
+            txt.add(&id,c.id)
+            names.add_clean(&name,c.name[..str_len(c.name)])
+            if !id.cut { m.shows = 2 }
+        }
+        if ours { return }
+    }
+}
+fn terminal_menu(m: *Model, w: *kit.Window, t: *tb.Tab, anchor: i64) {
+    var copy = item(Id.Copy,icons.Icon.Copy,"Copy","Ctrl+Shift+C")
+    if !cl.has_selection(&t.grid.cells) { copy.reason = "Nothing is selected" }
+    var paste = item(Id.Paste,icons.Icon.Paste,"Paste","Ctrl+Shift+V")
+    if t.state != tb.State.Running { paste.reason = "Nothing is running here" }
+    let rows = [copy,paste,item(Id.All,icons.Icon.TypeSize,"Select all","Ctrl+Shift+A"),line(1),
+        item(Id.FindRow,icons.Icon.Search,"Find…","Ctrl+Shift+F"),show_item(m,w),line(2),
+        item(Id.NewRow,icons.Icon.Plus,"New tab","Ctrl+Shift+T"),item(Id.WindowRow,icons.Icon.Windows,"New window","Ctrl+Shift+N")]
+    kit.menu(w,anchor,rows[..])
+}
+fn window_menu(m: *Model, w: *kit.Window) {
+    let rows = [item(Id.WindowRow,icons.Icon.Windows,"New window","Ctrl+Shift+N"),show_item(m,w),line(1),
+        item(Id.FindRow,icons.Icon.Search,"Find…","Ctrl+Shift+F"),item(Id.Forget,icons.Icon.Trash,"Clear earlier output",null),line(2),
+        item(Id.Keys,icons.Icon.Info,"Keyboard shortcuts",null)]
+    layouts.open_menu(w,Id.More,rows[..])
+}
+fn tab_menu(m: *Model, w: *kit.Window, row: i64) {
+    var out = item(Id.Detach,icons.Icon.Windows,"Move to new window",null)
+    var rest = item(Id.CloseRest,icons.Icon.Close,"Close other tabs",null)
+    if m.count < 2 { out.reason = "It is the only tab"; rest.reason = out.reason }
+    var close = item(Id.CloseRow,icons.Icon.Close,"Close tab","Ctrl+Shift+W")
+    close.danger = true
+    var rows = [item(Id.Rename,icons.Icon.Edit,"Rename tab…",null),out,line(1),rest,close]
+    for &r in rows { r.target = kit.key(r.target.name,row) }
+    rows[2] = line(1)
+    kit.menu(w,0,rows[..])
+}
+fn show_keys(w: *kit.Window) {
+    let body = "Ctrl+Shift+T  New tab\nCtrl+Shift+W  Close tab\nCtrl+Shift+N  New window\nCtrl+Tab  Next tab, with Shift the previous\nCtrl+Shift+Page Up, Page Down  Move the tab\n\nCtrl+Shift+C, V, A  Copy, paste, select all\nCtrl+Shift+Space  Mark with the keyboard\nCtrl+Shift+F  Find\nShift+Page Up, Page Down  Look back"
+    let one = ["Close"]
+    let q = kit.Question { title:"Keyboard shortcuts",body:body,buttons:one[..] }
+    kit.ask(w,Id.Keys,&q)
+}
+
+// ---- Finding, pasting ----
+
+fn search(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    if t == null { return }
+    let what = &m.find.edit.line.text
+    if !m.finding { grid.search(w,&t.grid,""[..],false); return }
+    grid.search(w,&t.grid,what.bytes[..what.len],m.exact)
+    grid.find_here(w,&t.grid)
+}
+fn show_find(m: *Model, w: *kit.Window) {
+    m.finding = true
+    search(m,w)
+    let f = layouts.Find { id:Id.Find,text:&m.find }
+    layouts.focus_find(w,&f)
+}
+fn hide_find(m: *Model, w: *kit.Window) {
+    m.finding = false
+    for t in m.tabs[..m.count] { grid.search(w,&t.grid,""[..],false) }
+    kit.focus(w,Id.Screen)
+}
+fn find_part(m: *Model, w: *kit.Window, row: i64) {
+    let t = current(m)
+    if t == null { return }
+    match row {
+        layouts.FindPart.Previous => { grid.find_next(w,&t.grid,true) }
+        layouts.FindPart.Next => { grid.find_next(w,&t.grid,false) }
+        layouts.FindPart.Exact => { m.exact = !m.exact; search(m,w) }
+        layouts.FindPart.Close => { hide_find(m,w) }
+        _ => {}
+    }
+}
+fn forget_paste(m: *Model) {
+    if m.paste != null { heap_free(m.paste) }
+    m.paste = null
+    m.paste_len = 0
+}
+fn new_text(n: i64) -> *u8 {
+    if n < 1 || n > keys.PASTE_LIMIT { return null }
+    return heap_alloc(n)
+}
+fn paste(m: *Model, w: *kit.Window, s: []const u8) {
+    let t = current(m)
+    if t == null || t.state != tb.State.Running || s.len == 0 { return }
+    if keys.lines_run(&t.term,s) == 0 { paste_now(m,t,s); return }
+    forget_paste(m)
+    m.paste = new_text(s.len)
+    if m.paste == null { return }
+    mem_copy_bytes(m.paste,s.ptr,s.len)
+    m.paste_len = s.len
+    m.row = t.row
+    var title: [64]u8
+    var body: [4096]u8
+    var a = txt.Text { at:&title,room:64 }
+    var b = txt.Text { at:&body,room:4096 }
+    let n = names.count_lines(s)
+    txt.add(&a,"Paste ")
+    if n == 1 { txt.add(&a,"a line that runs at once?"); txt.add(&b,"Read it first if it comes from a web page.\n\n") }
+    else { txt.add_number(&a,n); txt.add(&a," lines?"); txt.add(&b,"Each line runs at once when it is pasted. Read them first if they come from a web page.\n\n") }
+    names.sample(s,&b)
+    let answers = ["Cancel","Paste"]
+    let q = kit.Question { title:&title,body:&body,buttons:answers[..] }
+    kit.ask(w,Id.Pasting,&q)
+}
+fn paste_now(m: *Model, t: *tb.Tab, s: []const u8) {
+    let bytes = keys.pasted(&t.term,s)
+    if bytes.len > 0 { tb.send(t,m.poll,bytes) }
+    if bytes.ptr != null { heap_free(bytes.ptr) }
+}
+fn dropped(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if a.files.len == 0 { paste(m,w,a.text); return }
+    let t = current(m)
+    if t == null { return }
+    var bytes: [32768]u8
+    var out = txt.Text { at:&bytes,room:32768 }
+    if !names.quoted(a.files,&out) { kit.notice(w,Id.Screen,"These names cannot be typed into a terminal",null); return }
+    paste_now(m,t,bytes[..out.len])
+    kit.focus(w,Id.Screen)
+}
+
+// ---- What happens ----
+
+// Output and ends of programs. False when only cells changed.
+fn heard(m: *Model, w: *kit.Window) -> bool {
+    var events: [192]u32
+    let n = @syscall(232,m.poll,&events,64,0)
+    var other = false
+    for i in 0..max_i64(0,n) {
+        let data = events[i*3+1] as i64 | (events[i*3+2] as i64) << 32
+        let k = at(m,data/2)
+        // It went away in this round.
+        if k < 0 { continue }
+        let t = m.tabs[k]
+        if data%2 == 0 { let _ = tb.read(t,m.poll) }
+        else if tb.over(t,m.poll) {
+            other = true
+            if t.code == 0 && t.signal == 0 { drop_tab(m,w,t.row); if m.count == 0 { return true }; continue }
+            tb.look(t)
+        }
+        if t.fresh && !m.looking { m.looking = kit.after(w,Id.Look,200) }
+        if k != m.now { continue }
+        if term.holding(&t.term) { kit.after(w,Id.Hold,150) } else { grid.show(w,&t.grid) }
+    }
+    return other
+}
+fn look(m: *Model) -> bool {
+    var other = false
+    m.looking = false
+    for t in m.tabs[..m.count] { if t.fresh && tb.look(t) { other = true } }
+    return other
+}
+fn retitle(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    var next: [256]u8
+    var out = txt.Text { at:&next,room:256 }
+    if t != null && t.state != tb.State.Failed {
+        let name = t.name[..str_len(&t.name)]
+        if t.busy && t.own[0] == 0 && !names.names_itself(names.program(name)) { txt.add_bytes(&out,names.program(name)) }
+        else { txt.add_bytes(&out,name) }
+        txt.add(&out," – ")
+    }
+    txt.add(&out,about.NAME)
+    if str_equal(&next,&m.title) { return }
+    mem_copy_bytes(&m.title,&next,256)
+    kit.title(w,&m.title)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Stop { stop(m); return }
+    if a.kind == kit.ActionKind.Ready {
+        if !heard(m,w) { kit.still(w) }
+    } else if a.kind == kit.ActionKind.Timer { timer(m,w,a.id) }
+    else { answer(m,w,a) }
+    retitle(m,w)
+}
+fn timer(m: *Model, w: *kit.Window, id: i64) {
+    match id {
+        Id.Begin => { for t in m.tabs[..m.count] { if t.state == tb.State.New { tb.begin(t,m.poll); tb.look(t) } } }
+        Id.Hold => { let t = current(m); if t != null { grid.show(w,&t.grid) }; kit.still(w) }
+        Id.Look => { if !look(m) { kit.still(w) } }
+        _ => {}
+    }
+}
+fn start(m: *Model, w: *kit.Window) {
+    m.poll = tb.new_poll()
+    if m.poll < 0 || !kit.watch(w,Id.Poll,m.poll) { kit.close_now(w); return }
+    if m.guest != null {
+        let t = m.guest
+        m.guest = null
+        tb.watch(t,m.poll)
+        put_tab(m,w,t,0)
+        return
+    }
+    var folder = &m.folder as *const u8
+    if m.folder[0] == 0 { folder = null }
+    add_tab(m,w,folder,m.argv[..m.argc])
+    if m.count == 0 { kit.close_now(w) }
+}
+fn stop(m: *Model) {
+    for t in m.tabs[..m.count] { tb.free_tab(t) }
+    m.count = 0
+    forget_paste(m)
+    if m.poll >= 0 { @syscall(3,m.poll) }
+    m.poll = -1
+    sweep()
+    left = m
+}
+fn answer(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    match a.kind {
+        kit.ActionKind.Start => { start(m,w) }
+        kit.ActionKind.Press => { press(m,w,a) }
+        kit.ActionKind.Close => { close_tab(m,w,a.row) }
+        kit.ActionKind.Move => {
+            let i = at(m,a.row)
+            if i < 0 || a.value < 0 || a.value >= m.count { return }
+            let shown = m.tabs[m.now].row
+            let t = m.tabs[i]
+            var k = i
+            while k < a.value { m.tabs[k] = m.tabs[k+1]; k += 1 }
+            while k > a.value { m.tabs[k] = m.tabs[k-1]; k -= 1 }
+            m.tabs[a.value] = t
+            m.now = at(m,shown)
+            // The next letters are for the terminal, not for the row of tabs.
+            kit.focus(w,Id.Screen)
+        }
+        kit.ActionKind.Context => { if a.id == Id.Tabs && at(m,a.row) >= 0 { tab_menu(m,w,a.row) } }
+        kit.ActionKind.Change => { if a.id == Id.Find { search(m,w) } }
+        kit.ActionKind.Submit => {
+            if a.id == Id.Name { name_done(m,w) }
+            let t = current(m)
+            // Up, as the newest lines are at the bottom.
+            if a.id == Id.Find && t != null { grid.find_next(w,&t.grid,a.value == 0) }
+        }
+        kit.ActionKind.Paste => { paste(m,w,a.text) }
+        kit.ActionKind.Drop => { dropped(m,w,a) }
+        kit.ActionKind.Answer => {
+            if a.id == Id.Pasting {
+                let i = at(m,m.row)
+                if a.value == 1 && i >= 0 && m.paste != null { paste_now(m,m.tabs[i],m.paste[..m.paste_len]) }
+                forget_paste(m)
+            }
+            if a.id == Id.Closing && a.value == 1 {
+                match m.closing {
+                    What.Tab => { drop_tab(m,w,m.row) }
+                    What.Rest => { close_rest(m,w,m.row) }
+                    What.Window => { kit.close_now(w) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+fn name_done(m: *Model, w: *kit.Window) {
+    let i = at(m,m.naming)
+    let s = &m.name.edit.line.text
+    if i >= 0 { tb.rename(m.tabs[i],s.bytes[..s.len]) }
+    kit.close_panel(w)
+    kit.focus(w,Id.Screen)
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let none = (null as **const u8)[..0]
+    let t = current(m)
+    match a.id {
+        Id.Tabs => { let i = at(m,a.row); if i >= 0 { select(m,w,i) } }
+        Id.NewTab,Id.TabKey,Id.NewRow => { add_tab(m,w,here(m),none) }
+        Id.WindowRow,Id.WindowKey => { if !open_window(m,w,null) { kit.notice(w,Id.Tabs,"The new window could not open",null) } }
+        Id.CloseKey => { if t != null { close_tab(m,w,t.row) } }
+        Id.CloseEnded => { if t != null { drop_tab(m,w,t.row) } }
+        Id.CloseRow => { close_tab(m,w,a.row) }
+        Id.CloseRest => { if may_close(m,w,What.Rest,a.row) { close_rest(m,w,a.row) } }
+        Id.Detach => { detach(m,w,a.row) }
+        Id.Rename => {
+            let i = at(m,a.row)
+            if i < 0 { return }
+            m.naming = a.row
+            layouts.put_text(&m.name,&m.tabs[i].name)
+            kit.open_panel(w,Id.Naming,Id.Screen,Id.Name)
+        }
+        Id.NameDone => { name_done(m,w) }
+        Id.NameCancel => { kit.close_panel(w); kit.focus(w,Id.Screen) }
+        Id.FindShow => { if m.finding && kit.focused(w) == Id.Find { hide_find(m,w) } else { show_find(m,w) } }
+        Id.FindRow => { show_find(m,w) }
+        Id.Find => { find_part(m,w,a.row) }
+        Id.More => { window_menu(m,w) }
+        Id.Keys => { show_keys(w) }
+        Id.Show => {
+            let folder = here(m)
+            if folder != null && handlers.open_local(folder,&m.shower) != handlers.Result.Ok { kit.notice(w,Id.Show,"This folder could not be opened",null) }
+        }
+        _ => { if t != null { for_tab(m,w,t,a.id) } }
+    }
+}
+fn for_tab(m: *Model, w: *kit.Window, t: *tb.Tab, id: i64) {
+    match id {
+        Id.Copy => { grid.copy(w,&t.grid) }
+        Id.Paste => { kit.paste(w,Id.Screen) }
+        Id.All => { cl.select_all(&t.grid.cells) }
+        Id.Forget => { cl.forget_past(&t.grid.cells) }
+        Id.Again => {
+            if t.state == tb.State.Ended { tb.again(t) } else { t.state = tb.State.New }
+            kit.focus(w,Id.Screen)
+        }
+        Id.Bash => {
+            t.instead = "/bin/sh"
+            if shell.is_program("/usr/bin/bash") { t.instead = "/usr/bin/bash" }
+            t.state = tb.State.New
+            kit.focus(w,Id.Screen)
+        }
+        _ => {}
+    }
+}
+fn rename_now(m: *Model, name: *const u8) { let t = current(m); if t != null { tb.rename(t,name[..str_len(name)]) } }

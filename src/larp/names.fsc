@@ -1,0 +1,143 @@
+// Words that Larp shows or sends: names of tabs, questions, paths. No window.
+// Names of programs, files and folders are untrusted.
+import std.mem
+import lopix.ui.cells as cl
+import shared.text as txt
+
+const NAME = 128
+
+// Without controls, broken letters and marks that turn text around.
+fn add_clean(t: *txt.Text, s: []const u8) {
+    var i = 0
+    while i < s.len {
+        let from = i
+        let a = cl.decode(s,&i)
+        if a < 32 || (a >= 127 && a < 160) || a == 0xfffd || a == 0x61c || a == 0xfeff { continue }
+        if (a >= 0x200b && a < 0x2010) || (a >= 0x2028 && a < 0x2030) || (a >= 0x2060 && a < 0x2070) { continue }
+        // Never half a letter.
+        if t.len+i-from >= t.room { t.cut = true; return }
+        txt.add_bytes(t,s[from..i])
+    }
+}
+fn after_slash(s: []const u8) -> []const u8 {
+    var from = 0
+    for i, b in s { if b == '/' && i+1 < s.len { from = i+1 } }
+    return s[from..]
+}
+// Linux names a script after its file, but its first word is the shell that reads it.
+fn is_script(words: []const u8, short: []const u8) -> bool {
+    var i = 0
+    while i < words.len && words[i] != 0 { i += 1 }
+    var end = i+1
+    while end < words.len && words[end] != 0 { end += 1 }
+    if end > words.len || short.len == 0 { return false }
+    let first = after_slash(words[..i])
+    let file = after_slash(words[i+1..end])
+    return file.len >= short.len && mem_cmp_bytes(file.ptr,short.ptr,short.len) == 0 && (file.len == short.len || short.len == 15) &&
+        !(first.len >= short.len && mem_cmp_bytes(first.ptr,short.ptr,short.len) == 0)
+}
+// "vim src/route.fsc" from the words of a program, each with a zero behind it,
+// and its short name, which the system cuts at 15 bytes.
+fn command(all: []const u8, short: []const u8, out: *txt.Text) {
+    var words = all
+    if is_script(all,short) { words = all[str_len(all.ptr)+1..] }
+    var i = 0
+    while i < words.len {
+        var end = i
+        while end < words.len && words[end] != 0 { end += 1 }
+        var word = words[i..end]
+        if i == 0 {
+            word = after_slash(word)
+            if word.len > 1 && word[0] == '-' { word = word[1..] }
+        } else { txt.add(out," ") }
+        add_clean(out,word)
+        if out.cut { return }
+        i = end+1
+    }
+}
+// The first word of a command.
+fn program(name: []const u8) -> []const u8 {
+    for i, b in name { if b == ' ' { return name[..i] } }
+    return name
+}
+// Programs that show another computer or other shells know a better name.
+fn names_itself(name: []const u8) -> bool {
+    for one in ["ssh","mosh-client","tmux","tmux: client","screen","zellij"] {
+        if one[..str_len(one)].len == name.len && mem_cmp_bytes(one,name.ptr,name.len) == 0 { return true }
+    }
+    return false
+}
+fn folder(path: *const u8, home: *const u8, out: *txt.Text) {
+    if home != null && home[0] != 0 && str_equal(path,home) { txt.add(out,"Home"); return }
+    add_clean(out,after_slash(path[..str_len(path)]))
+}
+
+// Each path in quotes for a shell, with a space behind it. False when a name
+// has a control in it or does not fit: that is nothing to type.
+fn quoted(paths: []const *const u8, out: *txt.Text) -> bool {
+    for path in paths {
+        txt.add(out,"'")
+        for b in path[..str_len(path)] {
+            if b < 32 || b == 127 { return false }
+            if b == '\'' { txt.add(out,"'\\''") } else { txt.add_byte(out,b) }
+        }
+        txt.add(out,"' ")
+    }
+    return !out.cut
+}
+
+// ---- Questions ----
+
+const SHOWN_LINES = 8
+const SHOWN_LETTERS = 72
+// The first lines of a text that is about to be pasted.
+fn sample(s: []const u8, out: *txt.Text) {
+    var i = 0
+    var lines = 0
+    while i < s.len {
+        var end = i
+        while end < s.len && s[end] != 10 && s[end] != 13 { end += 1 }
+        if lines > 0 { txt.add(out,"\n") }
+        if lines == SHOWN_LINES { txt.add(out,"…"); return }
+        var most = end
+        if most-i > SHOWN_LETTERS { most = i+SHOWN_LETTERS; while most > i && (s[most] & 0xc0) == 0x80 { most -= 1 } }
+        add_clean(out,s[i..most])
+        if most < end { txt.add(out,"…") }
+        lines += 1
+        if end+1 < s.len && s[end] == 13 && s[end+1] == 10 { end += 1 }
+        i = end+1
+    }
+}
+// Lines of a text, also the last one without an end.
+fn count_lines(s: []const u8) -> i64 {
+    var n = 0
+    for i, b in s { if b == 10 || (b == 13 && !(i+1 < s.len && s[i+1] == 10)) { n += 1 } }
+    if s.len > 0 && s[s.len-1] != 10 && s[s.len-1] != 13 { n += 1 }
+    return n
+}
+// “a”, “b” and “c”, and at most four of them.
+fn list(names: []const *const u8, out: *txt.Text) {
+    for i, name in names {
+        if i == 4 { txt.add(out," and "); txt.add_number(out,names.len-4); txt.add(out," more"); return }
+        if i > 0 {
+            if i == names.len-1 { txt.add(out," and ") } else { txt.add(out,", ") }
+        }
+        txt.add(out,"“"); txt.add(out,name); txt.add(out,"”")
+    }
+}
+// How a program ended. Name is null for the shell.
+fn ended(name: *const u8, code: i64, signal: i64, out: *txt.Text) {
+    if name == null { txt.add(out,"The shell") } else { txt.add(out,"“"); txt.add(out,name); txt.add(out,"”") }
+    if signal != 0 { txt.add(out," was stopped by signal "); txt.add_number(out,signal) }
+    else { txt.add(out," has ended with code "); txt.add_number(out,code) }
+    txt.add(out,".")
+}
+// Why it did not start.
+fn failed(path: *const u8, there: bool, error: i64, whose: *const u8, out: *txt.Text) {
+    add_clean(out,path[..str_len(path)])
+    if error == 2 && !there { txt.add(out," does not exist.") }
+    else if error == 2 || error == 13 || error == 8 { txt.add(out," cannot be run.") }
+    else if error == 7 { txt.add(out," got too many words.") }
+    else { txt.add(out," could not start. The system reports error "); txt.add_number(out,error); txt.add(out,".") }
+    if whose != null && whose[0] != 0 { txt.add(out," "); txt.add(out,whose) }
+}

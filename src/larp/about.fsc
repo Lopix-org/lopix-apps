@@ -1,0 +1,4 @@
+const ID = "org.lopix.Larp"
+const NAME = "Larp"
+const VERSION = "0.1.0"
+const EXPLORER = "org.lopix.Explorer.desktop"

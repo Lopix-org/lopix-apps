@@ -1,0 +1,7 @@
+# For tests and pictures: the project of the reference layouts. Nothing here is real.
+PS1='\[\e[1;32m\]sam@lopix\[\e[0m\] \[\e[1;34m\]\w\[\e[0m\] $ '
+PATH=/tmp/home/bin:/usr/bin
+bind 'set enable-bracketed-paste on'
+HISTFILE=
+git() { printf ' \e[31mM\e[0m src/route.fsc\n \e[31mM\e[0m src/tiles.fsc\n\e[31m??\e[0m notes/north-ridge.txt\n'; }
+ls() { printf '\e[1;34mbuild\e[0m   \e[1;34mnotes\e[0m   \e[1;34msrc\e[0m   \e[1;34mtests\e[0m   Makefile   README.md   \e[1;32mrun.sh\e[0m\n'; }

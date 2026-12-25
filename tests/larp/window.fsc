@@ -1,0 +1,318 @@
+// The window of Larp without a display, with real shells. With a folder,
+// percent and light or dark it also writes pictures there: make -f quick.mk pictures
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import lopix.config.values as values
+import help.check as t
+import larp.names as names
+import larp.shell as shell
+import larp.tab as tb
+import larp.window as window
+import lopix.app.input as input_of
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.theme.index
+import lopix.ui.cells as cl
+import lopix.ui.commands
+import shared.text as txt
+
+const PLACE = "/tmp/home/Projects/trail-map"
+const BOTH = 5u32
+var app: kit.App
+var m: *window.Model
+var w: *kit.Window
+var out: *const u8
+
+// One round of the event loop.
+fn turn() {
+    os_sleep_ms(2)
+    rounds.timers(&app)
+    if app.count == 0 || w.done { return }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Ready,id:window.Id.Poll })
+    trial.settle(w)
+}
+fn sees(want: *const u8) -> bool {
+    let g = window.current(m)
+    if g == null { return false }
+    let c = &g.grid.cells
+    var line: [4096]u8
+    for row in 0..c.rows {
+        let n = cl.line_text(c,cl.view_line(c,row),0,c.cols,line[..])
+        for i in 0..n-str_len(want)+1 { if mem_cmp_bytes(&line[i],want,str_len(want)) == 0 { return true } }
+    }
+    return false
+}
+// The rest would wait for nothing. Shows what the terminal has.
+fn give_up() {
+    let g = window.current(m)
+    if g != null {
+        let c = &g.grid.cells
+        var line: [4096]u8
+        for row in 0..c.rows {
+            let n = cl.line_text(c,cl.view_line(c,row),0,c.cols,line[..])
+            if n > 0 { t.show(line[..n]); io_eprintln("") }
+        }
+    }
+    @syscall(231,1)
+}
+fn wait(want: *const u8) {
+    let end = os_clock_ns()+4000000000
+    while !sees(want) { if os_clock_ns() > end { t.check(false,want); give_up() }; turn() }
+}
+fn named(want: *const u8) {
+    let end = os_clock_ns()+4000000000
+    while !str_equal(&window.current(m).name,want) { if os_clock_ns() > end { t.same((&window.current(m).name)[..str_len(&window.current(m).name)],want,"name of the tab"); give_up() }; turn() }
+}
+fn alone(count: i64) {
+    let end = os_clock_ns()+4000000000
+    while m.count != count { if os_clock_ns() > end { t.check(false,"number of tabs"); give_up() }; turn() }
+}
+// What is typed before the shell noticed is lost, as in every terminal.
+fn interrupt() { trial.key(w,'c',COMMAND_CTRL); for i in 0..25 { turn() } }
+fn begun() {
+    let end = os_clock_ns()+4000000000
+    while window.current(m).state == tb.State.New && os_clock_ns() < end { turn() }
+    for i in 0..25 { turn() }
+}
+fn keyed(s: *const u8) { for b in s[..str_len(s)] { trial.key(w,b as u32,0) } }
+fn typed(s: *const u8) { keyed(s); trial.key(w,0xff0d,0) }
+fn picture(name: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
+    kit.refresh(w)
+    trial.settle(w)
+    t.check(trial.picture(w,&path),"picture")
+}
+fn question() -> bool { return w.popup.kind == input_of.PopupKind.Question }
+fn answer(yes: bool) {
+    // The keyboard begins on the harmless button.
+    if yes { trial.key(w,0xff09,0); trial.key(w,0xff0d,0) } else { trial.key(w,0xff1b,0) }
+}
+fn copy(from: *const u8, to: *const u8, mode: i64) {
+    let s = t.whole_file(from)
+    let fd = os_open(to,OS_O_WRONLY | OS_O_CREAT,mode)
+    t.check(fd >= 0 && os_write(fd,s.ptr,s.len) == s.len,to)
+    let _ = os_close(fd)
+    heap_free(s.ptr)
+}
+
+fn words() {
+    var b: [200]u8
+    var o = txt.Text { at:&b,room:200 }
+    names.command("/usr/bin/vim\0src/route.fsc\0"[..],"vim"[..],&o)
+    t.same(b[..o.len],"vim src/route.fsc","a command")
+    o.len = 0; names.command("/bin/sh\0/home/sam/bin/make\0test\0"[..],"make"[..],&o)
+    t.same(b[..o.len],"make test","a script")
+    o.len = 0; names.command("python\0tool.py\0"[..],"python"[..],&o)
+    t.same(b[..o.len],"python tool.py","a program that reads a file")
+    o.len = 0; names.command("a\x1b]0;x\x07\xe2\x80\xaeb\0"[..],"a"[..],&o)
+    t.same(b[..o.len],"a]0;xb","no controls in a name")
+    let good = ["/tmp/it's","/tmp/$(rm) b"]
+    o.len = 0; t.check(names.quoted(good[..],&o),"quotes")
+    t.same(b[..o.len],"'/tmp/it'\\''s' '/tmp/$(rm) b' ","paths for a shell")
+    let bad = ["/tmp/a\nrm"]
+    t.check(!names.quoted(bad[..],&o),"no line ends in a dropped name")
+    let three = ["a","b","c"]
+    o.len = 0; names.list(three[..],&o)
+    t.same(b[..o.len],"“a”, “b” and “c”","a list")
+    o.len = 0; names.ended(null,3,0,&o)
+    t.same(b[..o.len],"The shell has ended with code 3.","an end")
+    t.check(names.count_lines("a\r\nb\nc"[..]) == 3 && names.count_lines("a\n"[..]) == 1,"lines")
+}
+
+fn scenes() {
+    wait("trail-map")
+    named("trail-map")
+    typed("git status --short"); typed("ls"); typed("make test")
+    wait("Error 1")
+    typed("clear"); typed("git status --short"); typed("ls"); typed("make test")
+    wait("Error 1")
+    trial.key(w,'t',BOTH); wait("trail-map")
+    typed("sleep 50")
+    named("sleep 50")
+    trial.click(w,window.Id.NewTab,1)
+    t.check(m.count == 3 && m.now == 2,"the plus opens a tab")
+    wait("trail-map")
+    // A name of its own.
+    trial.right_click(w,window.Id.Tabs,m.tabs[2].row)
+    picture("tab-menu")
+    t.check(trial.choose(w,window.Id.Rename,m.tabs[2].row),"Rename in the menu")
+    picture("rename")
+    trial.type_text(w,"notes"[..])
+    trial.submit(w,false)
+    named("notes")
+    trial.click(w,window.Id.Tabs,m.tabs[1].row)
+    trial.right_click(w,window.Id.Tabs,m.tabs[1].row)
+    trial.choose(w,window.Id.Rename,m.tabs[1].row)
+    trial.type_text(w,"htop"[..])
+    trial.submit(w,false)
+    trial.click(w,window.Id.Tabs,m.tabs[0].row)
+    t.check(m.now == 0 && str_equal(&m.title,"trail-map – Larp"),"back to the first")
+    picture("larp")
+
+    // Finding.
+    trial.key(w,'f',BOTH)
+    trial.type_text(w,"elev"[..])
+    t.check(m.finding && window.find_bar(m,w,window.current(m)).note != null,"the find bar counts")
+    picture("find")
+    trial.type_text(w,"xyz"[..])
+    t.check(window.find_bar(m,w,window.current(m)).none,"nothing found")
+    trial.key(w,0xff1b,0)
+    t.check(!m.finding && kit.focused(w) == window.Id.Screen,"Escape closes the find bar")
+
+    // Menus. Their picture is made by the desktop check.
+    let c = &window.current(m).grid.cells
+    cl.select_all(c)
+    trial.right_click(w,window.Id.Screen,1)
+    t.check(trial.choose(w,window.Id.NewRow,1) && m.count == 4,"New tab in the menu")
+    wait("trail-map")
+    typed("exit 0")
+    alone(3)
+    cl.unselect(&window.current(m).grid.cells)
+    trial.click(w,window.Id.Tabs,m.tabs[0].row)
+
+    // Dragging a tab.
+    let first = m.tabs[0].row
+    trial.pull(w,window.Id.Tabs,first,1,true)
+    t.check(m.tabs[1].row == first && m.now == 1,"a dragged tab")
+    trial.pull(w,window.Id.Tabs,first,-1,true)
+    t.check(m.tabs[0].row == first && m.now == 0,"and back")
+}
+fn pasting() {
+    let g = window.current(m)
+    // This bash takes care of it itself.
+    window.paste(m,w,"echo a\necho b\n"[..])
+    t.check(!question(),"no question for a program with bracketed paste")
+    interrupt()
+    typed("cat")
+    named("cat")
+    g.term.bracketed = false
+    let text = "cd ~/Downloads\ntar xf trail-tools.tar.gz\n./install.sh"
+    window.paste(m,w,text[..str_len(text)])
+    trial.settle(w)
+    t.check(question(),"several lines are a question")
+    picture("paste")
+    answer(false)
+    t.check(!question() && m.paste == null && !sees("tar xf"),"Cancel pastes nothing")
+    window.paste(m,w,text[..str_len(text)])
+    trial.settle(w)
+    answer(true)
+    wait("tar xf trail-tools")
+    let files = ["/tmp/it's here"]
+    parts.act(w,kit.Action { kind:kit.ActionKind.Drop,id:window.Id.Screen,files:files[..] })
+    wait("'/tmp/it'\\''s here'")
+    interrupt()
+    named("trail-map")
+}
+fn closing() {
+    typed("clear")
+    typed("export WAIT=1; make test")
+    wait("21 passed")
+    named("make test")
+    trial.key(w,'w',BOTH)
+    t.check(question() && m.count == 3,"closing asks while a program runs")
+    t.same(w.popup.title[..str_len(w.popup.title)],"Stop “make test” and close the tab?","what it asks")
+    picture("close-running")
+    answer(false)
+    t.check(m.count == 3,"Keep open")
+    kit.close(w)
+    trial.settle(w)
+    t.check(question() && !w.done,"closing the window asks")
+    t.same(w.popup.title[..str_len(w.popup.title)],"Stop 2 programs and close the window?","for all tabs")
+    answer(false)
+    trial.key(w,'w',BOTH)
+    answer(true)
+    t.check(m.count == 2,"Stop and close")
+    trial.click(w,window.Id.Tabs,m.tabs[1].row)
+    trial.key(w,'w',BOTH)
+    t.check(!question() && m.count == 1,"a shell that waits closes at once")
+    interrupt()
+}
+fn ends() {
+    window.rename_now(m,"")
+    typed("clear")
+    typed("exit 3")
+    let end = os_clock_ns()+4000000000
+    while window.current(m).state == tb.State.Running && os_clock_ns() < end { turn() }
+    t.check(window.current(m).code == 3 && kit.has(w,window.Id.Again),"the end with an error stays")
+    picture("ended")
+    trial.click(w,window.Id.Again,1)
+    begun()
+    typed("echo ag''ain")
+    wait("again")
+    let _ = env_set("SHELL","/usr/bin/fish-that-is-gone")
+    trial.key(w,'t',BOTH)
+    turn(); turn()
+    t.check(window.current(m).state == tb.State.Failed && kit.has(w,window.Id.Bash),"a shell that is not there")
+    picture("failed")
+    trial.click(w,window.Id.Bash,1)
+    begun()
+    typed("echo it''works")
+    wait("itworks")
+    let _ = env_set("SHELL","/usr/bin/bash")
+    typed("exit")
+    alone(1)
+}
+fn full_screen() {
+    typed("vim -u NONE -N -c 'set mouse=a laststatus=2' /tmp/home/Projects/trail-map/route.fsc")
+    wait("route.fsc")
+    named("vim -u NONE -N -c set mouse=a laststatus=2 /tmp/home/Projects/trail-map/route.fsc")
+    t.same((&m.title)[..str_len(&m.title)],"vim – Larp","title for a program")
+    let g = window.current(m)
+    let end = os_clock_ns()+5000000000
+    while g.term.mouse as i64 == 0 && os_clock_ns() < end { turn() }
+    keyed("ione"); trial.key(w,0xff0d,0); keyed("two"); trial.key(w,0xff1b,0)
+    wait("two")
+    // A click in vim moves its cursor.
+    let e = kit.AreaEvent { kind:kit.AreaKind.Down,x:12,y:14,button:1,count:1,data:(&g.grid) as *void }
+    var up = e
+    up.kind = kit.AreaKind.Up
+    t.check(window.input(m,w,&e) && window.input(m,w,&up),"vim gets the mouse")
+    let before = os_clock_ns()+3000000000
+    while g.grid.cells.row != 0 && os_clock_ns() < before { turn() }
+    t.check(g.grid.cells.row == 0,"and goes there")
+    trial.resize(w,700,420)
+    let rows = g.grid.cells.rows
+    let until = os_clock_ns()+3000000000
+    while !sees("[+]") && os_clock_ns() < until { turn() }
+    t.check(rows < 25 && sees("[+]"),"vim follows the size")
+    typed(":q!")
+    named("trail-map")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    var style = kit.Style {}
+    var scale = 100
+    var light = false
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    words()
+    for f in ["/tmp/home/Projects",PLACE,"/tmp/home/bin"] { @syscall(83,f,448) }
+    copy("/tests/larp/bashrc","/tmp/home/.bashrc",384)
+    copy("/tests/larp/make","/tmp/home/bin/make",448)
+    let _ = env_set("SHELL","/usr/bin/bash")
+    m = window.new_model(PLACE,(null as **const u8)[..0])
+    var p = window.program()
+    p.style = &style
+    w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
+    if w == null || m == null { t.check(false,"window"); return 1 }
+    scenes()
+    pasting()
+    closing()
+    ends()
+    if out == null { full_screen() }
+    typed("exit")
+    let end = os_clock_ns()+5000000000
+    while !w.done && os_clock_ns() < end { turn() }
+    t.check(w.done,"the last tab closes the window")
+    trial.close(w)
+    window.sweep()
+    return t.result()
+}

@@ -34,3 +34,12 @@ speed/larp speed/explorer: speed/%: $(BUILD)/tests/%/speed
 	mkdir -p build/speed-$*/2
 	$(ISOLATE) $(DRIVES) --bind $(abspath build/speed-$*) /work --bind $(abspath build/speed-$*/2) /work2 --chdir /tmp/home \
 		--ro-bind $(abspath tests) /tests /usr/bin/timeout 120 /suite/tests/$*/speed
+
+# The window of Larp without a display, in both themes and at two sizes.
+LOOKS := 100-dark 100-light 200-dark
+.PHONY: pictures $(LOOKS:%=pictures/%)
+pictures: $(LOOKS:%=pictures/%)
+$(LOOKS:%=pictures/%): pictures/%: $(BUILD)/tests/larp/window
+	mkdir -p build/pictures/$*
+	$(ISOLATE) --bind $(abspath build/pictures/$*) /work --ro-bind $(abspath tests) /tests --chdir /tmp/home \
+		/usr/bin/timeout 60 /suite/tests/larp/window /work $(subst -, ,$*)

@@ -1,0 +1,6 @@
+#!/bin/sh
+printf 'ficshc src/main.fsc -o build/trail-map\n\033[33mwarning:\033[0m src/route.fsc:41: unused variable '"'slope'"'\nrunning 48 tests\n'
+printf '\033[32mok\033[0m    route       18 passed\n\033[32mok\033[0m    tiles       21 passed\n'
+if [ -n "$WAIT" ]; then sleep 60; fi
+printf '\033[31mFAIL\033[0m  elevation    8 passed, 1 failed\n      \033[2mtests/elevation.fsc:77: expected 1284, got 1248\033[0m\n\033[31mmake: *** [Makefile:12: test] Error 1\033[0m\n'
+exit 2
