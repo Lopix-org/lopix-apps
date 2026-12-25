@@ -263,6 +263,26 @@ fn the_trash() {
     while window.active(m).state == pn.State.Reading { if late(end,"private") { break }; turn() }
     picture("explorer-denied")
 }
+// Helpers that die, as a broken picture may do to them, take nothing with them.
+fn helpers_die() {
+    if views.pool == null { t.check(false,"helpers"); return }
+    for &h in views.pool.helpers { if h.pid > 0 { @syscall(62,h.pid,9) } }
+    views.program = "/usr/bin/false"
+    let end = soon()
+    for i in 0..3 {
+        world.folder("/tmp/w/more")
+        let name = [47,'a'+i as u8,'.','j','p','g',0]
+        var b: [64]u8
+        var path = txt.Text { at:&b,room:64 }
+        txt.add(&path,"/tmp/w/more"); txt.add(&path,&name)
+        world.file(&b,"no picture at all")
+    }
+    window.go(m,w,"/tmp/w/more",null); read()
+    for i in 0..5 { turn() }
+    while (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && !late(end,"helpers that died") { turn() }
+    t.check(window.active(m).l.row_count == 3,"the window goes on")
+    views.program = null
+}
 // A drive that has no room left: nothing is half there, and what was copied stays.
 fn full_drive() {
     let was = m.drives[1]
@@ -364,6 +384,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     searching()
     the_trash()
     full_drive()
+    helpers_die()
     if out != null { moments() }
     trial.close(w)
     window.sweep()
