@@ -1,0 +1,109 @@
+// Records what programs write, and asks tmux what the screen has to look like
+// then. Not a test: `make -f records.mk records TMUX=...`.
+// NAME.1 is the output up to the first pause, NAME.1.want the screen after it,
+// NAME.2 what came after the next keys, and so on.
+import std.io
+import std.mem
+import std.os
+import std.process
+import larp.shell as shell
+import larp.term as term
+import shared.text as txt
+import lopix.ui.cells as cl
+
+const COLS = 80
+const ROWS = 24
+var cells: cl.Cells
+var screen: term.Term
+
+fn path(b: *txt.Text, name: *const u8, stage: i64, end: *const u8) -> *u8 {
+    b.len = 0
+    txt.add(b,"/records/")
+    txt.add(b,name)
+    txt.add_byte(b,'.')
+    if stage > 0 { txt.add_number(b,stage) }
+    txt.add(b,end)
+    return b.at
+}
+fn run(line: *const u8) -> bool {
+    let argv: [3]*const u8 = ["/bin/sh","-c",line]
+    var opts: ProcOpts
+    var st: ProcStatus
+    return proc_run(argv[..],&opts,&st) == 0 && st.exited && st.exit_code == 0
+}
+// Until nothing came for a while.
+fn settle(s: *shell.Shell, fd: i64) {
+    var b: [65536]u8
+    while shell.wait_shell(s,700) {
+        let n = shell.take_output(s,b[..])
+        if n < 0 { return }
+        if n == 0 { if shell.has_ended(s) { return }; continue }
+        let _ = io_write_all(fd,&b,n)
+        term.feed(&screen,b[..n])
+        shell.give_answer(s,term.answers(&screen))
+        shell.give_more(s)
+    }
+}
+// Program, and the keys for each stage. ^ and a letter is that letter with Ctrl.
+fn record(name: *const u8, line: *const u8, stages: []const *const u8) -> bool {
+    var b_room: [2048]u8
+    var b = txt.Text { at:&b_room,room:2048 }
+    var s: shell.Shell
+    if !cl.open_cells(&cells,COLS,ROWS,1000) { return false }
+    defer cl.close_cells(&cells)
+    term.open_term(&screen,&cells)
+    let argv: [3]*const u8 = ["/bin/sh","-c",line]
+    if shell.start_shell(&s,argv[..],"/tmp/home",COLS,ROWS) != 0 { return false }
+    defer shell.close_shell(&s)
+    var all_room: [2048]u8
+    var all = txt.Text { at:&all_room,room:2048 }
+    txt.add(&all,"cat")
+    for i, keys in stages {
+        var k = 0
+        while keys[k] != 0 {
+            var one = [keys[k]]
+            if one[0] == '^' { k += 1; one[0] = keys[k] & 31 }
+            shell.give(&s,one[..])
+            k += 1
+        }
+        let fd = os_open(path(&b,name,i+1,""),OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+        if fd < 0 { return false }
+        settle(&s,fd)
+        let _ = os_close(fd)
+        txt.add_byte(&all,' ')
+        txt.add(&all,path(&b,name,i+1,""))
+        // The same bytes in tmux, raw, and then the cells and the cursor.
+        var c_room: [2048]u8
+        var c = txt.Text { at:&c_room,room:2048 }
+        txt.add(&c,"/tmux -L w -f /records/tmux.conf new-session -d -x 80 -y 24 'stty raw -echo; ")
+        txt.add(&c,all.at)
+        txt.add(&c,"; /tmux -L w wait-for -S drawn; cat >/dev/null' && /tmux -L w wait-for drawn && sleep 0.3 && /tmux -L w capture-pane -e -N -p >")
+        txt.add(&c,path(&b,name,i+1,".want"))
+        txt.add(&c," && /tmux -L w display-message -p '#{cursor_y} #{cursor_x} #{alternate_on}' >>")
+        txt.add(&c,b.at)
+        txt.add(&c," && /tmux -L w kill-server")
+        if !run(c.at) { io_eprintln("tmux did not do it"); return false }
+    }
+    io_print("recorded ")
+    io_println(name)
+    return true
+}
+var only: *const u8
+fn wanted(name: *const u8) -> bool { return only == null || str_equal(only,name) }
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { only = argv[1] }
+    let vim: [4]*const u8 = ["",":set number incsearch hlsearch^M/two^M","4G2ddOnew line \xe6\x9d\xb1\xe4\xba\xac^[:vsplit^M^F",":q!^M:q!^M"]
+    let htop: [3]*const u8 = ["","^[OB^[OBh","qq"]
+    let less: [4]*const u8 = ["","  j/line 77^M","G","q"]
+    let shells: [3]*const u8 = ["ls -la --color=always /usr/lib/systemd | head -40^M","seq 1 60^Mprintf '\\033[1;31mred\\033[0m'^M","^R^Cexit^M"]
+    let tmux: [4]*const u8 = ["","ls --color=always /^M^B%","^B\"echo hello; seq 1 50^M^Bo","exit^Mexit^Mexit^M"]
+    let git: [2]*const u8 = ["","q"]
+    if wanted("vim") && !record("vim","vim -u NONE -c 'syntax on' /records/text.c",vim[..]) { return 1 }
+    if wanted("htop") && !record("htop","htop --user=sam --filter=htop",htop[..]) { return 1 }
+    if wanted("less") && !record("less","seq -f 'line %g' 1 200 | less",less[..]) { return 1 }
+    if wanted("bash") && !record("bash","bash --norc",shells[..]) { return 1 }
+    if wanted("fish") && !record("fish","fish --no-config",shells[..]) { return 1 }
+    if wanted("tmux") && !record("tmux","/tmux -L inner -f /dev/null new-session 'bash --norc'",tmux[..]) { return 1 }
+    if wanted("nano") && !record("nano","nano /records/text.c",git[..1]) { return 1 }
+    return 0
+}

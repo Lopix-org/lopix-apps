@@ -1,0 +1,25 @@
+drwxr-xr-x 1 nobody nobody      50 Nov 10 09:15 [1m[34mssh_config.d[0m                    
+drwxr-xr-x 1 nobody nobody      44 Nov 10 09:15 [1m[34msshd_config.d[0m                   
+drwxr-xr-x 1 nobody nobody   29526 Dec 22 21:49 [1m[34msystem[0m                          
+drwxr-xr-x 1 nobody nobody      58 Nov 26 05:37 [1m[34msystem-environment-generators[0m   
+drwxr-xr-x 1 nobody nobody    1154 Dec 11 15:55 [1m[34msystem-generators[0m               
+drwxr-xr-x 1 nobody nobody      68 Nov 10 09:15 [1m[34msystem-preset[0m                   
+drwxr-xr-x 1 nobody nobody      28 May 21  2026 [1m[34msystem-shutdown[0m                 
+drwxr-xr-x 1 nobody nobody       0 Apr 22  2026 [1m[34msystem-sleep[0m                    
+drwxr-xr-x 1 nobody nobody      58 Dec 11 15:55 [1m[34msystem.conf.d[0m                   
+-rwxr-xr-x 1 nobody nobody  180616 Nov  5 07:36 [1m[32msystemd[0m                         
+-rwxr-xr-x 1 nobody nobody   31640 Nov  5 07:36 [1m[32msystemd-backlight[0m               
+-rwxr-xr-x 1 nobody nobody   19152 Nov  5 07:36 [1m[32msystemd-battery-check[0m           
+-rwxr-xr-x 1 nobody nobody   19328 Nov  5 07:36 [1m[32msystemd-binfmt[0m                  
+-rwxr-xr-x 1 nobody nobody   32048 Nov  5 07:36 [1m[32msystemd-bless-boot[0m              
+-rwxr-xr-x 1 nobody nobody   15056 Nov  5 07:36 [1m[32msystemd-boot-check-no-failures[0m  
+-rwxr-xr-x 1 nobody nobody   27656 Nov  5 07:36 [1m[32msystemd-bsod[0m                    
+-rwxr-xr-x 1 nobody nobody   27480 Nov  5 07:36 [1m[32msystemd-clonesetup[0m              
+-rwxr-xr-x 1 nobody nobody  108936 Nov  5 07:36 [1m[32msystemd-coredump[0m                
+lrwxrwxrwx 1 nobody nobody      28 Nov  5 07:36 [1m[36msystemd-cryptsetup[0m -> ../../bin/
+systemd-cryptsetup  
+-rwxr-xr-x 1 nobody nobody  171328 Nov  5 07:36 [1m[32msystemd-executor[0m                
+-rwxr-xr-x 1 nobody nobody   40168 Nov  5 07:36 [1m[32msystemd-export[0m                  
+-rwxr-xr-x 1 nobody nobody   27720 Nov  5 07:36 [1m[32msystemd-factory-reset[0m           
+sam@lopix ~>        
+23 13 0

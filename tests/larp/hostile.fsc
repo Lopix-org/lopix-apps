@@ -1,0 +1,120 @@
+// Broken, endless and hostile output. Whatever comes, the terminal stays whole,
+// its memory has a limit and its answers are only those with numbers.
+import std.math
+import std.mem
+import std.os
+import help.check as t
+import larp.term as term
+import lopix.ui.cells as cl
+
+const COLS = 61
+const ROWS = 17
+var c: cl.Cells
+var s: term.Term
+var r: Rng64
+
+fn whole(name: *const u8) {
+    var ok = c.row >= 0 && c.row < c.rows && c.col >= 0 && c.col <= c.cols && c.kept <= c.limit
+    ok = ok && s.top >= 0 && s.top < s.bottom && s.bottom <= c.rows && s.count >= 0 && s.count < term.NUMBERS
+    ok = ok && s.words_len <= term.WORDS && s.title.len <= term.TITLE && s.title_count <= term.TITLES
+    for i in 0..c.rows {
+        let l = &c.screen[i]
+        for j in 0..c.cols {
+            let look = l.cells[j].look
+            // Both halves of a wide letter or none.
+            if (look & cl.WIDE) != 0 && (j+1 == c.cols || (l.cells[j+1].look & cl.TAIL) == 0) { ok = false }
+            if (look & cl.TAIL) != 0 && (j == 0 || (l.cells[j-1].look & cl.WIDE) == 0) { ok = false }
+            let a = cl.letter_base(l.cells[j].letter)
+            if (a != 0 && a < 32) || (a >= 127 && a < 160) { ok = false }
+        }
+    }
+    // ESC [ ] ? > ; : digits, a to f, and the letters at the end. No new line, no words.
+    let answers = term.answers(&s)
+    for b in answers {
+        var fine = b == 27 || b == 7 || b == '\\' || b == '/' || b == '$'
+        for a in "[]?>;:0123456789abcdefrgyRnt"[..] { if a == b { fine = true } }
+        if !fine { ok = false }
+    }
+    t.check(ok,name)
+}
+fn pick(n: i64) -> i64 { return (rng_next(&r) >> 1) as i64%n }
+
+const PARTS = "\x1b[ \x1b] \x1b( \x1bP \x1b\\ \x1b \x07 ? > = < ; : ! $ 0 1 2 4 7 38 48 58 1049 2026 1006 65535 99999999999999999999 m h l H J K L M P @ X S T r s u b d G q p t c n g Z I \r \n \x08 \t \x0e \x18 \x9b \xe6\x9d\xb1 \xcc\x81 \xe6 \xff \xf0\x9f\x98\x80 text x ]52;c;? ]11;? ]4;1;? 22;0 23;0 21 18 "
+fn mixed(out: []u8) -> i64 {
+    var starts: [128]i64
+    var ends: [128]i64
+    var count = 0
+    let all = PARTS[..]
+    var from = 0
+    for i, b in all { if b == ' ' { starts[count] = from; ends[count] = i; count += 1; from = i+1 } }
+    var n = 0
+    while n < out.len-32 {
+        let k = pick(count)
+        mem_copy_bytes(&out[n],all.ptr+starts[k],ends[k]-starts[k])
+        n += ends[k]-starts[k]
+    }
+    return n
+}
+fn main() -> i64 {
+    rng_init(&r,20261224)
+    t.check(cl.open_cells(&c,COLS,ROWS,200),"opens")
+    term.open_term(&s,&c)
+    var b: [8192]u8
+    // Noise, then sequences put together from parts in a wrong order.
+    for i in 0..600 {
+        for &x in b { *x = rng_next(&r) as u8 }
+        term.feed(&s,b[..])
+        whole("noise")
+    }
+    for i in 0..3000 {
+        let n = mixed(b[..])
+        term.feed(&s,b[..n])
+        whole("parts in a wrong order")
+        if i%50 == 0 {
+            t.check(cl.resize_cells(&c,2+pick(200),1+pick(60)),"another size in the middle of it")
+            if pick(2) == 0 { term.resized(&s) }
+        }
+        if t.failures > 3 { return 1 }
+    }
+    // Recorded output with damage: bytes changed, lost and cut off.
+    let names: [6]*const u8 = ["/tests/larp/records/vim.3","/tests/larp/records/htop.2","/tests/larp/records/less.2",
+        "/tests/larp/records/tmux.3","/tests/larp/records/fish.1","/tests/larp/records/nano.1"]
+    for name in names {
+        let f = t.whole_file(name)
+        t.check(f.len > 500,"a recording")
+        for k in 0..200 {
+            var n = 0
+            for x in f {
+                let luck = pick(100)
+                if luck == 0 { continue }
+                b[n] = x
+                if luck == 1 { b[n] = rng_next(&r) as u8 }
+                n += 1
+                if n == 8192 { break }
+            }
+            term.feed(&s,b[..pick(n)])
+            whole("damaged recording")
+        }
+        if f.ptr != null { heap_free(f.ptr) }
+    }
+    // Sequences without an end do not make the terminal dead for ever.
+    let endless: [5]*const u8 = ["\x1b]2;","\x1b]52;c;","\x1bP","\x1b_","\x1b[1;"]
+    for e in endless {
+        term.feed(&s,"\x1bc"[..])
+        term.feed(&s,e[..str_len(e)])
+        mem_set_bytes(&b,'1',8192)
+        for i in 0..140 { term.feed(&s,b[..]) }
+        whole("without an end")
+        term.feed(&s,"H\x1b[2J\x1b[Halive"[..])
+        var line: [512]u8
+        let n = cl.line_text(&c,cl.view_line(&c,0),0,5,line[..])
+        t.same(line[..n],"alive","works again")
+    }
+    // The most expensive things that a few bytes can ask for.
+    let from = os_clock_ns()
+    for i in 0..2000 { term.feed(&s,"x\x1b[65535b\x1b[65535S\x1b[65535T\x1b[65535L\x1b[65535M\x1b[65535@\x1b[65535P\x1b[65535I"[..]) }
+    t.check(os_clock_ns()-from < 5000000000,"large numbers are not slow")
+    whole("large numbers")
+    cl.close_cells(&c)
+    return t.result()
+}

@@ -1,0 +1,108 @@
+// Real output of vim, htop, less, tmux, nano, bash and fish gives the same
+// cells and cursor as in tmux, which is another terminal by other people.
+import std.io
+import std.mem
+import help.check as t
+import larp.term as term
+import lopix.ui.cells as cl
+import shared.text as txt
+
+const COLS = 80
+const ROWS = 24
+var c: cl.Cells
+var s: term.Term
+var other: cl.Cells
+var want: term.Term
+
+fn number(s: []const u8, at: *i64) -> i64 {
+    var n = 0
+    while *at < s.len && s[*at] >= '0' && s[*at] <= '9' { n = n*10+(s[*at]-'0') as i64; *at += 1 }
+    *at += 1
+    return n
+}
+fn empty(q: *const cl.Cell) -> bool { return q.letter == 0 || q.letter == ' ' }
+fn equal(a: *const cl.Cell, b: *const cl.Cell) -> bool {
+    if a.back != b.back { return false }
+    // Color and bold of nothing cannot be seen.
+    let seen = cl.UNDERLINE | cl.STRIKE | cl.INVERSE
+    if empty(a) && empty(b) { return (a.look & seen) == (b.look & seen) }
+    return a.letter == b.letter && a.fore == b.fore && a.look == b.look
+}
+// The answer of tmux: a line for each row with its colors, then the cursor.
+fn compare(name: *const u8, w: []const u8) {
+    cl.close_cells(&other)
+    t.check(cl.open_cells(&other,COLS,ROWS,0),"opens")
+    term.open_term(&want,&other)
+    var i = 0
+    for row in 0..ROWS {
+        let from = i
+        while i < w.len && w[i] != 10 { i += 1 }
+        cl.place_cursor(&other,row,0)
+        term.feed(&want,w[from..i])
+        i += 1
+    }
+    let row = number(w,&i)
+    let col = number(w,&i)
+    let second = number(w,&i)
+    var bad = 0
+    for r in 0..ROWS {
+        for k in 0..COLS {
+            if !equal(&c.screen[r].cells[k],&other.screen[r].cells[k]) {
+                bad += 1
+                if bad == 1 {
+                    let have = &c.screen[r].cells[k]
+                    let right = &other.screen[r].cells[k]
+                    io_eprint(name); io_eprint(" row "); io_print_error(r); io_eprint(" col "); io_print_error(k)
+                    io_eprint(" has "); io_print_error(have.letter as i64); io_eprint(" "); io_print_error(have.fore as i64); io_eprint(" "); io_print_error(have.back as i64); io_eprint(" "); io_print_error(have.look as i64)
+                    io_eprint(" wants "); io_print_error(right.letter as i64); io_eprint(" "); io_print_error(right.fore as i64); io_eprint(" "); io_print_error(right.back as i64); io_eprint(" "); io_print_error(right.look as i64); io_eprint("\n")
+                }
+            }
+        }
+    }
+    t.check(bad == 0,name)
+    if c.row != row || min(c.col,COLS-1) != min(col,COLS-1) {
+        io_eprint(name); io_eprint(" cursor "); io_print_error(c.row); io_eprint(","); io_print_error(c.col)
+        io_eprint(" wants "); io_print_error(row); io_eprint(","); io_print_error(col); io_eprint("\n")
+        t.check(false,"cursor")
+    }
+    t.check(c.alternate == (second == 1),"which screen")
+}
+fn min(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn io_print_error(n: i64) {
+    var room: [32]u8
+    var x = txt.Text { at:&room,room:32 }
+    txt.add_number(&x,n)
+    io_eprint(&room)
+}
+fn main() -> i64 {
+    let names: [7]*const u8 = ["vim","htop","less","bash","fish","tmux","nano"]
+    var stages = 0
+    for name in names {
+        cl.close_cells(&c)
+        t.check(cl.open_cells(&c,COLS,ROWS,1000),"opens")
+        term.open_term(&s,&c)
+        for stage in 1..10 {
+            var room: [128]u8
+            var path = txt.Text { at:&room,room:128 }
+            txt.add(&path,"/tests/larp/records/")
+            txt.add(&path,name)
+            txt.add(&path,".")
+            txt.add_number(&path,stage)
+            let bytes = t.whole_file(&room)
+            if bytes.ptr == null { t.check(stage > 1,"a recording"); break }
+            // In parts of 7 bytes, so that sequences are cut everywhere.
+            var i = 0
+            while i < bytes.len { let end = min(bytes.len,i+7); term.feed(&s,bytes[i..end]); i = end }
+            heap_free(bytes.ptr)
+            txt.add(&path,".want")
+            let w = t.whole_file(&room)
+            compare(&room,w)
+            if w.ptr != null { heap_free(w.ptr) }
+            stages += 1
+        }
+    }
+    t.check(stages >= 20,"all recordings are there")
+    cl.close_cells(&c)
+    cl.close_cells(&other)
+    return t.result()
+}

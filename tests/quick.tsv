@@ -1,0 +1,5 @@
+# Tests without a window. One line is one test: tests/NAME.fsc
+larp/screen
+larp/hostile
+larp/records
+larp/shell

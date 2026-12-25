@@ -1,0 +1,229 @@
+// Keys, mouse, paste and focus as the bytes that a program in a terminal
+// expects. The other direction is larp.term. No window.
+import std.math
+import std.mem
+import larp.term as term
+
+const SHIFT = 1u32
+const CTRL = 4u32
+const ALT = 8u32
+// The longest that key and mouse write.
+const KEY_ROOM = 64
+
+struct Out { at: *u8, len: i64 }
+fn add(o: *Out, b: u8) { if o.len < KEY_ROOM { o.at[o.len] = b; o.len += 1 } }
+fn add_text(o: *Out, s: *const u8) { for b in s[..str_len(s)] { add(o,b) } }
+fn add_number(o: *Out, n: i64) {
+    if n >= 10 { add_number(o,n/10) }
+    add(o,('0'+n%10) as u8)
+}
+
+// A key by its X11 name. Returns the bytes in out, 0 for a key that is none of
+// ours, like Shift alone. Letters without Ctrl and Alt come as text instead.
+fn key(t: *const term.Term, sym: u32, mods: u32, out: *u8) -> i64 {
+    var o = Out { at:out }
+    let shift = (mods & SHIFT) != 0
+    let ctrl = (mods & CTRL) != 0
+    let alt = (mods & ALT) != 0
+    var with = 1
+    if shift { with += 1 }
+    if alt { with += 2 }
+    if ctrl { with += 4 }
+    match plain_key(sym) as i64 {
+        0xff0d => {
+            if alt { add(&o,27) }
+            add(&o,13)
+            if t.line_mode { add(&o,10) }
+        }
+        0xff08 => {
+            if alt { add(&o,27) }
+            if ctrl { add(&o,8) } else { add(&o,127) }
+        }
+        0xff09 => {
+            if alt { add(&o,27) }
+            if shift { add_text(&o,"\x1b[Z") } else { add(&o,9) }
+        }
+        0xfe20 => { add_text(&o,"\x1b[Z") }
+        0xff1b => { if alt { add(&o,27) }; add(&o,27) }
+        0xff52 => { arrow(t,&o,'A',with) }
+        0xff54 => { arrow(t,&o,'B',with) }
+        0xff53 => { arrow(t,&o,'C',with) }
+        0xff51 => { arrow(t,&o,'D',with) }
+        0xff57 => { arrow(t,&o,'F',with) }
+        0xff50 => { arrow(t,&o,'H',with) }
+        0xff63 => { numbered(&o,2,with) }
+        0xffff => { numbered(&o,3,with) }
+        0xff55 => { numbered(&o,5,with) }
+        0xff56 => { numbered(&o,6,with) }
+        0xffbe,0xffbf,0xffc0,0xffc1 => {
+            let letter = ('P'+(sym-0xffbe)) as u8
+            if with == 1 { add_text(&o,"\x1bO"); add(&o,letter) } else { arrow(t,&o,letter,with) }
+        }
+        0xffc2 => { numbered(&o,15,with) }
+        0xffc3,0xffc4,0xffc5,0xffc6,0xffc7 => { numbered(&o,17+(sym-0xffc3) as i64,with) }
+        0xffc8,0xffc9 => { numbered(&o,23+(sym-0xffc8) as i64,with) }
+        _ => { if ctrl || alt { letter_key(&o,sym,ctrl,alt) } }
+    }
+    return o.len
+}
+// The keys of the number block that move are the usual ones.
+fn plain_key(sym: u32) -> u32 {
+    match sym as i64 {
+        0xff8d => { return 0xff0d }
+        0xff95 => { return 0xff50 }
+        0xff96 => { return 0xff51 }
+        0xff97 => { return 0xff52 }
+        0xff98 => { return 0xff53 }
+        0xff99 => { return 0xff54 }
+        0xff9a => { return 0xff55 }
+        0xff9b => { return 0xff56 }
+        0xff9c => { return 0xff57 }
+        0xff9e => { return 0xff63 }
+        0xff9f => { return 0xffff }
+        _ => { return sym }
+    }
+}
+fn arrow(t: *const term.Term, o: *Out, letter: u8, with: i64) {
+    if with > 1 { add_text(o,"\x1b[1;"); add_number(o,with) }
+    else if t.arrows { add_text(o,"\x1bO") }
+    else { add_text(o,"\x1b[") }
+    add(o,letter)
+}
+fn numbered(o: *Out, n: i64, with: i64) {
+    add_text(o,"\x1b[")
+    add_number(o,n)
+    if with > 1 { add(o,';'); add_number(o,with) }
+    add(o,'~')
+}
+fn letter_key(o: *Out, sym: u32, ctrl: bool, alt: bool) {
+    // Letters above 127 have their own numbers as keys, or 0x1000000 more.
+    var c = sym
+    if c >= 0x1000000 { c -= 0x1000000 }
+    else if c >= 256 { return }
+    if c < 32 || (c >= 127 && c < 160) || c > 0x10ffff { return }
+    if !ctrl {
+        add(o,27)
+        letter_bytes(o,c)
+        return
+    }
+    if c >= 'a' && c <= 'z' { c -= 96 }
+    else if c >= '@' && c <= '_' { c -= 64 }
+    else if c == ' ' || c == '2' || c == '`' { c = 0 }
+    else if c >= '3' && c <= '7' { c = c-'3'+27 }
+    else if c == '8' || c == '?' { c = 127 }
+    else if c == '/' || c == '-' { c = 31 }
+    else if c == '~' { c = 30 }
+    else if c > 127 { return }
+    if alt { add(o,27) }
+    add(o,c as u8)
+}
+fn letter_bytes(o: *Out, c: u32) {
+    if c < 128 { add(o,c as u8); return }
+    if c < 0x800 { add(o,(0xc0 | c >> 6) as u8) }
+    else {
+        if c < 0x10000 { add(o,(0xe0 | c >> 12) as u8) }
+        else { add(o,(0xf0 | c >> 18) as u8); add(o,(0x80 | (c >> 12 & 63)) as u8) }
+        add(o,(0x80 | (c >> 6 & 63)) as u8)
+    }
+    add(o,(0x80 | (c & 63)) as u8)
+}
+
+// ---- Mouse ----
+
+enum Move { Down, Up, Move, Wheel }
+// Whether the program wants this one. Otherwise it is for selecting text.
+fn wants_mouse(t: *const term.Term) -> bool { return t.mouse != term.Mouse.None }
+// Button is 1 to 3 as in X11, 0 for none, and for the wheel 4 to 7. Row and col
+// count from 0. Returns the bytes in out, 0 when the program did not ask for it.
+fn mouse(t: *const term.Term, kind: Move, button: i64, row: i64, col: i64, mods: u32, out: *u8) -> i64 {
+    let c = t.cells
+    var o = Out { at:out }
+    var n = button-1
+    match t.mouse {
+        term.Mouse.None => { return 0 }
+        term.Mouse.Press => { if kind != Move.Down { return 0 } }
+        term.Mouse.Click => { if kind == Move.Move { return 0 } }
+        term.Mouse.Drag => { if kind == Move.Move && button == 0 { return 0 } }
+        term.Mouse.All => {}
+    }
+    if kind == Move.Wheel { n = button-4+64 }
+    else if button < 0 || button > 3 { return 0 }
+    if button == 0 { n = 3 }
+    if kind == Move.Move { n += 32 }
+    if t.mouse != term.Mouse.Press {
+        if (mods & SHIFT) != 0 { n += 4 }
+        if (mods & ALT) != 0 { n += 8 }
+        if (mods & CTRL) != 0 { n += 16 }
+    }
+    let x = max_i64(0,min_i64(col,c.cols-1))+1
+    let y = max_i64(0,min_i64(row,c.rows-1))+1
+    if t.sgr {
+        add_text(&o,"\x1b[<")
+        add_number(&o,n)
+        add(&o,';')
+        add_number(&o,x)
+        add(&o,';')
+        add_number(&o,y)
+        if kind == Move.Up { add(&o,'m') } else { add(&o,'M') }
+        return o.len
+    }
+    // The old way has one byte for each and does not say which button went up.
+    if x > 223 || y > 223 { return 0 }
+    if kind == Move.Up { n = (n & ~3) | 3 }
+    add_text(&o,"\x1b[M")
+    add(&o,(32+n) as u8)
+    add(&o,(32+x) as u8)
+    add(&o,(32+y) as u8)
+    return o.len
+}
+// The wheel in a full-screen program without a mouse, such as less: arrows.
+fn wheel_arrows(t: *const term.Term) -> bool { return t.cells.alternate && t.wheel_keys && t.mouse == term.Mouse.None }
+
+fn focus(t: *const term.Term, on: bool, out: *u8) -> i64 {
+    var o = Out { at:out }
+    if !t.focus { return 0 }
+    if on { add_text(&o,"\x1b[I") } else { add_text(&o,"\x1b[O") }
+    return o.len
+}
+
+// ---- Paste ----
+
+// As much as the clipboard of the library takes.
+const PASTE_LIMIT = 16777216
+fn new_paste(n: i64) -> *u8 {
+    if n < 1 || n > PASTE_LIMIT { return null }
+    return heap_alloc(n+16)
+}
+// The bytes for a pasted text. Lines end as with the Enter key. Controls are
+// left out, so that a text can neither press keys nor end the marks around it.
+// The result is for heap_free, empty without memory or text
+// and for one above the limit.
+fn pasted(t: *const term.Term, s: []const u8) -> []u8 {
+    let out = new_paste(s.len)
+    if out == null { return (null as *u8)[..0] }
+    var n = 0
+    if t.bracketed { mem_copy_bytes(out,"\x1b[200~",6); n = 6 }
+    var i = 0
+    while i < s.len {
+        var b = s[i]
+        if b == 13 && i+1 < s.len && s[i+1] == 10 { i += 1 }
+        if b == 10 { b = 13 }
+        // C1 controls are two bytes, 0xc2 and one below 0xa0.
+        if b == 0xc2 && i+1 < s.len && s[i+1] >= 0x80 && s[i+1] < 0xa0 { i += 2; continue }
+        if (b >= 32 && b != 127) || b == 9 || b == 13 { out[n] = b; n += 1 }
+        i += 1
+    }
+    if t.bracketed { mem_copy_bytes(out+n,"\x1b[201~",6); n += 6 }
+    return out[..n]
+}
+// Lines that a shell would run at once. The window asks before that.
+fn lines_run(t: *const term.Term, s: []const u8) -> i64 {
+    if t.bracketed { return 0 }
+    var n = 0
+    var i = 0
+    while i < s.len {
+        if s[i] == 10 || (s[i] == 13 && !(i+1 < s.len && s[i+1] == 10)) { n += 1 }
+        i += 1
+    }
+    return n
+}

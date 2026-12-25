@@ -1,0 +1,132 @@
+// Real programs on a pseudo terminal, in the sandbox.
+import std.env
+import std.mem
+import std.os
+import help.check as t
+import larp.shell as shell
+
+var out: [1048576]u8
+var len: i64
+// Until want came. False after ten seconds.
+fn wait_for(s: *shell.Shell, want: *const u8) -> bool {
+    let end = os_clock_ns()+10000000000
+    let k = str_len(want)
+    loop {
+        for i in 0..len-k+1 { if mem_cmp_bytes(&out[i],want,k) == 0 { return true } }
+        if os_clock_ns() > end { return false }
+        shell.wait_shell(s,100)
+        let n = shell.take_output(s,out[len..])
+        if n > 0 { len += n }
+        shell.give_more(s)
+    }
+}
+fn wait_end(s: *shell.Shell) -> bool {
+    let end = os_clock_ns()+10000000000
+    while !shell.has_ended(s) { if os_clock_ns() > end { return false }; shell.wait_shell(s,20); shell.take_output(s,out[..]) }
+    return true
+}
+fn send(s: *shell.Shell, text: *const u8) { t.check(shell.give(s,text[..str_len(text)]),"sent") }
+fn start(s: *shell.Shell, line: *const u8) {
+    len = 0
+    let argv: [3]*const u8 = ["sh","-c",line]
+    t.check(shell.start_shell(s,argv[..],"/usr/lib",90,30) == 0,"starts")
+}
+
+fn usual() {
+    var s: shell.Shell
+    let _ = env_set("SHELL","/usr/bin/bash")
+    len = 0
+    t.check(shell.start_shell(&s,(null as **const u8)[..0],"/usr/share",90,30) == 0,"the usual shell starts")
+    send(&s,"stty size; tty; echo $TERM-$COLORTERM-$TERM_PROGRAM-$TMUX- $((6*7))-$PWD\n")
+    t.check(wait_for(&s,"30 90"),"it knows its size")
+    t.check(wait_for(&s,"/dev/pts/"),"it has a terminal")
+    t.check(wait_for(&s,"xterm-256color-truecolor-Larp-- 42-/usr/share"),"its surroundings")
+    var name: [64]u8
+    var folder: [4096]u8
+    send(&s,"cd /usr/lib; echo we''nt\n")
+    t.check(wait_for(&s,"went"),"goes")
+    t.check(!shell.running(&s,name[..]),"nothing but the shell runs")
+    let n = shell.folder_of(&s,folder[..])
+    t.same(folder[..n],"/usr/lib","where it is")
+    shell.tell_size(&s,100,40,1000,800)
+    send(&s,"stty size\n")
+    t.check(wait_for(&s,"40 100"),"another size")
+    send(&s,"echo go; sleep 60\n")
+    let end = os_clock_ns()+5000000000
+    while !(shell.running(&s,name[..]) && str_equal(&name,"sleep")) && os_clock_ns() < end { os_sleep_ms(5) }
+    t.check(str_equal(&name,"sleep"),"it knows what runs")
+    // Ctrl+C goes to what runs, not to the shell.
+    send(&s,"\x03")
+    len = 0
+    send(&s,"echo sta''tus $?\n")
+    t.check(wait_for(&s,"status 130"),"Ctrl+C ends what runs")
+    send(&s,"exit 7\n")
+    t.check(wait_end(&s) && s.code == 7 && s.signal == 0,"what it returned")
+    shell.close_shell(&s)
+}
+fn ends() {
+    var s: shell.Shell
+    start(&s,"kill -9 $$")
+    t.check(wait_end(&s) && s.signal == 9,"stopped by a signal")
+    shell.close_shell(&s)
+    // The last output is there after the end.
+    start(&s,"printf last-words")
+    os_sleep_ms(100)
+    t.check(wait_for(&s,"last-words"),"output from before the end")
+    shell.close_shell(&s)
+    // Closing the window ends what runs in it.
+    start(&s,"echo $$ ready; exec sleep 60")
+    t.check(wait_for(&s,"ready"),"runs")
+    let pid = s.pid
+    shell.close_shell(&s)
+    let end = os_clock_ns()+5000000000
+    while shell.kill(pid as i32,0) == 0 && os_clock_ns() < end { os_sleep_ms(5); shell.forget_orphans() }
+    t.check(shell.kill(pid as i32,0) != 0,"nothing stays behind")
+    let argv: [1]*const u8 = ["no-such-program"]
+    t.check(shell.start_shell(&s,argv[..],null,80,24) == 2,"not found")
+    shell.close_shell(&s)
+    let folder: [1]*const u8 = ["/usr"]
+    t.check(shell.start_shell(&s,folder[..],null,80,24) != 0,"a folder is no program")
+    shell.close_shell(&s)
+    len = 0
+    let where: [1]*const u8 = ["pwd"]
+    t.check(shell.start_shell(&s,where[..],"/gone",80,24) == 0 && wait_for(&s,"/tmp/home"),"a folder that is gone")
+    shell.close_shell(&s)
+}
+fn much() {
+    var s: shell.Shell
+    // A program that never reads: the window goes on, and there is a limit.
+    start(&s,"stty raw -echo; echo ready; sleep 60")
+    t.check(wait_for(&s,"ready"),"runs")
+    let mega = heap_alloc_zeroed(1048576)
+    if mega == null { t.check(false,"memory"); shell.close_shell(&s); return }
+    var taken = 0
+    let from = os_clock_ns()
+    for i in 0..40 { if shell.give(&s,mega[..1048576]) { taken += 1 } }
+    t.check(taken >= 16 && taken < 18,"what waits has a limit")
+    t.check(!shell.give_answer(&s,"\x1b[0n"[..]),"answers do not wait behind it")
+    t.check(os_clock_ns()-from < 2000000000,"without waiting for it")
+    shell.close_shell(&s)
+    // All of a large paste arrives, in its order.
+    start(&s,"stty raw -echo; echo ready; head -c 3145728 | sha256sum; echo done")
+    t.check(wait_for(&s,"ready"),"runs")
+    for i in 0..3 {
+        mem_set_bytes(mega,('a'+i) as u8,1048576)
+        t.check(shell.give(&s,mega[..1048576]),"taken")
+    }
+    t.check(wait_for(&s,"done"),"all of it was read")
+    t.check(wait_for(&s,SUM),"nothing is lost")
+    shell.close_shell(&s)
+    heap_free(mega)
+    // No file of ours is open in the program, and its signals are the usual ones.
+    start(&s,"ls /proc/self/fd | wc -l; grep SigIgn /proc/self/status; echo end")
+    t.check(wait_for(&s,"4\r\n") && wait_for(&s,"SigIgn:\t0000000000000000"),"nothing of ours is in it")
+    shell.close_shell(&s)
+}
+const SUM = "57a9f37c2a7192ddbd4afe91f206b88f12a8948efa3dc1916f5b0d75a1658436"
+fn main() -> i64 {
+    usual()
+    ends()
+    much()
+    return t.result()
+}

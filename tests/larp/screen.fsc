@@ -1,0 +1,212 @@
+// Sequences, keys, mouse and paste, one by one. Expected from the documents of
+// xterm and the VT220, not from what the code does.
+import std.mem
+import help.check as t
+import larp.keys as keys
+import larp.term as term
+import lopix.ui.cells as cl
+
+var c: cl.Cells
+var s: term.Term
+fn start(cols: i64, rows: i64) {
+    cl.close_cells(&c)
+    t.check(cl.open_cells(&c,cols,rows,100),"opens")
+    term.open_term(&s,&c)
+}
+fn say(text: *const u8) { term.feed(&s,text[..str_len(text)]) }
+// Every byte alone, as a slow program may send it.
+fn slowly(text: *const u8) { for i in 0..str_len(text) { term.feed(&s,text[i..i+1]) } }
+fn row(n: i64, want: *const u8, name: *const u8) {
+    var b: [4096]u8
+    let k = cl.line_text(&c,cl.view_line(&c,n),0,cl.SIDE_LIMIT,b[..])
+    t.same(b[..k],want,name)
+}
+fn at(r: i64, col: i64, name: *const u8) { t.check(c.row == r && c.col == col,name) }
+fn answer(want: *const u8, name: *const u8) { t.same(term.answers(&s),want,name) }
+
+fn text() {
+    start(10,3)
+    say("0123456789")
+    at(0,10,"the last column does not wrap yet")
+    say("ab\r\nc")
+    row(0,"0123456789","first row")
+    row(1,"ab","wrapped")
+    t.check(c.screen[0].wrapped && !c.screen[1].wrapped,"only a wrapped row goes on")
+    row(2,"c","new line")
+    slowly("\r\xe6\x9d\xb1\xe4\xba\xac e\xcc\x81")
+    row(2,"\xe6\x9d\xb1\xe4\xba\xac e\xcc\x81","wide letters and a mark, byte by byte")
+    say("\r\x1b[K\xe6\x9d")
+    say("x\xff\xc2\x9by")
+    row(2,"\xef\xbf\xbdx\xef\xbf\xbdy","broken bytes, and a control from the second half")
+    start(10,3)
+    say("a\tb\x1b[3gc\t!\x1b[5G\x1bH\r\t+")
+    row(0,"a   +   b!","tabs")
+    start(10,3)
+    say("\x1b[?7l0123456789xyz")
+    row(0,"012345678z","without wrapping")
+    start(5,3)
+    say("abcde\x1b[1G\x1b[4hXY")
+    row(0,"XYabc","insert")
+    start(10,3)
+    say("\x1b(0lqk\x1b(B lqk \x1b)0\x0eq\x0fq")
+    row(0,"\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x90 lqk \xe2\x94\x80q","drawn lines")
+    start(10,3)
+    say("a\x1b[4bB\x1b[99999999b")
+    row(0,"BBBBBBBBBB","a letter again and again has a limit")
+    t.check(c.pushed <= 2,"at most one screen of them")
+    start(10,3)
+    say("a\x1b[8msecret\x1b[28mb")
+    row(0,"a      b","hidden text is not in the cells")
+}
+fn moving() {
+    start(10,5)
+    say("\x1b[3;4H"); at(2,3,"place")
+    say("\x1b[A\x1b[2C"); at(1,5,"up and right")
+    say("\x1b[99B\x1b[99D"); at(4,0,"stays inside")
+    say("\x1b[H\x1b[99;99Hx"); at(4,10,"far away is the corner")
+    say("\x1b[2;4r"); at(0,0,"margins put the cursor to the start")
+    say("1\r\n2\r\n3\r\n4\r\n5")
+    row(0,"1","above the margin"); row(1,"3","scrolled"); row(3,"5","last of the region"); row(4,"         x","below the margin")
+    t.check(c.kept == 0,"a region in the middle leaves nothing in the past")
+    say("\x1b[?6h\x1b[1;1Ho"); row(1,"o","counting from the margin"); say("\x1b[99;1H"); at(3,0,"not below the margin")
+    say("\x1b[6n"); answer("\x1b[3;1R","the place, counted from the margin")
+    say("\x1b[?6l\x1b[2;1H\x1bM"); row(1,"","a line back pushes down"); row(2,"o","pushed")
+    say("\x1b[r\x1b[2;1H\x1b[L"); row(3,"o","a line put in")
+    say("\x1b[2M"); row(1,"o","two lines taken out")
+    say("\x1b[2;1Habcdef\x1b[2G\x1b[2P"); row(1,"adef","letters taken out")
+    say("\x1b[@"); row(1,"a def","room for one")
+    say("\x1b[2X"); row(1,"a  ef","erased, not moved")
+    say("\x1b[3G\x1b[1K"); row(1,"   ef","to the start")
+    say("\x1b[K"); row(1,"","to the end")
+    say("\x1b[5;5H\x1b[31;1m\x1b7\x1b[H\x1b[m\x1b8")
+    at(4,4,"kept place")
+    t.check(s.style.fore == cl.palette(1) && s.style.look == cl.BOLD,"kept look")
+}
+fn screens() {
+    start(10,3)
+    say("1\r\n2\r\n3\r\n4\x1b[?1049h\x1b[Hfull\x1b[10;10H\n\n")
+    t.check(c.alternate && c.kept == 1,"the second screen keeps nothing")
+    say("\x1b[3J"); t.check(c.kept == 1,"and does not forget the past of the first")
+    say("\x1b[?1049l")
+    row(0,"2","the first screen is back"); at(2,1,"with its cursor")
+    say("\x1b[2J"); row(0,"","erased"); t.check(c.kept == 1,"the past stays")
+    say("\x1b[3J"); t.check(c.kept == 0,"the past is gone")
+    say("x\x1b[?1049h\x1b[2;3r\x1b[?1h\x1b[?25l\x1b[?1003h\x1bc")
+    t.check(!c.alternate && !s.arrows && !c.hidden && s.mouse == term.Mouse.None && s.bottom == 3,"everything as at the start")
+    // Smaller, while a region was set.
+    say("\x1b[2;3r")
+    cl.resize_cells(&c,8,2)
+    say("\x1b[3;1Ha\n\nb")
+    term.resized(&s)
+    t.check(s.top == 0 && s.bottom == 2,"the region is the whole screen")
+    for i in 0..300 { say("line\r\n") }
+    t.check(c.kept == 100,"lines to look back at have a limit")
+}
+fn colors() {
+    start(10,3)
+    say("\x1b[1;3;4;7;9;31;102m"); t.check(s.style.look == (cl.BOLD | cl.ITALIC | cl.UNDERLINE | cl.INVERSE | cl.STRIKE),"looks")
+    t.check(s.style.fore == cl.palette(1) && s.style.back == cl.palette(10),"the sixteen")
+    say("\x1b[38;5;200;48;2;1;2;3m"); t.check(s.style.fore == cl.palette(200) && s.style.back == cl.direct(0x10203),"with ;")
+    say("\x1b[38:2::4:5:6;48:5:7;4:0m"); t.check(s.style.fore == cl.direct(0x40506) && s.style.back == cl.palette(7),"with :")
+    t.check((s.style.look & cl.UNDERLINE) == 0,"4:0 is no underline")
+    say("\x1b[m\x1b[58;2;1;4;7m\x1b[>4;2m\x1b[?4m"); t.check(s.style.look == 0,"numbers of something else are no looks")
+    say("\x1b[38;2;999;0;0;1m"); t.check(s.style.fore == 0 && s.style.look == cl.BOLD,"no color")
+    say("\x1b[38m\x1b[38;5m\x1b[38;2;1m\x1b[48:5m\x1b[48:2:1:2m"); t.check(s.style.fore == 0 && s.style.back == 0,"unfinished colors")
+    say("\x1b[0;44m\x1b[H\x1b[J"); t.check(c.screen[2].cells[9].back == cl.palette(4),"erased with the background")
+}
+fn answers() {
+    start(80,24)
+    say("\x1b[c"); answer("\x1b[?62;22c","what terminal")
+    say("\x1b[>c"); answer("\x1b[>1;277;0c","which version")
+    say("\x1b[5n\x1b[6n"); answer("\x1b[0n\x1b[1;1R","fine, and the place")
+    say("\x1b[18t"); answer("\x1b[8;24;80t","the size")
+    say("\x1b[?2026$p\x1b[?1049$p\x1b[?9999$p\x1b[4$p"); answer("\x1b[?2026;2$y\x1b[?1049;2$y\x1b[?9999;0$y\x1b[4;2$y","modes")
+    s.colors.back = 0x141517
+    say("\x1b]11;?\x07\x1b]4;1;?\x1b\\"); answer("\x1b]11;rgb:1414/1515/1717\x07\x1b]4;1;rgb:ffff/7b7b/8181\x1b\\","colors")
+    say("\x1b]11;#ff0000\x07"); t.check(s.colors.back == 0x141517,"a program cannot change them")
+    say("\x1b]2;rm -rf ~\n\x07\x1b[21t\x1b]52;c;?\x07\x1b]52;c;cm0=\x07\x05\x1bP$q\x22p\x1b\\\x1bP+q544e\x1b\\")
+    answer("","neither title, clipboard nor text come back")
+    for i in 0..5000 { say("\x1b[c") }
+    t.check(term.answers(&s).len <= term.ANSWERS,"not without end")
+    say("\x1b[c"); answer("\x1b[?62;22c","and it goes on")
+}
+fn titles() {
+    start(20,3)
+    say("\x1b]0;one\x07"); t.same(s.title.text[..s.title.len],"one","title")
+    s.titled = false
+    slowly("\x1b]2;tw\xc3\xb6\n\x01 \xe2\x80\xaeevil\xff\x1b\\x")
+    t.check(s.titled,"new")
+    t.same(s.title.text[..s.title.len],"tw\xc3\xb6 evil","without controls and turned text")
+    row(0,"x","nothing of it is shown")
+    say("\x1b[22;0t\x1b]2;three\x07\x1b[23;0t"); t.same(s.title.text[..s.title.len],"tw\xc3\xb6 evil","the one before")
+    for i in 0..100 { say("\x1b[22t") }
+    say("\x1b]2;")
+    for i in 0..1000 { say("\xc3\xb6\xc3\xb6") }
+    say("\x07")
+    t.check(s.title.len == term.TITLE,"has a limit")
+    say("\x07"); t.check(s.bell,"bell")
+}
+fn typed(sym: u32, mods: u32, want: *const u8, name: *const u8) {
+    var b: [64]u8
+    let n = keys.key(&s,sym,mods,&b)
+    t.same(b[..n],want,name)
+}
+fn clicked(kind: keys.Move, button: i64, r: i64, col: i64, mods: u32, want: *const u8, name: *const u8) {
+    var b: [64]u8
+    let n = keys.mouse(&s,kind,button,r,col,mods,&b)
+    t.same(b[..n],want,name)
+}
+fn put_in(text: *const u8, want: *const u8, name: *const u8) {
+    let p = keys.pasted(&s,text[..str_len(text)])
+    t.same(p,want,name)
+    if p.ptr != null { heap_free(p.ptr) }
+}
+fn keyboard() {
+    start(80,24)
+    typed(0xff52,0,"\x1b[A","arrow"); typed(0xff52,keys.CTRL,"\x1b[1;5A","arrow with Ctrl")
+    say("\x1b[?1h"); typed(0xff52,0,"\x1bOA","arrow for programs"); typed(0xff50,0,"\x1bOH","home for programs")
+    typed(0xff0d,0,"\r","enter"); typed(0xff08,0,"\x7f","backspace"); typed(0xff08,keys.ALT,"\x1b\x7f","a word back")
+    typed(0xff09,keys.SHIFT,"\x1b[Z","tab back"); typed(0xfe20,keys.SHIFT,"\x1b[Z","the other name of it")
+    typed('c',keys.CTRL,"\x03","Ctrl+C"); typed('C',keys.CTRL | keys.SHIFT,"\x03","with Shift"); typed('[',keys.CTRL,"\x1b","Ctrl+[")
+    typed('x',keys.ALT,"\x1bx","Alt+X"); typed(0xe9,keys.ALT,"\x1b\xc3\xa9","Alt and a letter with a mark")
+    typed(0xffbe,0,"\x1bOP","F1"); typed(0xffc2,0,"\x1b[15~","F5"); typed(0xffc3,0,"\x1b[17~","F6"); typed(0xffc9,keys.SHIFT,"\x1b[24;2~","Shift+F12")
+    typed(0xffc6,0,"\x1b[20~","F9"); typed(0xffc7,0,"\x1b[21~","F10"); typed(0xffc8,0,"\x1b[23~","F11")
+    typed(0xffff,0,"\x1b[3~","delete"); typed(0xff9f,0,"\x1b[3~","delete at the number block")
+    typed('a',0,"","a letter comes as text"); typed(0xffe1,keys.SHIFT,"","Shift alone")
+    var b: [64]u8
+    t.check(keys.key(&s,' ',keys.CTRL,&b) == 1 && b[0] == 0,"Ctrl+Space is a zero")
+
+    clicked(keys.Move.Down,1,0,0,0,"","nobody asked for the mouse")
+    say("\x1b[?1000h"); clicked(keys.Move.Down,1,0,0,0,"\x1b[M !!","old way")
+    clicked(keys.Move.Up,1,0,0,0,"\x1b[M#!!","old way up"); cl.resize_cells(&c,300,24); term.resized(&s)
+    clicked(keys.Move.Down,1,0,230,0,"","too far for the old way"); cl.resize_cells(&c,80,24); term.resized(&s)
+    say("\x1b[?1006h"); clicked(keys.Move.Down,3,4,70,keys.CTRL,"\x1b[<18;71;5M","right button"); clicked(keys.Move.Up,3,4,70,0,"\x1b[<2;71;5m","up")
+    clicked(keys.Move.Wheel,5,1,1,0,"\x1b[<65;2;2M","wheel"); clicked(keys.Move.Move,1,1,1,0,"","moves only when asked")
+    say("\x1b[?1002h"); clicked(keys.Move.Move,1,1,1,0,"\x1b[<32;2;2M","drag"); clicked(keys.Move.Move,0,1,1,0,"","without a button")
+    say("\x1b[?1003h"); clicked(keys.Move.Move,0,-5,999,0,"\x1b[<35;80;1M","every move, inside the screen")
+    say("\x1b[?1003l"); t.check(!keys.wants_mouse(&s),"off"); t.check(!keys.wheel_arrows(&s),"the wheel looks back")
+    say("\x1b[?1049h"); t.check(keys.wheel_arrows(&s),"the wheel is arrows")
+    t.check(keys.focus(&s,true,&b) == 0,"nobody asked for the focus"); say("\x1b[?1004h"); t.check(keys.focus(&s,true,&b) == 3,"focus")
+}
+fn paste() {
+    start(80,24)
+    put_in("ls\r\nrm x\n","ls\rrm x\r","lines end as with Enter")
+    t.check(keys.lines_run(&s,"ls\r\nrm x\n"[..]) == 2 && keys.lines_run(&s,"ls"[..]) == 0,"lines that would run")
+    put_in("a\x1b[201~\x03\x04b\xc2\x9b\xc3\xb6\tc","a[201~b\xc3\xb6\tc","no controls")
+    say("\x1b[?2004h")
+    put_in("a\nb\x1b[201~c","\x1b[200~a\rb[201~c\x1b[201~","the marks around it cannot be ended from inside")
+    t.check(keys.lines_run(&s,"a\nb\n"[..]) == 0,"such a program asks itself")
+    put_in("","","nothing")
+}
+fn main() -> i64 {
+    text()
+    moving()
+    screens()
+    colors()
+    answers()
+    titles()
+    keyboard()
+    paste()
+    cl.close_cells(&c)
+    return t.result()
+}

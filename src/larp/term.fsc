@@ -1,0 +1,794 @@
+// What a program writes to a terminal: letters and escape sequences, put into
+// the cells of lopix.ui.cells. No window and no process.
+// All of it is untrusted. Every number has a limit, nothing is kept that grows,
+// and the few answers have digits only, never a new line or text of the program.
+import std.math
+import std.mem
+import std.os
+import lopix.theme.terminal
+import lopix.ui.cells as cl
+
+enum State { Ground, Escape, Sign, Csi, Skip, Osc, Text, OscEnd, TextEnd }
+const NUMBERS = 32
+// A number of a sequence. Larger ones are cut.
+const NUMBER_MAX = 65535
+// Of a title or a question about colors.
+const WORDS = 2048
+// Text of a sequence that never ends is given up, so that the terminal is not dead.
+const TEXT_LIMIT = 1048576
+const ANSWERS = 4096
+const TITLE = 256
+const TITLES = 8
+// The program holds the picture back for at most this long.
+const HOLD_NS = 150000000
+
+enum Mouse { None, Press, Click, Drag, All }
+struct Title { text: [256]u8, len: i64 }
+// What ESC 7 keeps, for each of the two screens. The place is in it too.
+struct Kept { used: bool, row: i64, col: i64, style: cl.Style, hide: bool, graphic: [2]bool, second: bool, origin: bool, wrap: bool }
+
+struct Term {
+    cells: *cl.Cells, colors: GridColors,
+    style: cl.Style, hide: bool,
+    // Scrolling goes from top up to bottom, not with it.
+    top: i64, bottom: i64,
+    // Line drawing for G0 and G1, and whether G1 is used.
+    graphic: [2]bool, second: bool,
+    wrap: bool, insert: bool, origin: bool, line_mode: bool,
+    // For keys, mouse and paste.
+    arrows: bool, mouse: Mouse, sgr: bool, focus: bool, bracketed: bool, wheel_keys: bool,
+    held: bool, held_at: i64,
+    kept: [2]Kept, tabs: [16]u64,
+    last: u32,
+
+    state: State, prefix: u8, sign: u8, numbers: [NUMBERS]i64, sub: [NUMBERS]bool, count: i64, many: bool,
+    words: [WORDS]u8, words_len: i64, cut: bool, spent: i64,
+    code: u32, need: i64, least: u32,
+
+    titles: [TITLES]Title, title_count: i64,
+    // The title is new, the bell rang. The window sets both back.
+    title: Title, titled: bool, bell: bool,
+    answers: [ANSWERS]u8, answers_len: i64,
+}
+
+// Cells stay where they are as long as the terminal is used.
+fn open_term(t: *Term, cells: *cl.Cells) {
+    mem_set_bytes(t as *u8,0,sizeof(Term))
+    t.cells = cells
+    t.colors = GridColors { fore:0xffffff,cursor:0xffffff,sixteen:DARK_SIXTEEN }
+    usual(t)
+}
+fn usual(t: *Term) {
+    t.style = cl.Style {}
+    t.hide = false
+    t.graphic = [false,false]
+    t.second = false
+    t.wrap = true
+    t.insert = false
+    t.origin = false
+    t.line_mode = false
+    t.arrows = false
+    t.mouse = Mouse.None
+    t.sgr = false
+    t.focus = false
+    t.bracketed = false
+    t.wheel_keys = true
+    t.held = false
+    t.last = 0
+    t.cells.hidden = false
+    t.cells.shape = cl.Shape.Block
+    for &k in t.kept { *k = Kept {} }
+    for &b in t.tabs { *b = 0x0101010101010101 }
+    whole(t)
+}
+fn whole(t: *Term) { t.top = 0; t.bottom = t.cells.rows }
+// After the cells got another size.
+fn resized(t: *Term) { whole(t) }
+// While the program puts a picture together. Never for long.
+fn holding(t: *Term) -> bool {
+    if t.held && os_clock_ns()-t.held_at > HOLD_NS { t.held = false }
+    return t.held
+}
+
+// ---- Bytes ----
+
+fn feed(t: *Term, s: []const u8) {
+    // The cells got another size and nobody said so.
+    if t.bottom > t.cells.rows { whole(t) }
+    var i = 0
+    while i < s.len {
+        let b = s[i]
+        if t.state == State.Ground && t.need == 0 && b >= 32 && b < 127 {
+            let from = i
+            i += 1
+            while i < s.len && s[i] >= 32 && s[i] < 127 { i += 1 }
+            plain(t,s[from..i])
+            continue
+        }
+        if t.state == State.Text {
+            // Pictures and other things that we do not have.
+            if b == 27 { t.state = State.TextEnd }
+            else if b == 24 || b == 26 || t.spent >= TEXT_LIMIT { t.state = State.Ground }
+            t.spent += 1
+            i += 1
+            continue
+        }
+        i += 1
+        byte(t,b)
+    }
+}
+fn byte(t: *Term, b: u8) {
+    match t.state {
+        State.Ground => { ground(t,b) }
+        State.Osc => {
+            if b == 7 { t.state = State.Ground; words(t,false) }
+            else if b == 27 { t.state = State.OscEnd }
+            else if b == 24 || b == 26 || t.spent >= TEXT_LIMIT { t.state = State.Ground }
+            else if b >= 32 {
+                t.spent += 1
+                if t.words_len < WORDS { t.words[t.words_len] = b; t.words_len += 1 } else { t.cut = true }
+            }
+        }
+        State.OscEnd => {
+            t.state = State.Ground
+            if b == '\\' { words(t,true) } else { start_escape(t); byte(t,b) }
+        }
+        State.TextEnd => {
+            t.state = State.Ground
+            if b != '\\' { start_escape(t); byte(t,b) }
+        }
+        _ => {
+            if b == 27 { start_escape(t) }
+            else if b == 24 || b == 26 { t.state = State.Ground }
+            else if b < 32 { control(t,b) }
+            else if b == 127 {}
+            else if b > 127 { t.state = State.Ground; ground(t,b) }
+            else if t.state == State.Escape { escape(t,b) }
+            else if t.state == State.Sign { signed(t,b) }
+            else { csi(t,b) }
+        }
+    }
+}
+fn start_escape(t: *Term) { t.state = State.Escape; t.sign = 0 }
+
+fn ground(t: *Term, b: u8) {
+    if t.need > 0 {
+        if (b & 0xc0) == 0x80 {
+            t.code = t.code << 6 | (b & 63) as u32
+            t.need -= 1
+            if t.need > 0 { return }
+            let c = t.code
+            if c < t.least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { letter(t,0xfffd) }
+            // The second half of the controls does nothing.
+            else if c >= 160 { letter(t,c) }
+            return
+        }
+        t.need = 0
+        letter(t,0xfffd)
+    }
+    if b == 27 { start_escape(t); return }
+    if b < 32 { control(t,b); return }
+    if b < 127 { letter(t,b as u32); return }
+    if b == 127 { return }
+    if b >= 0xc2 && b < 0xe0 { t.need = 1; t.code = (b & 31) as u32; t.least = 0x80 }
+    else if b >= 0xe0 && b < 0xf0 { t.need = 2; t.code = (b & 15) as u32; t.least = 0x800 }
+    else if b >= 0xf0 && b < 0xf5 { t.need = 3; t.code = (b & 7) as u32; t.least = 0x10000 }
+    else { letter(t,0xfffd) }
+}
+fn control(t: *Term, b: u8) {
+    let c = t.cells
+    match b {
+        7 => { t.bell = true }
+        8 => { c.col = max_i64(0,min_i64(c.col,c.cols-1)-1) }
+        9 => { tab(t,1) }
+        10,11,12 => { if t.line_mode { c.col = 0 }; line_down(t) }
+        13 => { c.col = 0 }
+        14 => { t.second = true }
+        15 => { t.second = false }
+        _ => {}
+    }
+}
+
+// ---- Letters ----
+
+// From ` to ~ in the set for drawing lines.
+const LINES: [31]u32 = [0x25c6,0x2592,0x2409,0x240c,0x240d,0x240a,0xb0,0xb1,0x2424,0x240b,0x2518,0x2510,0x250c,0x2514,0x253c,
+    0x23ba,0x23bb,0x2500,0x23bc,0x23bd,0x251c,0x2524,0x2534,0x252c,0x2502,0x2264,0x2265,0x3c0,0x2260,0xa3,0xb7]
+
+fn draws_lines(t: *const Term) -> bool {
+    if t.second { return t.graphic[1] }
+    return t.graphic[0]
+}
+// Letters from space to ~, nearly everything that programs write.
+fn plain(t: *Term, s: []const u8) {
+    if t.insert || t.hide || draws_lines(t) {
+        for b in s { letter(t,b as u32) }
+        return
+    }
+    let c = t.cells
+    var i = 0
+    while i < s.len {
+        if c.col >= c.cols {
+            if t.wrap { next_row(t) }
+            else { c.col = c.cols-1; i = s.len-1 }
+        }
+        let n = min_i64(s.len-i,c.cols-c.col)
+        write(c,s[i..i+n],t.style)
+        i += n
+        c.col += n
+    }
+    t.last = s[s.len-1] as u32
+}
+// They fit into the row. Only cells that become different count as changed.
+fn write(c: *cl.Cells, s: []const u8, style: cl.Style) {
+    let l = &c.screen[c.row]
+    let to = c.col+s.len
+    var from = c.col
+    var end = c.col
+    let split = (l.cells[c.col].look & cl.TAIL) != 0 || (to < c.cols && (l.cells[to].look & cl.TAIL) != 0)
+    if split { cl.cut(l,c.col); cl.cut(l,to); from = max_i64(0,c.col-1); end = min_i64(c.cols,to+1) }
+    let look = style.look & 63
+    var first = true
+    for i, b in s {
+        let q = &l.cells[c.col+i]
+        if q.letter == b as u32 && q.fore == style.fore && q.back == style.back && q.look == look { continue }
+        *q = cl.Cell { letter:b as u32,fore:style.fore,back:style.back,look:look }
+        if first && !split { from = c.col+i }
+        first = false
+        end = max_i64(end,c.col+i+1)
+    }
+    if end > from { cl.touch_text(c,c.row,from,1,end-from) }
+}
+fn letter(t: *Term, from: u32) {
+    let c = t.cells
+    var a = from
+    if a >= '`' && a < 127 && draws_lines(t) { a = LINES[(a-'`') as i64] }
+    if t.hide { a = ' ' }
+    var n = 1
+    if a >= 0x300 { n = cl.letter_width(a) }
+    if n == 0 { cl.put(c,c.row,min_i64(c.col,c.cols),a,t.style); return }
+    if c.col+n > c.cols {
+        if t.wrap { next_row(t) } else { c.col = c.cols-n }
+    }
+    if t.insert { cl.insert_cells(c,c.row,c.col,n,t.style) }
+    if cl.put(c,c.row,c.col,a,t.style) > 0 { c.col += n }
+    t.last = a
+}
+fn next_row(t: *Term) {
+    let c = t.cells
+    cl.wrap_row(c,c.row,true)
+    c.col = 0
+    line_down(t)
+}
+fn line_down(t: *Term) {
+    let c = t.cells
+    if c.row == t.bottom-1 { cl.scroll(c,t.top,t.bottom,1,t.style) }
+    else if c.row < c.rows-1 { c.row += 1 }
+}
+fn line_up(t: *Term) {
+    let c = t.cells
+    if c.row == t.top { cl.scroll(c,t.top,t.bottom,-1,t.style) }
+    else if c.row > 0 { c.row -= 1 }
+}
+
+// ---- Tabs ----
+
+fn has_tab(t: *const Term, col: i64) -> bool { return (t.tabs[col/64] >> (col%64) & 1) != 0 }
+fn tab(t: *Term, count: i64) {
+    let c = t.cells
+    var col = min_i64(c.col,c.cols-1)
+    var n = abs_i64(count)
+    while n > 0 {
+        if count > 0 {
+            if col >= c.cols-1 { break }
+            col += 1
+            while col < c.cols-1 && !has_tab(t,col) { col += 1 }
+        } else {
+            if col <= 0 { break }
+            col -= 1
+            while col > 0 && !has_tab(t,col) { col -= 1 }
+        }
+        n -= 1
+    }
+    c.col = col
+}
+
+// ---- Place ----
+
+// Row and col count from 0. With the origin at the top margin they stay inside.
+fn go(t: *Term, row: i64, col: i64) {
+    let c = t.cells
+    var r = row
+    if t.origin { r = min_i64(t.bottom-1,max_i64(0,row)+t.top) }
+    cl.place_cursor(c,r,min_i64(col,c.cols-1))
+}
+fn row_now(t: *const Term) -> i64 {
+    if t.origin { return t.cells.row-t.top }
+    return t.cells.row
+}
+fn up(t: *Term, n: i64) {
+    let c = t.cells
+    var low = 0
+    if c.row >= t.top { low = t.top }
+    c.row = max_i64(low,c.row-n)
+    c.col = min_i64(c.col,c.cols-1)
+}
+fn down(t: *Term, n: i64) {
+    let c = t.cells
+    var high = c.rows-1
+    if c.row < t.bottom { high = t.bottom-1 }
+    c.row = min_i64(high,c.row+n)
+    c.col = min_i64(c.col,c.cols-1)
+}
+fn page(t: *const Term) -> i64 {
+    if t.cells.alternate { return 1 }
+    return 0
+}
+fn save(t: *Term) {
+    let c = t.cells
+    t.kept[page(t)] = Kept { used:true,row:c.row,col:c.col,style:t.style,hide:t.hide,graphic:t.graphic,second:t.second,
+        origin:t.origin,wrap:t.wrap }
+}
+fn restore(t: *Term) {
+    let k = t.kept[page(t)]
+    if !k.used { t.origin = false; cl.place_cursor(t.cells,0,0); looks_back(t,&k); return }
+    looks_back(t,&k)
+    t.origin = k.origin
+    t.wrap = k.wrap
+    cl.place_cursor(t.cells,k.row,k.col)
+}
+fn looks_back(t: *Term, k: *const Kept) {
+    t.style = k.style
+    t.hide = k.hide
+    t.graphic = k.graphic
+    t.second = k.second
+}
+
+// ---- Sequences ----
+
+fn escape(t: *Term, b: u8) {
+    t.state = State.Ground
+    match b {
+        '[' => {
+            t.state = State.Csi
+            t.prefix = 0
+            t.sign = 0
+            t.count = 0
+            t.many = false
+            t.numbers[0] = 0
+            t.sub[0] = false
+        }
+        ']' => { t.state = State.Osc; t.words_len = 0; t.cut = false; t.spent = 0 }
+        'P','X','^','_' => { t.state = State.Text; t.spent = 0 }
+        '7' => { save(t) }
+        '8' => { restore(t) }
+        'D' => { line_down(t) }
+        'E' => { t.cells.col = 0; line_down(t) }
+        'M' => { line_up(t) }
+        'H' => {
+            let col = min_i64(t.cells.col,t.cells.cols-1)
+            t.tabs[col/64] |= 1u64 << (col%64)
+        }
+        'c' => { reset(t) }
+        _ => { if b >= 32 && b < 48 { t.state = State.Sign; t.sign = b } }
+    }
+}
+fn reset(t: *Term) {
+    cl.use_alternate(t.cells,false)
+    usual(t)
+    cl.erase_rows(t.cells,0,t.cells.rows,t.style)
+    cl.place_cursor(t.cells,0,0)
+}
+fn signed(t: *Term, b: u8) {
+    if b < 48 { t.sign = 1; return }
+    t.state = State.Ground
+    match t.sign {
+        '(' => { t.graphic[0] = b == '0' }
+        ')' => { t.graphic[1] = b == '0' }
+        '#' => {
+            if b != '8' { return }
+            whole(t)
+            for row in 0..t.cells.rows { for col in 0..t.cells.cols { cl.put(t.cells,row,col,'E',cl.Style {}) } }
+            cl.place_cursor(t.cells,0,0)
+        }
+        _ => {}
+    }
+}
+fn csi(t: *Term, b: u8) {
+    if b >= '0' && b <= '9' {
+        if t.sign != 0 { t.state = State.Skip; return }
+        let p = &t.numbers[t.count]
+        if !t.many { *p = min_i64(NUMBER_MAX,*p*10+(b-'0') as i64) }
+        return
+    }
+    if b == ';' || b == ':' {
+        if t.count+1 == NUMBERS { t.many = true; return }
+        t.count += 1
+        t.numbers[t.count] = 0
+        t.sub[t.count] = b == ':'
+        return
+    }
+    if b >= '<' && b <= '?' {
+        // Only as the first letter.
+        if t.count > 0 || t.numbers[0] != 0 || t.prefix != 0 || t.sign != 0 { t.state = State.Skip; return }
+        t.prefix = b
+        return
+    }
+    if b < 48 {
+        if t.sign != 0 { t.sign = 1 } else { t.sign = b }
+        return
+    }
+    let skip = t.state == State.Skip
+    t.state = State.Ground
+    if !skip { command(t,b) }
+}
+// A number, at least 1.
+fn number(t: *const Term, i: i64) -> i64 {
+    if i > t.count { return 1 }
+    return max_i64(1,t.numbers[i])
+}
+fn command(t: *Term, b: u8) {
+    let c = t.cells
+    if t.prefix == '?' {
+        if t.sign == '$' && b == 'p' { tell_mode(t,t.numbers[0],true); return }
+        if t.sign != 0 { return }
+        match b {
+            'h' => { for i in 0..t.count+1 { private_mode(t,t.numbers[i],true) } }
+            'l' => { for i in 0..t.count+1 { private_mode(t,t.numbers[i],false) } }
+            'J' => { erase_screen(t,t.numbers[0]) }
+            'K' => { erase_row(t,t.numbers[0]) }
+            'n' => { if t.numbers[0] == 6 { say(t,"\x1b[?"); say_number(t,row_now(t)+1); say(t,";"); say_number(t,column(t)+1); say(t,"R") } }
+            _ => {}
+        }
+        return
+    }
+    if t.prefix == '>' {
+        // A terminal like xterm, that is what vim and tmux ask for.
+        if b == 'c' && t.sign == 0 && t.numbers[0] == 0 { say(t,"\x1b[>1;277;0c") }
+        return
+    }
+    if t.prefix != 0 { return }
+    if t.sign != 0 {
+        if t.sign == ' ' && b == 'q' { cursor_shape(t,t.numbers[0]) }
+        if t.sign == '!' && b == 'p' {
+            let mouse = t.mouse
+            let sgr = t.sgr
+            usual(t)
+            t.mouse = mouse
+            t.sgr = sgr
+        }
+        if t.sign == '$' && b == 'p' { tell_mode(t,t.numbers[0],false) }
+        return
+    }
+    let n = number(t,0)
+    let col = column(t)
+    match b {
+        'A' => { up(t,n) }
+        'B','e' => { down(t,n) }
+        'C','a' => { c.col = min_i64(c.cols-1,col+n) }
+        'D' => { c.col = max_i64(0,col-n) }
+        'E' => { down(t,n); c.col = 0 }
+        'F' => { up(t,n); c.col = 0 }
+        'G','`' => { c.col = min_i64(c.cols,n)-1 }
+        'H','f' => { go(t,n-1,number(t,1)-1) }
+        'I' => { tab(t,n) }
+        'Z' => { tab(t,-n) }
+        'J' => { erase_screen(t,t.numbers[0]) }
+        'K' => { erase_row(t,t.numbers[0]) }
+        'L' => { if inside(t) { cl.insert_lines(c,c.row,t.bottom,n,t.style); c.col = 0 } }
+        'M' => { if inside(t) { cl.delete_lines(c,c.row,t.bottom,n,t.style); c.col = 0 } }
+        'P' => { cl.delete_cells(c,c.row,col,n,t.style); c.col = col }
+        '@' => { cl.insert_cells(c,c.row,col,n,t.style); c.col = col }
+        'X' => { cl.erase(c,c.row,col,n,t.style); c.col = col }
+        'S' => { cl.scroll(c,t.top,t.bottom,n,t.style) }
+        // With more numbers it is about the mouse, long ago.
+        'T' => { if t.count == 0 { cl.scroll(c,t.top,t.bottom,-n,t.style) } }
+        'b' => {
+            if t.last == 0 { return }
+            let again = t.last
+            for i in 0..min_i64(n,c.cols*c.rows) { letter(t,again) }
+        }
+        'c' => { if t.numbers[0] == 0 { say(t,"\x1b[?62;22c") } }
+        'd' => { go(t,n-1,col) }
+        'g' => {
+            if t.numbers[0] == 0 { t.tabs[col/64] &= ~(1u64 << (col%64)) }
+            if t.numbers[0] == 3 { for &x in t.tabs { *x = 0 } }
+        }
+        'h','l' => {
+            for i in 0..t.count+1 {
+                if t.numbers[i] == 4 { t.insert = b == 'h' }
+                if t.numbers[i] == 20 { t.line_mode = b == 'h' }
+            }
+        }
+        'm' => { looks(t) }
+        'n' => {
+            if t.numbers[0] == 5 { say(t,"\x1b[0n") }
+            if t.numbers[0] == 6 { say(t,"\x1b["); say_number(t,row_now(t)+1); say(t,";"); say_number(t,col+1); say(t,"R") }
+        }
+        'r' => {
+            var bottom = c.rows
+            if t.count > 0 && t.numbers[1] > 0 { bottom = min_i64(c.rows,t.numbers[1]) }
+            if n < bottom { t.top = n-1; t.bottom = bottom; go(t,0,0) }
+        }
+        's' => { save(t) }
+        'u' => { restore(t) }
+        't' => { window_words(t) }
+        _ => {}
+    }
+}
+fn inside(t: *const Term) -> bool { return t.cells.row >= t.top && t.cells.row < t.bottom }
+fn column(t: *const Term) -> i64 { return min_i64(t.cells.col,t.cells.cols-1) }
+
+fn erase_row(t: *Term, how: i64) {
+    let c = t.cells
+    let col = column(t)
+    match how {
+        0 => { cl.erase(c,c.row,col,c.cols,t.style) }
+        1 => { cl.erase(c,c.row,0,col+1,t.style) }
+        2 => { cl.erase(c,c.row,0,c.cols,t.style) }
+        _ => {}
+    }
+}
+fn erase_screen(t: *Term, how: i64) {
+    let c = t.cells
+    match how {
+        0 => { erase_row(t,0); cl.erase_rows(c,c.row+1,c.rows-c.row-1,t.style) }
+        1 => { cl.erase_rows(c,0,c.row,t.style); erase_row(t,1) }
+        2 => { cl.erase_rows(c,0,c.rows,t.style) }
+        3 => { if !c.alternate { cl.forget_past(c) } }
+        _ => {}
+    }
+}
+fn cursor_shape(t: *Term, n: i64) {
+    let c = t.cells
+    if n <= 2 { c.shape = cl.Shape.Block }
+    else if n <= 4 { c.shape = cl.Shape.Underline }
+    else if n <= 6 { c.shape = cl.Shape.Bar }
+}
+
+// ---- Modes ----
+
+fn mouse_mode(t: *Term, m: Mouse, on: bool) {
+    if on { t.mouse = m } else if t.mouse == m { t.mouse = Mouse.None }
+}
+fn private_mode(t: *Term, n: i64, on: bool) {
+    let c = t.cells
+    match n {
+        1 => { t.arrows = on }
+        6 => { t.origin = on; go(t,0,0) }
+        7 => { t.wrap = on }
+        9 => { mouse_mode(t,Mouse.Press,on) }
+        25 => { c.hidden = !on }
+        47,1047,1049 => {
+            if c.alternate == on { return }
+            if n == 1049 && on { save(t) }
+            cl.use_alternate(c,on)
+            whole(t)
+            if n == 1049 && !on && t.kept[0].used {
+                // The cells know the place, also after another size.
+                let k = t.kept[0]
+                looks_back(t,&k)
+                t.origin = k.origin
+                t.wrap = k.wrap
+            }
+        }
+        1048 => { if on { save(t) } else { restore(t) } }
+        1000 => { mouse_mode(t,Mouse.Click,on) }
+        1002 => { mouse_mode(t,Mouse.Drag,on) }
+        1003 => { mouse_mode(t,Mouse.All,on) }
+        1004 => { t.focus = on }
+        1006 => { t.sgr = on }
+        1007 => { t.wheel_keys = on }
+        2004 => { t.bracketed = on }
+        2026 => { t.held = on; if on { t.held_at = os_clock_ns() } }
+        _ => {}
+    }
+}
+fn tell_mode(t: *Term, n: i64, private: bool) {
+    var on = false
+    var known = true
+    if private {
+        match n {
+            1 => { on = t.arrows }
+            6 => { on = t.origin }
+            7 => { on = t.wrap }
+            9 => { on = t.mouse == Mouse.Press }
+            25 => { on = !t.cells.hidden }
+            47,1047,1049 => { on = t.cells.alternate }
+            1000 => { on = t.mouse == Mouse.Click }
+            1002 => { on = t.mouse == Mouse.Drag }
+            1003 => { on = t.mouse == Mouse.All }
+            1004 => { on = t.focus }
+            1006 => { on = t.sgr }
+            1007 => { on = t.wheel_keys }
+            2004 => { on = t.bracketed }
+            2026 => { on = t.held }
+            _ => { known = false }
+        }
+        say(t,"\x1b[?")
+    } else {
+        match n {
+            4 => { on = t.insert }
+            20 => { on = t.line_mode }
+            _ => { known = false }
+        }
+        say(t,"\x1b[")
+    }
+    say_number(t,n)
+    if !known { say(t,";0$y") } else if on { say(t,";1$y") } else { say(t,";2$y") }
+}
+
+// ---- Looks ----
+
+fn looks(t: *Term) {
+    let s = &t.style
+    var i = 0
+    while i <= t.count {
+        let n = t.numbers[i]
+        let at = i
+        i += 1
+        // Numbers after a colon belong to the one before.
+        var subs = 0
+        while i <= t.count && t.sub[i] { subs += 1; i += 1 }
+        match n {
+            0 => { *s = cl.Style {}; t.hide = false }
+            1 => { s.look |= cl.BOLD }
+            2 => { s.look |= cl.DIM }
+            3 => { s.look |= cl.ITALIC }
+            4 => { if subs > 0 && t.numbers[at+1] == 0 { s.look &= ~cl.UNDERLINE } else { s.look |= cl.UNDERLINE } }
+            7 => { s.look |= cl.INVERSE }
+            8 => { t.hide = true }
+            9 => { s.look |= cl.STRIKE }
+            21 => { s.look |= cl.UNDERLINE }
+            22 => { s.look &= ~(cl.BOLD | cl.DIM) }
+            23 => { s.look &= ~cl.ITALIC }
+            24 => { s.look &= ~cl.UNDERLINE }
+            27 => { s.look &= ~cl.INVERSE }
+            28 => { t.hide = false }
+            29 => { s.look &= ~cl.STRIKE }
+            38 => { i = color(t,at,subs,i,&s.fore) }
+            39 => { s.fore = 0 }
+            48 => { i = color(t,at,subs,i,&s.back) }
+            49 => { s.back = 0 }
+            // The color of an underline. We have none, but its numbers are no looks.
+            58 => { var none: u32; i = color(t,at,subs,i,&none) }
+            _ => {
+                if n >= 30 && n < 38 { s.fore = cl.palette((n-30) as u32) }
+                if n >= 40 && n < 48 { s.back = cl.palette((n-40) as u32) }
+                if n >= 90 && n < 98 { s.fore = cl.palette((n-82) as u32) }
+                if n >= 100 && n < 108 { s.back = cl.palette((n-92) as u32) }
+            }
+        }
+    }
+}
+// 5 and a number, or 2 and red, green and blue, with ; or :. Returns where to go on.
+fn color(t: *Term, at: i64, subs: i64, next: i64, out: *u32) -> i64 {
+    var n = subs
+    if n == 0 {
+        if next > t.count { return next }
+        n = t.count-at
+    }
+    let p = &t.numbers[at+1]
+    if p[0] == 5 && n >= 2 {
+        if p[1] < 256 { *out = cl.palette(p[1] as u32) }
+        if subs == 0 { return next+2 }
+    } else if p[0] == 2 && n >= 4 {
+        // With colons there may be the number of a color space before red.
+        var k = 1
+        if subs >= 5 { k = 2 }
+        if p[k] < 256 && p[k+1] < 256 && p[k+2] < 256 {
+            *out = cl.direct((p[k] << 16 | p[k+1] << 8 | p[k+2]) as u32)
+        }
+        if subs == 0 { return next+4 }
+    } else if subs == 0 { return t.count+1 }
+    return next
+}
+
+// ---- Titles and questions ----
+
+fn window_words(t: *Term) {
+    let c = t.cells
+    match t.numbers[0] {
+        18 => { say(t,"\x1b[8;"); say_number(t,c.rows); say(t,";"); say_number(t,c.cols); say(t,"t") }
+        22 => {
+            if t.count > 0 && t.numbers[1] == 1 { return }
+            if t.title_count < TITLES { t.titles[t.title_count] = t.title; t.title_count += 1 }
+        }
+        23 => {
+            if t.title_count == 0 || (t.count > 0 && t.numbers[1] == 1) { return }
+            t.title_count -= 1
+            t.title = t.titles[t.title_count]
+            t.titled = true
+        }
+        // Moving, sizing or hiding the window is for the user. The title is never
+        // told back, it would be typed into the shell.
+        _ => {}
+    }
+}
+fn words(t: *Term, long_end: bool) {
+    let s = t.words[..t.words_len]
+    var n = 0
+    var i = 0
+    while i < s.len && i < 4 && s[i] >= '0' && s[i] <= '9' { n = n*10+(s[i]-'0') as i64; i += 1 }
+    if i == 0 || i >= s.len || s[i] != ';' { return }
+    let rest = s[i+1..]
+    match n {
+        0,2 => { set_title(t,rest) }
+        4 => {
+            var k = 0
+            var j = 0
+            while j < rest.len && j < 3 && rest[j] >= '0' && rest[j] <= '9' { k = k*10+(rest[j]-'0') as i64; j += 1 }
+            if j > 0 && k < 256 && asks(rest[j..],true) { say(t,"\x1b]4;"); say_number(t,k); tell_color(t,grid_color(&t.colors,k),long_end) }
+        }
+        10 => { if asks(rest,false) { say(t,"\x1b]10"); tell_color(t,t.colors.fore,long_end) } }
+        11 => { if asks(rest,false) { say(t,"\x1b]11"); tell_color(t,t.colors.back,long_end) } }
+        12 => { if asks(rest,false) { say(t,"\x1b]12"); tell_color(t,t.colors.cursor,long_end) } }
+        // Among others 52: a program neither reads nor changes the clipboard.
+        _ => {}
+    }
+}
+fn asks(s: []const u8, after: bool) -> bool {
+    if after { return s.len == 2 && s[0] == ';' && s[1] == '?' }
+    return s.len == 1 && s[0] == '?'
+}
+fn tell_color(t: *Term, rgb: u32, long_end: bool) {
+    say(t,";rgb:")
+    for i in 0..3 {
+        let v = (rgb >> (16-8*i) & 255) as i64
+        for k in 0..2 { say_hex(t,v >> 4); say_hex(t,v & 15) }
+        if i < 2 { say(t,"/") }
+    }
+    if long_end { say(t,"\x1b\\") } else { say(t,"\x07") }
+}
+// Without controls, marks that turn the direction of text around, and broken
+// letters. At most TITLE bytes.
+fn set_title(t: *Term, s: []const u8) {
+    var next = Title {}
+    var i = 0
+    while i < s.len {
+        let from = i
+        let a = cl.decode(s,&i)
+        if a < 32 || (a >= 127 && a < 160) || a == 0xfffd || a == 0x61c || a == 0xfeff { continue }
+        if (a >= 0x200b && a < 0x2010) || (a >= 0x2028 && a < 0x2030) || (a >= 0x2060 && a < 0x2070) { continue }
+        let n = i-from
+        if next.len+n > TITLE { break }
+        mem_copy_bytes(&next.text[next.len],s.ptr+from,n)
+        next.len += n
+    }
+    t.title = next
+    t.titled = true
+}
+
+// ---- Answers ----
+
+// They wait here until the owner sends them to the program. One that does not
+// fit as a whole does not matter either, the next bytes are dropped too.
+fn say(t: *Term, s: *const u8) {
+    let n = str_len(s)
+    if t.answers_len+n > ANSWERS { return }
+    mem_copy_bytes(&t.answers[t.answers_len],s,n)
+    t.answers_len += n
+}
+fn say_hex(t: *Term, n: i64) {
+    let digits = "0123456789abcdef"
+    let one = [digits[n],0]
+    say(t,&one)
+}
+fn say_number(t: *Term, n: i64) {
+    var b: [24]u8
+    var i = 23
+    var left = max_i64(0,n)
+    loop {
+        i -= 1
+        b[i] = ('0'+left%10) as u8
+        left /= 10
+        if left == 0 { break }
+    }
+    say(t,&b[i])
+}
+// Valid until the next bytes are fed.
+fn answers(t: *Term) -> []const u8 {
+    let n = t.answers_len
+    t.answers_len = 0
+    return t.answers[..n]
+}

@@ -1,0 +1,69 @@
+// How long 100 MB of output take, without a window. Not a quick test:
+// make -f quick.mk speed
+import std.io
+import std.mem
+import std.os
+import help.check as t
+import larp.shell as shell
+import larp.term as term
+import lopix.ui.cells as cl
+
+const TOTAL = 104857600
+const ROOM = 1048576
+var c: cl.Cells
+var s: term.Term
+fn tell(name: *const u8, bytes: i64, ns: i64) {
+    io_print(name)
+    io_print(": ")
+    io_print_i64(ns/1000000)
+    io_print(" ms, ")
+    io_print_i64(bytes*1000/ns)
+    io_println(" MB/s")
+}
+fn start() {
+    cl.close_cells(&c)
+    cl.open_cells(&c,120,40,10000)
+    term.open_term(&s,&c)
+}
+fn repeat(name: *const u8, text: []const u8) {
+    let b = heap_alloc(ROOM)
+    if b == null { return }
+    var n = 0
+    while n+text.len <= ROOM { mem_copy_bytes(b+n,text.ptr,text.len); n += text.len }
+    start()
+    let from = os_clock_ns()
+    var done = 0
+    while done < TOTAL { term.feed(&s,b[..n]); done += n }
+    tell(name,done,os_clock_ns()-from)
+    heap_free(b)
+}
+fn main() -> i64 {
+    repeat("lines of 73 letters","The quick brown fox jumps over the lazy dog, and then it does it again.\r\n"[..])
+    repeat("short lines","y\r\n"[..])
+    repeat("colored words","\x1b[1;32mok\x1b[0m    route       \x1b[38;5;208m18\x1b[0m passed \x1b[38;2;10;20;30mall\x1b[m\r\n"[..])
+    repeat("wide letters","\xe6\x9d\xb1\xe4\xba\xac\xe6\x9d\xb1\xe4\xba\xac \xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\n"[..])
+    let f = t.whole_file("/tests/larp/records/vim.3")
+    repeat("vim",f)
+    if f.ptr != null { heap_free(f.ptr) }
+    // Through a real pseudo terminal, as in the window.
+    start()
+    var p: shell.Shell
+    let argv: [3]*const u8 = ["sh","-c","yes 'The quick brown fox jumps over the lazy dog, and then it does it again.' | head -c 104857600"]
+    if shell.start_shell(&p,argv[..],null,120,40) != 0 { return 1 }
+    let b = heap_alloc(ROOM)
+    if b == null { shell.close_shell(&p); return 1 }
+    let from = os_clock_ns()
+    var done = 0
+    loop {
+        let n = shell.take_output(&p,b[..ROOM])
+        if n < 0 { break }
+        if n == 0 { shell.wait_shell(&p,1000); continue }
+        term.feed(&s,b[..n])
+        done += n
+    }
+    tell("100 MB from a program",done,os_clock_ns()-from)
+    heap_free(b)
+    shell.close_shell(&p)
+    cl.close_cells(&c)
+    return 0
+}

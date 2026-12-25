@@ -1,0 +1,29 @@
+// Text put together in a fixed place, always with a zero at the end. What does
+// not fit is cut, and cut says so. Never use a cut path.
+import std.mem
+
+struct Text { at: *u8, room: i64, len: i64, cut: bool }
+fn add_bytes(t: *Text, s: []const u8) {
+    var n = s.len
+    if n > t.room-1-t.len { n = t.room-1-t.len; t.cut = true }
+    if n > 0 { mem_copy_bytes(t.at+t.len,s.ptr,n); t.len += n }
+    if t.room > 0 { t.at[t.len] = 0 }
+}
+fn add(t: *Text, s: *const u8) { add_bytes(t,s[..str_len(s)]) }
+fn add_byte(t: *Text, b: u8) { let one = [b]; add_bytes(t,one[..]) }
+fn add_number(t: *Text, n: i64) {
+    var b: [24]u8
+    var i = 24
+    var left = n
+    loop {
+        i -= 1
+        // The lowest number has no positive one.
+        var d = left%10
+        if d < 0 { d = -d }
+        b[i] = ('0'+d) as u8
+        left /= 10
+        if left == 0 { break }
+    }
+    if n < 0 { i -= 1; b[i] = '-' }
+    add_bytes(t,b[i..])
+}

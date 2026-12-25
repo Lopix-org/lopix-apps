@@ -1,0 +1,25 @@
+[34m/* A file for the recordings. */[39m        
+[35m#include [31m<stdio.h>[39m  
+
+[32mstatic[39m [32mconst[39m [32mchar[39m *names[] = { [31m"one"[39m, [31m"two"[39m, [31m"three"[39m };                         
+
+[32mint[39m main([32mvoid[39m)      
+{                   
+        [32mint[39m i;      
+
+        [38;5;130mfor[39m (i = [31m0[39m; i < [31m3[39m; i++) {       
+                [38;5;130mif[39m (i == [31m2[39m)             
+                        printf([31m"the last: [35m%s\n[31m"[39m, names[i]); [34m// two and one[39m      
+                [38;5;130melse[39m                    
+                        printf([31m"[35m%d[31m [35m%s\n[31m"[39m, i, names[i]);                         
+        }           
+        [38;5;130mreturn[39m [31m0[39m;   
+}                   
+[94m~                                                                               
+~                                                                               
+~                                                                               
+~                                                                               
+~                                                                               
+~                                                                               
+[39m"/records/text.c" 17 lines, 289 bytes   
+0 0 1

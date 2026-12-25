@@ -1,0 +1,25 @@
+
+  [36mCPU[1m[39m[[0m                            [1m[90m0.0%[39m][0m [36mTasks: [1m4[0m[36m, [1m[32m0[0m[36m thr[1m[90m, 0 kthr[0m[36m; [1m[32m1[0m[36m running[39m      
+  [36mMem[1m[39m[[0m[32m|||||||||||||||||||[35m|[1m[34m|[0m[33m36.4G/[1m[90m62.4G[39m][0m [36mLoad average: [1m[39m6.28 [36m4.56 [0m[36m5.17 [39m           
+  [36mSwp[1m[39m[[0m[31m|||||||||||||||||[33m|[1m[90m   31.2G/62.4G[39m][0m [36mUptime: [1m4 days, 06:25:50[0m                
+
+  [32m[42m[[30mMain[32m][39m[49m [34m[44m[[30mI/O[34m][39m[49m      
+[30m[42m  PID USER       PRI  NI  VIRT   RES  PRIV S [46m CPU%▽[42mMEM%   TIME+  Command[39m        
+[30m[46m    1 sam         16  -4  3548  1296   140 S   N/A  0.0  0:00.00 bwrap --die-wit
+[39m[49m    2 sam         16 [31m -4 [36m 6[39m688 [36m 2[39m472   112 [1m[90mS   N/A  0.0  0:00.00 [0m/usr/bin/timeou
+    3 sam         16 [31m -4 [36m 7[39m576 [36m 2[39m980   316 [1m[90mS   N/A  0.0  0:00.00 [0m/suite/tests/la
+    4 sam         16 [31m -4 [36m 9[39m048 [36m 4[39m404   572 [32mR [1m[90m  N/A  0.0  0:00.00 [0mhtop --user=sam
+
+
+
+
+
+
+
+
+
+
+
+
+F1[30m[46mHelp  [39m[49mF2[30m[46mSetup [39m[49mF3[30m[46mSearch[39m[49mF4[30m[46mFILTER[39m[49mF5[30m[46mTree  [39m[49mF6[30m[46mSortBy[39m[49mF7[30m[46mNice -[39m[49mF8[30m[46mNice +[39m[49mF9[30m[46mKill  [39m[49mF10[30m[46mQuit[39m 
+23 79 1

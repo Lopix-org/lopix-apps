@@ -1,0 +1,385 @@
+// A shell or program on a pseudo terminal: start, size, bytes in both
+// directions, what runs in it, its end. No window and no protocol.
+// Everything that comes out of it is untrusted.
+import std.env
+import std.fs
+import std.math
+import std.mem
+import std.os
+import shared.text as txt
+
+extern "libc.so.6" fn posix_openpt(flags: i32) -> i32
+extern "libc.so.6" fn grantpt(fd: i32) -> i32
+extern "libc.so.6" fn unlockpt(fd: i32) -> i32
+extern "libc.so.6" fn ptsname_r(fd: i32, @writes(room) out: *u8, room: u64) -> i32
+extern "libc.so.6" fn ioctl(fd: i32, what: u64, data: *void) -> i32
+extern "libc.so.6" fn tcgetattr(fd: i32, out: *void) -> i32
+extern "libc.so.6" fn tcsetattr(fd: i32, when_: i32, data: *const void) -> i32
+extern "libc.so.6" fn tcgetpgrp(fd: i32) -> i32
+extern "libc.so.6" fn access(@reads_cstr path: *const u8, mode: i32) -> i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn getpwuid(id: u32) -> *const Passwd
+extern "libc.so.6" fn kill(pid: i32, signal: i32) -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, flags: i32) -> i32
+extern "libc.so.6" fn readlink(@reads_cstr path: *const u8, @writes(room) out: *u8, room: u64) -> i64
+extern "libc.so.6" fn poll(p: *Poll, count: u64, ms: i32) -> i32
+extern "libc.so.6" fn posix_spawn(pid: *i32, @reads_cstr path: *const u8, files: *const void, attr: *const void,
+    argv: *const *const u8, envp: *const *const u8) -> i32
+extern "libc.so.6" fn posix_spawnattr_init(a: *void) -> i32
+extern "libc.so.6" fn posix_spawnattr_destroy(a: *void) -> i32
+extern "libc.so.6" fn posix_spawnattr_setflags(a: *void, flags: i16) -> i32
+extern "libc.so.6" fn posix_spawnattr_setsigdefault(a: *void, set: *const void) -> i32
+extern "libc.so.6" fn posix_spawnattr_setsigmask(a: *void, set: *const void) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_init(a: *void) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_destroy(a: *void) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_addopen(a: *void, fd: i32, @reads_cstr path: *const u8, flags: i32, mode: u32) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_adddup2(a: *void, from: i32, to: i32) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_addchdir_np(a: *void, @reads_cstr path: *const u8) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_addclosefrom_np(a: *void, from: i32) -> i32
+
+struct Passwd { name: *const u8, word: *const u8, uid: u32, gid: u32, gecos: *const u8, home: *const u8, shell: *const u8 }
+struct Poll { fd: i32, events: i16, now: i16 }
+struct Size { rows: u16, cols: u16, w: u16, h: u16 }
+struct Modes { input: u32, output: u32, control: u32, local: u32, rest: [48]u8 }
+// As large as glibc has them, or larger.
+@align(16) struct Spawn { attr: [512]u8, files: [128]u8, all: [128]u8, none: [128]u8 }
+
+// The largest paste is 16 MiB. More than this never waits for a program.
+const WAITING_LIMIT = 17825792
+// Answers to questions of a program are dropped when it does not read them.
+const ANSWER_LIMIT = 65536
+const PATH_ROOM = 4096
+const ENVIRONMENT_ROOM = 4194304
+
+struct Shell {
+    open: bool,
+    // Watch fd for output and child for the end of the program. Both are readable then.
+    fd: i64, child: i64, pid: i64,
+    ended: bool, code: i64, signal: i64,
+    // Bytes that the program did not take yet.
+    waiting: *u8, from: i64, len: i64, room: i64,
+}
+// Programs whose window went away before they did.
+var orphans: [256]i64
+
+// ---- Start ----
+
+fn new_shell() -> Shell { return Shell { fd:-1,child:-1 } }
+
+fn is_program(path: *const u8) -> bool {
+    var s: FsStat
+    return path != null && path[0] == '/' && fs_stat(path,&s) == 0 && s.kind == FS_KIND_FILE && access(path,1) == 0
+}
+fn is_folder(path: *const u8) -> bool {
+    var s: FsStat
+    return path != null && path[0] == '/' && fs_stat(path,&s) == 0 && s.kind == FS_KIND_DIR && access(path,1) == 0
+}
+fn account() -> *const Passwd { return getpwuid(getuid()) }
+fn keep_path(out: *u8, path: *const u8) {
+    let n = min_i64(str_len(path),PATH_ROOM-1)
+    mem_copy_bytes(out,path,n)
+    out[n] = 0
+}
+// SHELL, then the one of the account, then /bin/sh. Out has PATH_ROOM bytes.
+fn usual_shell(out: *u8) {
+    let n = env_get("SHELL",out[..PATH_ROOM])
+    if n > 0 && n < PATH_ROOM && is_program(out) { return }
+    let p = account()
+    if p != null && is_program(p.shell) { keep_path(out,p.shell); return }
+    keep_path(out,"/bin/sh")
+}
+fn home_folder(out: *u8) {
+    let n = env_get("HOME",out[..PATH_ROOM])
+    if n > 0 && n < PATH_ROOM && is_folder(out) { return }
+    let p = account()
+    if p != null && is_folder(p.home) { keep_path(out,p.home); return }
+    keep_path(out,"/")
+}
+
+// Set anew, or they belong to the terminal that Larp was started from.
+const DROPPED = "TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION VTE_VERSION KONSOLE_VERSION KONSOLE_DBUS_SESSION KONSOLE_DBUS_SERVICE KONSOLE_DBUS_WINDOW KONSOLE_DBUS_ACTIVATION_COOKIE KONSOLE_PROFILE_NAME WINDOWID LINES COLUMNS TERMCAP TMUX TMUX_PANE STY "
+const ADDED = "TERM=xterm-256color\0COLORTERM=truecolor\0TERM_PROGRAM=Larp\0"
+fn is_dropped(line: []const u8) -> bool {
+    var n = 0
+    while n < line.len && line[n] != '=' { n += 1 }
+    let all = DROPPED[..]
+    var i = 0
+    while i < all.len {
+        var end = i
+        while all[end] != ' ' { end += 1 }
+        if end-i == n && mem_cmp_bytes(all.ptr+i,line.ptr,n) == 0 { return true }
+        i = end+1
+    }
+    return false
+}
+// The environment that Larp was started with, without what is dropped. The
+// block and the list are for heap_free. False when there is no memory.
+struct Surroundings { block: *u8, list: **const u8 }
+fn close_surroundings(s: *Surroundings) {
+    if s.block != null { heap_free(s.block) }
+    if s.list != null { heap_free(s.list as *u8) }
+    *s = Surroundings {}
+}
+fn new_list(n: i64) -> **const u8 {
+    if n < 1 || n > ENVIRONMENT_ROOM { return null }
+    return heap_alloc_zeroed(n*sizeof(*u8)) as **const u8
+}
+fn surroundings(out: *Surroundings) -> bool {
+    *out = Surroundings {}
+    // Pages that are not used cost nothing. Linux lets nobody start with more than a few MiB.
+    let block = heap_alloc(ENVIRONMENT_ROOM)
+    if block == null { return false }
+    out.block = block
+    let fd = os_open("/proc/self/environ",OS_O_RDONLY | 0x80000,0)
+    var len = 0
+    while fd >= 0 && len < ENVIRONMENT_ROOM-512 {
+        let n = os_read(fd,block+len,ENVIRONMENT_ROOM-512-len)
+        if n <= 0 { break }
+        len += n
+    }
+    if fd >= 0 { let _ = os_close(fd) }
+    if len > 0 && block[len-1] != 0 { block[len] = 0; len += 1 }
+    mem_copy_bytes(block+len,ADDED,ADDED[..].len)
+    let own = len
+    len += ADDED[..].len
+    var lines = 1
+    for b in block[..len] { if b == 0 { lines += 1 } }
+    let list = new_list(lines)
+    if list == null { close_surroundings(out); return false }
+    out.list = list
+    var i = 0
+    var k = 0
+    while i < len {
+        let n = str_len(block+i)
+        if n > 0 && (i >= own || !is_dropped(block[i..i+n])) { list[k] = block+i; k += 1 }
+        i += n+1
+    }
+    return true
+}
+
+// Runs the program argv, or the usual shell when argv is empty. A program
+// without a slash is looked for in PATH. Folder may be null. When it is not
+// there any more, the program starts in the home folder.
+// Returns 0 or the number of the error, for example 2 for "not found".
+fn start_shell(s: *Shell, argv: []const *const u8, folder: *const u8, cols: i64, rows: i64) -> @status(ok: 0) i64 {
+    *s = new_shell()
+    var path: [PATH_ROOM]u8
+    var list: [64]*const u8
+    if argv.len == 0 { usual_shell(&path); list[0] = &path }
+    else {
+        if argv.len >= 64 { return 7 }
+        for i, a in argv { list[i] = a }
+        if !find_program(argv[0],&path) { return 2 }
+    }
+    var place: [PATH_ROOM]u8
+    if is_folder(folder) { keep_path(&place,folder) } else { home_folder(&place) }
+
+    // Not blocking, and closed in every other program that we start.
+    let fd = posix_openpt(0x80902i32)
+    if fd < 0 { return 23 }
+    errdefer { let _ = os_close(fd as i64) }
+    var name: [64]u8
+    if grantpt(fd) != 0 || unlockpt(fd) != 0 || ptsname_r(fd,&name,64) != 0 { return 5 }
+    let size = Size { rows:clip(rows),cols:clip(cols) }
+    ioctl(fd,0x5414,(&size) as *void)
+    // So that the line editor of the kernel takes away whole letters.
+    var modes: Modes
+    if tcgetattr(fd,(&modes) as *void) == 0 { modes.input |= 0x4000; tcsetattr(fd,0,(&modes) as *const void) }
+
+    var env: Surroundings
+    if !surroundings(&env) { return 12 }
+    defer close_surroundings(&env)
+    var p: Spawn
+    mem_set_bytes(&p.all,255,128)
+    let attr = (&p.attr) as *void
+    let files = (&p.files) as *void
+    if posix_spawnattr_init(attr) != 0 { return 12 }
+    defer posix_spawnattr_destroy(attr)
+    if posix_spawn_file_actions_init(files) != 0 { return 12 }
+    defer posix_spawn_file_actions_destroy(files)
+    // A session of its own, usual signals, none blocked. The first terminal that
+    // the leader of a session opens becomes the one of the session.
+    var bad = posix_spawnattr_setflags(attr,0x8c)
+    bad |= posix_spawnattr_setsigdefault(attr,(&p.all) as *const void)
+    bad |= posix_spawnattr_setsigmask(attr,(&p.none) as *const void)
+    bad |= posix_spawn_file_actions_addopen(files,0,&name,2,0)
+    bad |= posix_spawn_file_actions_adddup2(files,0,1)
+    bad |= posix_spawn_file_actions_adddup2(files,0,2)
+    bad |= posix_spawn_file_actions_addclosefrom_np(files,3)
+    bad |= posix_spawn_file_actions_addchdir_np(files,&place)
+    if bad != 0 { return 12 }
+    var pid: i32
+    let error = posix_spawn(&pid,&path,files,attr,&list,env.list)
+    if error != 0 { return error as i64 }
+    s.child = @syscall(434,pid as i64,0)
+    s.pid = pid as i64
+    s.fd = fd as i64
+    s.open = true
+    return 0
+}
+fn find_program(name: *const u8, out: *u8) -> bool {
+    let n = str_len(name)
+    if n == 0 || n >= PATH_ROOM { return false }
+    for b in name[..n] { if b == '/' { keep_path(out,name); return name[0] == '/' && is_program(out) } }
+    var all: [PATH_ROOM]u8
+    let len = env_get("PATH",all[..])
+    if len <= 0 || len >= PATH_ROOM { return false }
+    var i = 0
+    while i < len {
+        var end = i
+        while end < len && all[end] != ':' { end += 1 }
+        if end > i && end-i+n+2 <= PATH_ROOM {
+            mem_copy_bytes(out,&all[i],end-i)
+            out[end-i] = '/'
+            mem_copy_bytes(out+end-i+1,name,n+1)
+            if is_program(out) { return true }
+        }
+        i = end+1
+    }
+    return false
+}
+fn clip(n: i64) -> u16 { return max_i64(1,min_i64(n,65535)) as u16 }
+
+// ---- While it runs ----
+
+fn tell_size(s: *Shell, cols: i64, rows: i64, w: i64, h: i64) {
+    if !s.open { return }
+    let size = Size { rows:clip(rows),cols:clip(cols),w:max_i64(0,min_i64(w,65535)) as u16,h:max_i64(0,min_i64(h,65535)) as u16 }
+    ioctl(s.fd as i32,0x5414,(&size) as *void)
+}
+// Bytes of output, 0 for none at the moment, -1 when nothing can come any more.
+fn take_output(s: *Shell, out: []u8) -> i64 {
+    if !s.open || out.len == 0 { return -1 }
+    loop {
+        let n = os_read(s.fd,out.ptr,out.len)
+        if n > 0 { return n }
+        if n == -4 { continue }
+        if n == -11 { return 0 }
+        return -1
+    }
+}
+// Keys and pasted text. False when it does not fit, then nothing was sent.
+fn give(s: *Shell, text: []const u8) -> bool { return give_up_to(s,text,WAITING_LIMIT) }
+// What the terminal says by itself. A program that never reads cannot fill the memory with it.
+fn give_answer(s: *Shell, text: []const u8) -> bool { return give_up_to(s,text,ANSWER_LIMIT) }
+fn new_waiting(n: i64) -> *u8 {
+    if n < 1 || n > 2*WAITING_LIMIT { return null }
+    return heap_alloc(n)
+}
+fn give_up_to(s: *Shell, text: []const u8, limit: i64) -> bool {
+    if !s.open || s.len+text.len > limit { return false }
+    if text.len == 0 { return true }
+    if s.from+s.len+text.len > s.room {
+        let room = max_i64(4096,(s.len+text.len)*2)
+        let p = new_waiting(room)
+        if p == null { return false }
+        if s.waiting != null {
+            mem_copy_bytes(p,s.waiting+s.from,s.len)
+            heap_free(s.waiting)
+        }
+        s.waiting = p
+        s.room = room
+        s.from = 0
+    }
+    mem_copy_bytes(s.waiting+s.from+s.len,text.ptr,text.len)
+    s.len += text.len
+    give_more(s)
+    return true
+}
+// Sends what waits. True while something still waits: call it again soon.
+fn give_more(s: *Shell) -> bool {
+    while s.open && s.len > 0 {
+        let n = os_write(s.fd,s.waiting+s.from,min_i64(s.len,65536))
+        if n == -4 { continue }
+        if n == -11 || n == 0 { return true }
+        // Nobody can read it any more.
+        if n < 0 { s.len = 0; break }
+        s.from += n
+        s.len -= n
+    }
+    s.from = 0
+    if s.room > 65536 { heap_free(s.waiting); s.waiting = null; s.room = 0 }
+    return false
+}
+// Waits for output, the end or the room to write. For programs without a window.
+fn wait_shell(s: *Shell, ms: i64) -> bool {
+    var p = [Poll { fd:s.fd as i32,events:1 },Poll { fd:s.child as i32,events:1 }]
+    if s.len > 0 { p[0].events = 5 }
+    return poll(&p,2,ms as i32) > 0
+}
+
+// ---- What runs ----
+
+// Whether something other than the shell itself has the terminal. Its name goes
+// to out, cleaned and with a zero at the end.
+fn running(s: *Shell, out: []u8) -> bool {
+    if out.len > 0 { out[0] = 0 }
+    if !s.open || s.ended { return false }
+    let group = tcgetpgrp(s.fd as i32) as i64
+    if group <= 0 || group == s.pid { return false }
+    var path: [64]u8
+    process_path(group,"/comm",&path)
+    let fd = os_open(&path,OS_O_RDONLY | 0x80000,0)
+    if fd < 0 { return false }
+    var name: [64]u8
+    let n = os_read(fd,&name,64)
+    let _ = os_close(fd)
+    var k = 0
+    for i in 0..n { if name[i] >= 32 && name[i] < 127 && k+1 < out.len { out[k] = name[i]; k += 1 } }
+    if out.len > 0 { out[k] = 0 }
+    return true
+}
+// The folder of the shell, with a zero at the end. The length, or 0.
+fn folder_of(s: *Shell, out: []u8) -> i64 {
+    if !s.open || s.ended || out.len < 2 { return 0 }
+    var path: [64]u8
+    process_path(s.pid,"/cwd",&path)
+    let n = readlink(&path,out.ptr,(out.len-1) as u64)
+    if n <= 0 || n >= out.len-1 { out[0] = 0; return 0 }
+    out[n] = 0
+    // A folder that was deleted is no place for a new tab.
+    if !is_folder(out.ptr) { out[0] = 0; return 0 }
+    return n
+}
+// Out has 64 bytes.
+fn process_path(pid: i64, end: *const u8, out: *u8) {
+    var t = txt.Text { at:out,room:64 }
+    txt.add(&t,"/proc/")
+    txt.add_number(&t,pid)
+    txt.add(&t,end)
+}
+
+// ---- End ----
+
+// True once the program ended. Code is what it returned, or signal says what
+// stopped it. Take the last output before you show that.
+fn has_ended(s: *Shell) -> bool {
+    if s.ended || !s.open { return true }
+    var status: i32
+    let r = waitpid(s.pid as i32,&status,1)
+    if r == 0 { return false }
+    s.ended = true
+    let n = status as i64
+    if r < 0 { return true }
+    s.signal = n & 127
+    if s.signal == 0 { s.code = n >> 8 & 255 }
+    return true
+}
+// Closing the terminal tells the programs in it to end, as every terminal does.
+fn close_shell(s: *Shell) {
+    if s.open {
+        if !has_ended(s) {
+            kill(s.pid as i32,1)
+            for &o in orphans { if *o == 0 { *o = s.pid; break } }
+        }
+        let _ = os_close(s.fd)
+        if s.child >= 0 { let _ = os_close(s.child) }
+    }
+    if s.waiting != null { heap_free(s.waiting) }
+    *s = new_shell()
+    forget_orphans()
+}
+fn forget_orphans() {
+    var status: i32
+    for &o in orphans { if *o > 0 && waitpid(*o as i32,&status,1) != 0 { *o = 0 } }
+}

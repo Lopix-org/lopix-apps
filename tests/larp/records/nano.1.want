@@ -1,0 +1,25 @@
+[7m  GNU nano 9.3                    /records/text.c                               
+[0m/* A file for the recordings. */        
+#include <stdio.h>  
+
+static const char *names[] = { "one", "two", "three" };                         
+
+int main(void)      
+{                   
+        int i;      
+
+        for (i = 0; i < 3; i++) {       
+                if (i == 2)             
+                        printf("the last: %s\n", names[i]); // two and one      
+                else                    
+                        printf("%d %s\n", i, names[i]);                         
+        }           
+        return 0;   
+}                   
+
+
+
+                               [7m[ Read 17 lines ][0m                                
+[7m^G[0m Help      [7m^O[0m Write Out [7m^F[0m Where Is  [7m^K[0m Cut       [7m^T[0m Execute   [7m^C[0m Location    
+[7m^X[0m Exit      [7m^R[0m Read File [7m^\[0m Replace   [7m^U[0m Paste     [7m^J[0m Justify   [7m^/[0m Go To Line  
+1 0 1

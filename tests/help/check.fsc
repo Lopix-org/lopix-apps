@@ -1,0 +1,49 @@
+// What every quick test uses: name what failed, go on, return 1 at the end.
+import std.io
+import std.mem
+import std.os
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn same(have: []const u8, want: *const u8, name: *const u8) {
+    if have.len == str_len(want) && mem_cmp_bytes(have.ptr,want,have.len) == 0 { return }
+    io_eprint("FAIL "); io_eprint(name); io_eprint("\n  has  '")
+    show(have)
+    io_eprint("'\n  want '")
+    show(want[..str_len(want)])
+    io_eprintln("'")
+    failures += 1
+}
+// Controls as numbers, so that a failure cannot do anything to the terminal.
+fn show(s: []const u8) {
+    let digits = "0123456789abcdef"
+    for b in s {
+        if b >= 32 && b != 127 { let one = [b,0]; io_eprint(&one); continue }
+        let four = ['\\','x',digits[(b >> 4) as i64],digits[(b & 15) as i64],0]
+        io_eprint(&four)
+    }
+}
+fn result() -> i64 {
+    if failures > 0 { return 1 }
+    return 0
+}
+// A whole file, for heap_free. Empty when it is not there.
+const FILE_ROOM = 16777216
+fn whole_file(path: *const u8) -> []u8 {
+    let fd = os_open(path,OS_O_RDONLY,0)
+    if fd < 0 { return (null as *u8)[..0] }
+    let s = heap_alloc(FILE_ROOM)
+    var n = 0
+    while s != null && n < FILE_ROOM {
+        let k = os_read(fd,s+n,FILE_ROOM-n)
+        if k <= 0 { break }
+        n += k
+    }
+    let _ = os_close(fd)
+    if s == null { return s[..0] }
+    return s[..n]
+}
