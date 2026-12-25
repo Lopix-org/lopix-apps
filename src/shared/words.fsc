@@ -1,4 +1,4 @@
-// What Explorer says: kinds of files, sizes, dates, numbers, reasons. No window.
+// What the apps say: kinds of files, sizes, dates, numbers, reasons. No window.
 import std.math
 import std.mem
 import std.os

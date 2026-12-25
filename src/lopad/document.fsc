@@ -164,6 +164,25 @@ fn news(d: *Document) -> News {
     return News.Same
 }
 
+// The person keeps the own text: what is there now may be replaced by the next save.
+fn accept(d: *Document) -> i64 {
+    var real: [PATH]u8
+    var s: disk.Info
+    var e = behind(&d.path,&real)
+    if e != 0 { return e }
+    let fd = disk.open_file(disk.HERE,&real)
+    if fd < 0 { return -fd }
+    var raw: codec.Bytes
+    e = read_all(fd,&raw,&s)
+    disk.shut(fd)
+    if e != 0 { return e }
+    d.mark = codec.mark_of(raw.at[..raw.len])
+    d.known = s
+    d.real = real
+    codec.free_bytes(&raw)
+    return 0
+}
+
 // ---- Saving ----
 
 // The whole text, for codec.free_bytes.

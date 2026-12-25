@@ -1,7 +1,7 @@
 // The folders of the reference layouts, with the same names, sizes and dates.
 import std.mem
 import std.os
-import explorer.words as words
+import shared.words as words
 import explorer.world as world
 import help.check as t
 import shared.disk as disk

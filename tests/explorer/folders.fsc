@@ -9,7 +9,7 @@ import explorer.listing as list
 import shared.names as names
 import explorer.search as search
 import explorer.trash as trash
-import explorer.watch as watch
+import shared.watch as watch
 import explorer.work as work
 import help.check as t
 import explorer.world as w

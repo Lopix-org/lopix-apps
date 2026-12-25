@@ -2,7 +2,7 @@
 // The work itself is explorer.work.
 import std.math
 import std.mem
-import explorer.words as words
+import shared.words as words
 import explorer.work as work
 import lopix.app.kit as kit
 import shared.disk as disk

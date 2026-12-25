@@ -1,0 +1,88 @@
+// What Lopad says about files and errors. No window.
+import std.mem
+import lopad.codec as codec
+import shared.disk as disk
+import shared.text as txt
+import shared.words as words
+
+fn name_of(path: *const u8, out: []u8) {
+    if path[0] == 0 { var t = txt.Text { at:out.ptr,room:out.len }; txt.add(&t,"Untitled"); return }
+    words.last_name(path,out)
+}
+// “Trail notes.txt” could not be saved: the disk is full
+fn not_saved(t: *txt.Text, name: *const u8, error: i64) {
+    words.quoted(t,name)
+    txt.add(t," could not be saved: ")
+    match error {
+        disk.FULL,disk.QUOTA => { txt.add(t,"the disk is full") }
+        disk.DENIED,disk.NOT_ALLOWED => { txt.add(t,"you may not change it") }
+        disk.READ_ONLY => { txt.add(t,"this drive can only be read") }
+        disk.NOT_THERE,disk.NO_FOLDER => { txt.add(t,"its folder is not there any more") }
+        disk.NO_MEMORY => { txt.add(t,"there is not enough memory") }
+        disk.NAME_TOO_LONG => { txt.add(t,"the name is too long") }
+        disk.SPECIAL => { txt.add(t,"it is a device or a pipe") }
+        disk.UNFIT => { txt.add(t,"its encoding lacks a letter") }
+        21 => { txt.add(t,"a folder has this name") }
+        26 => { txt.add(t,"this program is running") }
+        5 => { txt.add(t,"the drive could not be written") }
+        _ => { txt.add(t,"the system refused it") }
+    }
+}
+// Below it. The letter is what stands in the text at the wrong place.
+fn after_not_saved(t: *txt.Text, error: i64, is_new: bool, form: codec.Form, letter: []const u8) {
+    if error == disk.UNFIT {
+        txt.add(t,codec.encoding_name(form)); txt.add(t," has no “"); txt.add_bytes(t,letter); txt.add(t,"”. UTF-8 has every letter.")
+        return
+    }
+    txt.add(t,"Your text is still here")
+    if is_new { txt.add(t,".") } else { txt.add(t,", and the old file is unchanged.") }
+}
+fn not_opened(error: i64) -> *const u8 {
+    match error {
+        disk.NOT_TEXT => { return "This is not a text file" }
+        disk.TOO_LARGE => { return "This file is too large" }
+        disk.DENIED,disk.NOT_ALLOWED => { return "You may not open this file" }
+        disk.SPECIAL => { return "This is a device or a pipe" }
+        21 => { return "This is a folder" }
+        _ => { return "This file could not be opened" }
+    }
+}
+fn after_not_opened(t: *txt.Text, name: *const u8, error: i64) {
+    match error {
+        disk.NOT_TEXT => { words.quoted(t,name); txt.add(t,holds(words.kind_of(name[..str_len(name)],false,false,0))); txt.add(t," Saving it from here could damage it.") }
+        disk.TOO_LARGE => { txt.add(t,"Lopad opens files of up to 64 MB.") }
+        disk.DENIED,disk.NOT_ALLOWED => { txt.add(t,"It belongs to the system or to somebody else.") }
+        disk.SPECIAL => { txt.add(t,"There is no text in it.") }
+        21 => { txt.add(t,"Lopad opens one file in each tab.") }
+        _ => { txt.add(t,words.reason(error)); txt.add(t,".") }
+    }
+}
+fn holds(k: words.What) -> *const u8 {
+    match k {
+        words.What.Music => { return " is music." }
+        words.What.Picture => { return " is a picture." }
+        words.What.Video => { return " is a video." }
+        words.What.Archive => { return " is an archive." }
+        words.What.Image => { return " is a disk image." }
+        words.What.Pdf => { return " is a PDF." }
+        words.What.Document => { return " is a document with a format of its own." }
+        words.What.Spreadsheet => { return " is a spreadsheet." }
+        words.What.Presentation => { return " is a presentation." }
+        words.What.Font => { return " is a font." }
+        words.What.Program => { return " is a program." }
+        _ => { return " holds something other than text." }
+    }
+}
+// Line 8, column 31      Line 7, 7 characters selected
+fn position(t: *txt.Text, line: i64, column: i64, selected: i64) {
+    txt.add(t,"Line "); words.count(t,line)
+    if selected == 0 { txt.add(t,", column "); words.count(t,column); return }
+    txt.add(t,", "); words.many(t,selected,"character","characters"); txt.add(t," selected")
+}
+fn clock(t: *txt.Text, seconds: i64) { let c = words.split(seconds*1000000000); words.clock(t,&c) }
+// 10:24 for today, else the day as well.
+fn since(t: *txt.Text, seconds: i64) {
+    let c = words.split(seconds*1000000000)
+    let now = words.split(words.or_now(0))
+    if words.days_ago(&c,&now) > 0 { words.long_date(t,seconds*1000000000,true) } else { words.clock(t,&c) }
+}

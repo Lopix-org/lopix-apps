@@ -37,7 +37,7 @@ speed/larp speed/explorer: speed/%: $(BUILD)/tests/%/speed
 
 # The windows without a display, in both themes and at two sizes. WINDOWS=larp for one.
 LOOKS := 100-dark 100-light 200-dark
-WINDOWS ?= larp explorer
+WINDOWS ?= larp explorer lopad
 PICTURES := $(foreach w,$(WINDOWS),$(LOOKS:%=pictures/$(w)/%))
 .PHONY: pictures $(PICTURES)
 pictures: $(PICTURES)

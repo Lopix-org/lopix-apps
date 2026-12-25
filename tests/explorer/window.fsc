@@ -11,7 +11,7 @@ import explorer.places as places
 import explorer.views as views
 import explorer.window as window
 import explorer.tasks as tasks
-import explorer.words as words
+import shared.words as words
 import explorer.work as work
 import explorer.home as home
 import explorer.world as world

@@ -19,17 +19,18 @@ ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr -
 PREFIX ?= /usr/local
 SHARE := $(DESTDIR)$(PREFIX)/share
 
-.PHONY: all clean larp explorer run run-larp run-explorer install install-larp install-explorer
-all: larp explorer
-larp explorer: %: $(BUILD)/src/%/main
+.PHONY: all clean larp explorer lopad run run-larp run-explorer run-lopad install install-larp install-explorer install-lopad
+all: larp explorer lopad
+larp explorer lopad: %: $(BUILD)/src/%/main
 # Opens it on your desktop: make run-explorer
 run: run-larp
-run-larp run-explorer: run-%: %
+run-larp run-explorer run-lopad: run-%: %
 	$(BUILD)/src/$*/main
-install: install-larp install-explorer
+install: install-larp install-explorer install-lopad
 NAME_larp := Larp
 NAME_explorer := Explorer
-install-larp install-explorer: install-%: %
+NAME_lopad := Lopad
+install-larp install-explorer install-lopad: install-%: %
 	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
 	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg

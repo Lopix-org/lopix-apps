@@ -10,8 +10,8 @@ import explorer.listing as listing
 import explorer.places as places
 import explorer.search as search
 import explorer.trash as trash
-import explorer.watch as watch
-import explorer.words as words
+import shared.watch as watch
+import shared.words as words
 import shared.bag
 import shared.disk as disk
 import shared.names as names

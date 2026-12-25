@@ -1,0 +1,63 @@
+// How texts are shown and which files were open last, for the next start. One
+// line each: a word, a blank, and a number or a whole path.
+import std.mem
+import lopad.about as about
+import lopix.app.kit as kit
+import lopix.config.file as file
+import shared.text as txt
+
+const RECENT = 8
+const PATH = 4096
+struct Settings { long: bool, bare: bool, mono: bool, files: [RECENT][PATH]u8, count: i64 }
+// Long: lines go on behind the edge. Bare: no line numbers. So a cleared one is the usual look.
+var now: Settings
+var known: bool
+var bytes: [RECENT*(PATH+8)+64]u8
+
+fn starts(s: []const u8, with: *const u8) -> bool { return s.len >= str_len(with) && mem_cmp_bytes(s.ptr,with,str_len(with)) == 0 }
+fn read() {
+    if known { return }
+    known = true
+    var path: [PATH]u8
+    if !kit.settings_file(about.ID,"view",path[..]) { return }
+    let n = file.read_file(&path,bytes[..])
+    var from = 0
+    for i in 0..n {
+        if bytes[i] != '\n' { continue }
+        let line = bytes[from..i]
+        from = i+1
+        if starts(line,"wrap 0") { now.long = true }
+        if starts(line,"numbers 0") { now.bare = true }
+        if starts(line,"mono 1") { now.mono = true }
+        if starts(line,"file /") && line.len-5 < PATH && now.count < RECENT {
+            mem_copy_bytes(&now.files[now.count],line.ptr+5,line.len-5)
+            now.files[now.count][line.len-5] = 0
+            now.count += 1
+        }
+    }
+}
+fn write() {
+    var path: [PATH]u8
+    if !kit.settings_file(about.ID,"view",path[..]) { return }
+    var t = txt.Text { at:&bytes,room:RECENT*(PATH+8)+64 }
+    if now.long { txt.add(&t,"wrap 0\n") }
+    if now.bare { txt.add(&t,"numbers 0\n") }
+    if now.mono { txt.add(&t,"mono 1\n") }
+    for i in 0..now.count { txt.add(&t,"file "); txt.add(&t,&now.files[i]); txt.add(&t,"\n") }
+    let _ = file.atomic_write(&path,bytes[..t.len])
+}
+// The newest is the first. A name with a new line in it cannot be written here.
+fn opened(path: *const u8) {
+    let n = str_len(path)
+    if n == 0 || n >= PATH { return }
+    for b in path[..n] { if b == '\n' { return } }
+    var at = 0
+    while at < now.count && !str_equal(&now.files[at],path) { at += 1 }
+    if at == 0 && now.count > 0 { return }
+    if at == RECENT { at -= 1 }
+    if at == now.count { now.count += 1 }
+    while at > 0 { mem_copy_bytes(&now.files[at],&now.files[at-1],PATH); at -= 1 }
+    mem_copy_bytes(&now.files[0],path,n+1)
+    write()
+}
+fn forget() { now.count = 0; write() }

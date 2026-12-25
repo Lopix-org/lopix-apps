@@ -1,0 +1,921 @@
+// The window of Lopad: tabs, find bar, messages, menus and questions. Files are
+// lopad.document, copies of unsaved text lopad.rescue.
+import std.math
+import std.mem
+import std.env
+import lopad.about as about
+import lopad.codec as codec
+import lopad.document as doc
+import lopad.rescue as rescue
+import lopad.says as says
+import lopad.settings as settings
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rules as rules
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.handlers as handlers
+import lopix.ui.commands as strip
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.push_button as push
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_store
+import shared.apps as apps
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+import shared.watch as watch
+import shared.words as words
+
+enum Id {
+    Text = 1, Tabs, NewTab, Open, Save, Find, FindShow, More, Status, News, Nothing,
+    // Rows of menus.
+    New, OpenRow, RecentMenu, Recent, Forget, SaveRow, SaveAs, FindRow, ReplaceRow, LineRow, Wrap, Numbers, Mono, CloseRow, CloseRest, CopyPath,
+    // Buttons of messages.
+    Load, Keep, Again, AsUtf8, GoWrong, Discard, NewsClose, CloseTab, With, Retry,
+    // The panel for a line or a path.
+    Panel, PanelHead, PanelField, PanelDone, PanelCancel,
+    // Questions, files, timers, descriptors.
+    Closing, Replacing, Opening, Saving, KeepCopies, Look, Folder,
+    NextKey, BackKey, CloseKey,
+}
+enum State { Text, Failed }
+// What the message above the text says.
+enum Ban { None, Changed, Gone, Failed, Back }
+struct Tab {
+    row: i64, state: State, error: i64, ban: Ban,
+    d: doc.Document, text: TextState, copy: rescue.Copy,
+    name: [1024]u8,
+    // Since when it has changes, in seconds, and whether the copy is older than they are.
+    since: i64, fresh: bool,
+    // The person said that the changes may go.
+    given_up: bool,
+}
+enum Leave { None, Tab, Rest, Window }
+enum Panel { Line, Open, Save }
+const TABS = 64
+struct Model {
+    tabs: [TABS]*Tab, count: i64, now: i64, last_row: i64,
+    finding: bool, replacing: bool, exact: bool, find: fields.FieldState, with: fields.FieldState,
+    // The number of the match that is selected, for this text and place.
+    match_text: i64, match_at: i64, match_no: i64,
+    panel: Panel, field: fields.FieldState, wrong: *const u8,
+    // Which tabs are about to close, and the tab a file window or a question is about.
+    leaving: Leave, leave_row: i64, about: i64, target: [doc.PATH]u8,
+    // Everything was saved or given up, so no copy is needed any more.
+    over: bool, told: bool,
+    watch: watch.Watch, watched: [doc.PATH]u8,
+    title: [1100]u8, app: apps.App, app_for: i64,
+}
+
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:960,height:680,least_width:320,least_height:200,view:view,act:act,closing:closing }
+}
+fn new_model() -> *Model {
+    let m = heap_alloc_zeroed(sizeof(Model)) as *Model
+    if m != null { m.watch = watch.new_watch() }
+    return m
+}
+// The kit may look at a model until its window is gone.
+var left: *Model
+fn sweep() { if left != null { heap_free(left as *u8); left = null } }
+
+fn at(m: *const Model, row: i64) -> i64 { for i in 0..m.count { if m.tabs[i].row == row { return i } }; return -1 }
+fn current(m: *const Model) -> *Tab { if m.now < 0 || m.now >= m.count { return null }; return m.tabs[m.now] }
+fn changed(t: *const Tab) -> bool { return t.state == State.Text && text_unsaved(&t.text) }
+// Nothing would be lost: an empty text without a file does not count.
+fn must_ask(t: *const Tab) -> bool { return changed(t) && !t.given_up && (doc.has_file(&t.d) || text_size(&t.text) > 0) }
+fn untouched(t: *const Tab) -> bool { return t.state == State.Text && !doc.has_file(&t.d) && text_size(&t.text) == 0 && !text_can_undo(&t.text) }
+fn seconds() -> i64 { return words.or_now(0)/1000000000 }
+
+// ---- What is in the window ----
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    tab_row(m,w,&room)
+    keys(w)
+    panel(m,w)
+    let t = current(m)
+    if t == null { return }
+    let drops = kit.Drops { files:true }
+    kit.takes(w,0,&drops)
+    let none = (null as **const u8)[..0]
+    if t.state == State.Failed { layouts.status(w,Id.Status,&room," ",none); nothing(m,w,room,t); return }
+    if m.finding { let f = find_bar(m,w,t); layouts.find(w,&room,&f) }
+    news_banner(w,&room,t)
+    var line: [120]u8
+    var out = txt.Text { at:&line,room:120 }
+    let p = text_position(&t.text)
+    says.position(&out,p.line,p.column,p.selected)
+    let ends = ["Read only",codec.encoding_name(t.d.form),codec.lines_name(t.d.lines)]
+    var from = 1
+    if t.d.locked { from = 0 }
+    layouts.status(w,Id.Status,&room,kit.text(w,line[..out.len]),ends[from..])
+    // A little air above the first line.
+    layouts.ground(w,kit.cut_top(w,&room,8),layouts.Ground { tone:layouts.Tone.Deep })
+    let spec = TextSpec { name:"Text",wrap:!settings.now.long,numbers:!settings.now.bare,mono:settings.now.mono,bare:true }
+    kit.text_area(w,Id.Text,room,&spec,&t.text)
+}
+fn tab_row(m: *Model, w: *kit.Window, room: *Box) {
+    let tabs = kit.many[layouts.Tab](w,m.count)
+    for i, &a in tabs { let t = m.tabs[i]; *a = layouts.Tab { row:t.row,name:kit.text(w,t.name[..str_len(&t.name)]),unsaved:changed(t) && (doc.has_file(&t.d) || text_size(&t.text) > 0) } }
+    let t = current(m)
+    var row = 0
+    if t != null { row = t.row }
+    var save: *const u8
+    if !may_save(t) { save = "Nothing changed" }
+    var find: *const u8
+    if t == null || t.state != State.Text { find = "There is no text" }
+    let bar = [
+        strip.Command { key:kit.key(Id.Open,1),part:strip.CommandPart.Context,name:"Open",icon:icons.Icon.OpenFolder,sym:'o',modifiers:strip.COMMAND_CTRL,shortcut:"Ctrl+O" },
+        strip.Command { key:kit.key(Id.Save,1),part:strip.CommandPart.Context,name:"Save",icon:icons.Icon.Save,sym:'s',modifiers:strip.COMMAND_CTRL,shortcut:"Ctrl+S",reason:save },
+        strip.Command { key:kit.key(Id.FindShow,1),part:strip.CommandPart.Context,name:"Find",icon:icons.Icon.Search,toggle:true,on:m.finding,
+            sym:'f',modifiers:strip.COMMAND_CTRL,shortcut:"Ctrl+F",reason:find },
+        strip.Command { key:kit.key(Id.More,1),part:strip.CommandPart.More,name:"Menu",icon:icons.Icon.Dots }]
+    let line = layouts.TabRow { id:Id.Tabs,name:"Tabs",tabs:tabs,selected:row,new_id:Id.NewTab,new_name:"New text",commands:bar[..] }
+    layouts.tabs(w,room,&line)
+}
+fn may_save(t: *const Tab) -> bool { return t != null && t.state == State.Text && (text_unsaved(&t.text) || (!doc.has_file(&t.d) && text_size(&t.text) > 0)) }
+fn find_bar(m: *Model, w: *kit.Window, t: *Tab) -> layouts.Find {
+    var f = layouts.Find { id:Id.Find,text:&m.find,exact:m.exact }
+    if m.replacing { f.with = &m.with }
+    if m.find.edit.line.text.len == 0 { return f }
+    let count = text_find_count(&t.text)
+    if count == 0 { f.note = "Nothing found"; f.none = true; return f }
+    var line: [64]u8
+    var out = txt.Text { at:&line,room:64 }
+    let n = match_number(m,&t.text)
+    if n > 0 { words.count(&out,n); txt.add(&out," of ") }
+    words.count(&out,count)
+    f.note = kit.text(w,line[..out.len])
+    return f
+}
+// Which match is selected, from 1. Counted again only when the place or the text is another.
+fn match_number(m: *Model, s: *TextState) -> i64 {
+    let to = selection_start(s)
+    if !text_found(s) { return 0 }
+    if m.match_text == s.revision && m.match_at == to { return m.match_no }
+    var r: TextRange
+    var from = 0
+    var n = 0
+    if m.match_text == s.revision && m.match_no > 0 && m.match_at < to { from = m.match_at; n = m.match_no-1 }
+    while find_forward(s,from,to+1,&r) { n += 1; from = r.hi }
+    m.match_text = s.revision
+    m.match_at = to
+    m.match_no = n
+    return n
+}
+fn news_banner(w: *kit.Window, room: *Box, t: *Tab) {
+    if t.ban == Ban.None { return }
+    var a: [600]u8
+    var b: [300]u8
+    var title = txt.Text { at:&a,room:600 }
+    var text = txt.Text { at:&b,room:300 }
+    var buttons: [2]layouts.Button
+    var q = layouts.Banner { id:Id.News,icon:icons.Icon.Warning }
+    match t.ban {
+        Ban.Changed => {
+            txt.add(&title,"Another program has changed this file")
+            txt.add(&text,"You have changes of your own. Nothing is overwritten until you choose.")
+            buttons[0] = layouts.Button { id:Id.Load,name:"Load the other version" }
+            buttons[1] = layouts.Button { id:Id.Keep,name:"Keep mine" }
+        }
+        Ban.Gone => {
+            words.quoted(&title,&t.name); txt.add(&title," was moved or deleted")
+            txt.add(&text,"Your text is still here. Saving writes the file again.")
+            buttons[0] = layouts.Button { id:Id.SaveAs,name:"Save as…" }
+            buttons[1] = layouts.Button { id:Id.Again,name:"Save",primary:true }
+        }
+        Ban.Failed => {
+            q.bad = true
+            says.not_saved(&title,&t.name,t.error)
+            var letter: [8]u8
+            let s = wrong_letter(t,&letter)
+            says.after_not_saved(&text,t.error,t.d.known.ino == 0,t.d.form,s)
+            buttons[0] = layouts.Button { id:Id.SaveAs,name:"Save as…" }
+            buttons[1] = layouts.Button { id:Id.Again,name:"Try again",primary:true }
+            if t.error == disk.UNFIT { buttons[0] = layouts.Button { id:Id.GoWrong,name:"Show the letter" }; buttons[1] = layouts.Button { id:Id.AsUtf8,name:"Save as UTF-8",primary:true } }
+        }
+        _ => {
+            q.icon = icons.Icon.Restart
+            txt.add(&title,"Your changes from "); says.since(&title,t.since); txt.add(&title," are back")
+            txt.add(&text,"Lopad ended before you saved them.")
+            buttons[0] = layouts.Button { id:Id.Discard,name:"Discard them" }
+            buttons[1] = layouts.Button { id:Id.Again,name:"Save",primary:true }
+        }
+    }
+    q.title = kit.text(w,a[..title.len])
+    q.text = kit.text(w,b[..text.len])
+    q.buttons = buttons[..]
+    layouts.banner(w,room,&q)
+}
+fn wrong_letter(t: *const Tab, out: *u8) -> []const u8 {
+    let from = t.d.wrong
+    if from < 0 || from >= text_size(&t.text) { return out[..0] }
+    let to = min_i64(from+8,text_next(&t.text,from))
+    text_read(&t.text,from,to,out)
+    return out[..to-from]
+}
+// In place of a text that did not open.
+fn nothing(m: *Model, w: *kit.Window, room: Box, t: *Tab) {
+    var b: [700]u8
+    var text = txt.Text { at:&b,room:700 }
+    says.after_not_opened(&text,&t.name,t.error)
+    var s = layouts.Screen { id:Id.Nothing,icon:icons.Icon.File,title:says.not_opened(t.error),text:kit.text(w,b[..text.len]) }
+    var buttons = [layouts.Button { id:Id.CloseTab,name:"Close tab" },layouts.Button { id:Id.Retry,name:"Try again" }]
+    var n = 2
+    if t.error == disk.NOT_TEXT || t.error == disk.TOO_LARGE || t.error == 21 {
+        n = 1
+        find_app(m,t)
+        if m.app.id[0] != 0 { buttons[1] = layouts.Button { id:Id.With,name:layouts.join(w,"Open with ",&m.app.name),primary:true }; n = 2 }
+    }
+    s.buttons = buttons[..n]
+    layouts.screen(w,room,&s)
+}
+// The first program for this file that is not Lopad.
+fn find_app(m: *Model, t: *const Tab) {
+    if m.app_for == t.row { return }
+    m.app_for = t.row
+    m.app.id[0] = 0
+    let kind = handlers.local(&t.d.path)
+    var some: [4]apps.App
+    let n = apps.fitting(&kind,some[..])
+    for &a in some[..n] { if !str_equal(&a.id,about.DESKTOP) { m.app = *a; return } }
+}
+fn keys(w: *kit.Window) {
+    let ctrl = strip.COMMAND_CTRL
+    let shift = ctrl | strip.COMMAND_SHIFT
+    kit.shortcut(w,Id.New,'n',ctrl)
+    kit.shortcut(w,Id.New,'t',ctrl)
+    kit.shortcut(w,Id.SaveAs,'s',shift)
+    kit.shortcut(w,Id.ReplaceRow,'h',ctrl)
+    kit.shortcut(w,Id.LineRow,'g',ctrl)
+    kit.shortcut(w,Id.CloseKey,'w',ctrl)
+    kit.shortcut(w,Id.NextKey,0xffc0,0)
+    kit.shortcut(w,Id.BackKey,0xffc0,strip.COMMAND_SHIFT)
+}
+// A line, or a path when the desktop has no window for files.
+fn panel(m: *Model, w: *kit.Window) {
+    let g = kit.gap(w)
+    let high = kit.line(w)
+    var most = 360
+    if m.panel != Panel.Line { most = 560 }
+    let wide = min_i64(most,w.area.w-2*g)
+    var tall = 3*high+5*g
+    if m.wrong != null { tall += 24 }
+    let y = min_i64(80,w.area.h/8)
+    if !kit.panel(w,Id.Panel,Box { x:(w.area.w-wide)/2,y:y,w:wide,h:tall }) { return }
+    var room = Box { x:(w.area.w-wide)/2+2*g,y:y+g,w:wide-4*g,h:tall-g }
+    var head = "Go to line"
+    var name = "Line"
+    var button = "Go"
+    var hint: *const u8
+    match m.panel {
+        Panel.Line => {
+            let t = current(m)
+            var b: [64]u8
+            var out = txt.Text { at:&b,room:64 }
+            if t != null { txt.add(&out,"1 to "); words.count(&out,line_count(t)); hint = kit.text(w,b[..out.len]) }
+        }
+        Panel.Open => { head = "Open"; name = "Path of the file"; button = "Open" }
+        Panel.Save => { head = "Save as"; name = "Path of the file"; button = "Save" }
+    }
+    kit.heading(w,Id.PanelHead,kit.cut_top(w,&room,high),head)
+    let spec = fields.FieldSpec { key:kit.key(Id.PanelField,1),name:name,placeholder:hint,error:m.wrong }
+    var h = high
+    if m.wrong != null { h += 24 }
+    let line = kit.cut_top(w,&room,h)
+    kit.field_as(w,Box { x:line.x,y:line.y,w:line.w,h:high },spec,&m.field)
+    room.y += 2*g
+    room.h = high
+    let done = push.PushButton { name:button,primary:true }
+    let stop_ = push.PushButton { name:"Cancel" }
+    var right = room
+    let last = kit.cut_end(w,&right,kit.button_width(w,done))
+    right.w -= g
+    if w.view.rtl { right.x += g }
+    kit.button(w,Id.PanelCancel,kit.cut_end(w,&right,kit.button_width(w,stop_)),stop_,null)
+    kit.button(w,Id.PanelDone,last,done,null)
+    kit.end_panel(w)
+}
+fn line_count(t: *const Tab) -> i64 { return store_line_of(&t.text.store,text_size(&t.text))+1 }
+
+// ---- Tabs ----
+
+fn new_tab(m: *Model, w: *kit.Window) -> *Tab {
+    if m.count == TABS { kit.notice(w,Id.Tabs,"There is no room for more tabs in this window",null); return null }
+    let t = heap_alloc_zeroed(sizeof(Tab)) as *Tab
+    if t == null { kit.notice(w,Id.Tabs,"There is not enough memory for another tab",null); return null }
+    m.last_row += 1
+    t.row = m.last_row
+    t.d.wrong = -1
+    m.tabs[m.count] = t
+    m.count += 1
+    rename(t)
+    return t
+}
+fn rename(t: *Tab) { says.name_of(&t.d.path,t.name[..]) }
+fn select(m: *Model, w: *kit.Window, i: i64) {
+    if i < 0 || i >= m.count { return }
+    m.now = i
+    kit.focus(w,Id.Text)
+    if m.finding { search(m,false) }
+    follow(m,w)
+    hear(m,w,m.tabs[i])
+}
+// Gone for good. Whoever calls it asked before.
+fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
+    let i = at(m,row)
+    if i < 0 { return }
+    let t = m.tabs[i]
+    rescue.drop(&t.copy)
+    for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
+    m.count -= 1
+    free_tab(t)
+    if m.count == 0 { m.over = true; kit.close_now(w); return }
+    if m.now > i || m.now == m.count { select(m,w,m.now-1) } else if m.now == i { select(m,w,i) }
+}
+fn free_tab(t: *Tab) { text_close(&t.text); heap_free(t as *u8) }
+fn add_untitled(m: *Model, w: *kit.Window) { if new_tab(m,w) != null { select(m,w,m.count-1) } }
+
+// ---- Opening ----
+
+fn open_path(m: *Model, w: *kit.Window, path: *const u8) {
+    var real: [doc.PATH]u8
+    if doc.behind(path,&real) != 0 { real[0] = 0 }
+    for i, t in m.tabs[..m.count] {
+        if str_equal(&t.d.path,path) || (real[0] != 0 && str_equal(&t.d.real,&real)) { select(m,w,i); return }
+    }
+    var t = current(m)
+    if t == null || !untouched(t) { t = new_tab(m,w) }
+    if t == null { return }
+    load(t,path)
+    if t.state == State.Text && t.d.known.ino != 0 { settings.opened(&t.d.path) }
+    select(m,w,at(m,t.row))
+}
+// The file into this tab. One that is not there is a new text with this name.
+fn load(t: *Tab, path: *const u8) {
+    var s: disk.Info
+    t.ban = Ban.None
+    t.error = 0
+    if disk.look(disk.HERE,path,true,&s) == 0 && s.kind == disk.Kind.Folder { t.error = 21 }
+    else { t.error = doc.open(&t.d,&t.text,path) }
+    t.state = State.Text
+    if t.error != 0 {
+        t.d = doc.Document { wrong:-1 }
+        doc.set_path(&t.d.path,path)
+        if doc.behind(path,&t.d.real) != 0 { t.d.real = t.d.path }
+        if t.error == disk.NOT_THERE { t.error = 0 } else { t.state = State.Failed }
+    }
+    rename(t)
+}
+fn ask_open(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    var folder: names.Path
+    let q = kit.FileAsk { title:"Open",folder:folder_of(t,&folder),many:true }
+    if !kit.open_file(w,Id.Opening,&q) { return }
+}
+// Where this file is, null for a new text.
+fn folder_of(t: *const Tab, out: *names.Path) -> *const u8 {
+    var name: [256]u8
+    if t == null || t.d.path[0] == 0 || !names.split((&t.d.path)[..str_len(&t.d.path)],out,&name) { return null }
+    return &out.text
+}
+
+// ---- Saving ----
+
+// False when it is not saved yet: an error, or a question that came up.
+fn save(m: *Model, w: *kit.Window, t: *Tab, over: bool) -> bool {
+    if t.state != State.Text { return false }
+    if !doc.has_file(&t.d) { ask_save_as(m,w,t); return false }
+    // For a power cut while the old file itself is written.
+    let _ = rescue.keep(&t.copy,&t.d,&t.text)
+    return saved(m,w,t,doc.save(&t.d,&t.text,over))
+}
+fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {
+    if e == disk.CHANGED { t.ban = Ban.Changed; return false }
+    if e != 0 { t.ban = Ban.Failed; t.error = e; return false }
+    t.ban = Ban.None
+    t.since = 0
+    t.fresh = false
+    rescue.drop(&t.copy)
+    rename(t)
+    settings.opened(&t.d.path)
+    follow(m,w)
+    return true
+}
+fn ask_save_as(m: *Model, w: *kit.Window, t: *Tab) {
+    var folder: names.Path
+    var name = "Untitled.txt" as *const u8
+    if doc.has_file(&t.d) { name = last_part(&t.d.path) }
+    m.about = t.row
+    let q = kit.FileAsk { title:"Save as",name:name,folder:folder_of(t,&folder) }
+    if !kit.save_file(w,Id.Saving,&q) { stop_leaving(m) }
+}
+fn last_part(path: *const u8) -> *const u8 {
+    var i = str_len(path)
+    while i > 0 && path[i-1] != '/' { i -= 1 }
+    return path+i
+}
+fn save_to(m: *Model, w: *kit.Window, path: *const u8, replace: bool) {
+    let i = at(m,m.about)
+    if i < 0 { stop_leaving(m); return }
+    let t = m.tabs[i]
+    // Its own file is not another one.
+    if str_equal(&t.d.path,path) { if save(m,w,t,false) { go_on(m,w) } else { stop_leaving(m) }; return }
+    let e = doc.save_as(&t.d,&t.text,path,replace)
+    if e == disk.THERE {
+        doc.set_path(&m.target,path)
+        var name: [1024]u8
+        var a: [400]u8
+        var title = txt.Text { at:&a,room:400 }
+        words.last_name(path,name[..])
+        txt.add(&title,"Replace "); words.quoted(&title,&name); txt.add(&title,"?")
+        let answers = ["Cancel","Replace"]
+        let q = kit.Question { title:&a,body:"There is a file with this name already. Its text would be lost.",buttons:answers[..] }
+        kit.ask(w,Id.Replacing,&q)
+        return
+    }
+    if saved(m,w,t,e) { go_on(m,w) } else { stop_leaving(m) }
+}
+fn ask_path(m: *Model, w: *kit.Window, what: Panel) {
+    var b: [doc.PATH+32]u8
+    var out = txt.Text { at:&b,room:doc.PATH+32 }
+    var folder: names.Path
+    var t = current(m)
+    if what == Panel.Save { let i = at(m,m.about); if i >= 0 { t = m.tabs[i] } }
+    let where_ = folder_of(t,&folder)
+    if where_ != null { txt.add(&out,where_) } else { txt.add(&out,"~") }
+    txt.add(&out,"/")
+    if what == Panel.Save { if t != null && doc.has_file(&t.d) { txt.add(&out,last_part(&t.d.path)) } else { txt.add(&out,"Untitled.txt") } }
+    show_panel(m,w,what,&b)
+}
+fn show_panel(m: *Model, w: *kit.Window, what: Panel, words_: *const u8) {
+    m.panel = what
+    m.wrong = null
+    layouts.put_text(&m.field,words_)
+    kit.open_panel(w,Id.Panel,Id.Text,Id.PanelField)
+}
+fn panel_done(m: *Model, w: *kit.Window) {
+    let s = &m.field.edit.line.text
+    let typed = s.bytes[..s.len]
+    if m.panel == Panel.Line {
+        var n = 0
+        for b in typed { if b >= '0' && b <= '9' && n < 1000000000 { n = n*10+(b-'0') as i64 } else if b != ' ' && b != ',' { n = -1; break } }
+        let t = current(m)
+        if t == null || n < 1 { m.wrong = "Type the number of a line"; return }
+        text_go_to(&t.text,min_i64(n,line_count(t)),1)
+    } else {
+        var path: [doc.PATH]u8
+        if !whole(typed,&path) { m.wrong = "Type a whole path, such as ~/Documents/notes.txt"; return }
+        if m.panel == Panel.Open { open_path(m,w,&path) } else { save_to(m,w,&path,false) }
+    }
+    m.wrong = null
+    kit.close_panel(w)
+    kit.focus(w,Id.Text)
+}
+// ~ is the home folder. False when it cannot be a whole path.
+fn whole(s: []const u8, out: *u8) -> bool {
+    var home: [doc.PATH]u8
+    if env_get("HOME",home[..]) < 1 { home[0] = 0 }
+    var t = txt.Text { at:out,room:doc.PATH }
+    out[0] = 0
+    if s.len > 1 && s[0] == '~' && s[1] == '/' { txt.add(&t,&home); txt.add_bytes(&t,s[1..]) } else { txt.add_bytes(&t,s) }
+    for b in s { if b == 0 { return false } }
+    return !t.cut && t.len > 1 && out[0] == '/' && out[t.len-1] != '/'
+}
+
+// ---- Copies for after a crash ----
+
+fn stirred(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    if t == null || t.state != State.Text { return }
+    if !text_unsaved(&t.text) {
+        // Undone, so that it is the file again.
+        t.since = 0
+        t.fresh = false
+        if t.ban != Ban.Changed { rescue.drop(&t.copy); if t.ban == Ban.Failed || t.ban == Ban.Back { t.ban = Ban.None } }
+        return
+    }
+    if t.since == 0 { t.since = seconds() }
+    if !t.fresh { t.fresh = true; kit.after(w,Id.KeepCopies,2000+text_size(&t.text)/20000) }
+}
+fn keep_copies(m: *Model, w: *kit.Window) {
+    for t in m.tabs[..m.count] {
+        if !t.fresh { continue }
+        t.fresh = false
+        if !must_ask(t) { continue }
+        if rescue.keep(&t.copy,&t.d,&t.text) != 0 && !m.told {
+            m.told = true
+            kit.notice(w,Id.KeepCopies,"Unsaved text cannot be kept for after a crash. Save soon.",null)
+        }
+    }
+}
+fn bring_back(m: *Model, w: *kit.Window) {
+    var some: [16]rescue.Left
+    let n = rescue.left(some[..])
+    for i in 0..n {
+        let t = new_tab(m,w)
+        if t == null { return }
+        if rescue.bring_back(&some[i],&t.copy,&t.d,&t.text) != 0 { m.count -= 1; free_tab(t); continue }
+        t.since = some[i].at
+        t.ban = Ban.Back
+        rename(t)
+    }
+}
+fn discard(m: *Model, w: *kit.Window, t: *Tab) {
+    rescue.drop(&t.copy)
+    t.since = 0
+    if !doc.has_file(&t.d) { drop_tab(m,w,t.row); return }
+    var path = t.d.path
+    load(t,&path)
+}
+
+// ---- What other programs do ----
+
+// Listens to the folder of the text that is shown. The others are looked at when they are.
+fn follow(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    var folder: names.Path
+    var name: [256]u8
+    if t == null || t.d.real[0] == 0 || !names.split((&t.d.real)[..str_len(&t.d.real)],&folder,&name) { folder.text[0] = 0 }
+    if m.watch.fd >= 0 && str_equal(&folder.text,&m.watched) { return }
+    unfollow(m,w)
+    if folder.text[0] == 0 || !watch.watch_folder(&m.watch,&folder.text) { return }
+    mem_copy_bytes(&m.watched,&folder.text,str_len(&folder.text)+1)
+    kit.watch(w,Id.Folder,m.watch.fd)
+}
+fn unfollow(m: *Model, w: *kit.Window) {
+    if m.watch.fd >= 0 { kit.unwatch(w,Id.Folder) }
+    watch.close_watch(&m.watch)
+    m.watched[0] = 0
+}
+fn hear(m: *Model, w: *kit.Window, t: *Tab) {
+    if t.state != State.Text || t.ban == Ban.Back { return }
+    match doc.news(&t.d) {
+        doc.News.Same => { if t.ban == Ban.Gone || t.ban == Ban.Changed { t.ban = Ban.None } }
+        doc.News.Gone => {
+            // Now this is the only place where the text is.
+            if t.ban != Ban.Gone { t.ban = Ban.Gone; t.text.saved = -1; stirred(m,w) }
+        }
+        doc.News.Changed => {
+            if text_unsaved(&t.text) { t.ban = Ban.Changed; return }
+            if reload(t) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
+        }
+    }
+}
+// What the file has now, as one step of Undo, so that nothing is lost by it.
+fn reload(t: *Tab) -> bool {
+    let other = heap_alloc_zeroed(sizeof(TextState)) as *TextState
+    if other == null { return false }
+    var d: doc.Document
+    var ok = doc.open(&d,other,&t.d.path) == 0
+    if ok {
+        var s = doc.whole(other)
+        ok = s.at != null
+        if ok {
+            let p = text_position(&t.text)
+            ok = text_replace(&t.text,0,text_size(&t.text),s.at[..s.len],StepKind.Other) || (s.len == 0 && text_size(&t.text) == 0)
+            if ok {
+                text_go_to(&t.text,p.line,p.column)
+                t.text.crlf = other.crlf
+                t.d = d
+                text_saved(&t.text)
+                t.ban = Ban.None
+                t.since = 0
+                rescue.drop(&t.copy)
+            }
+            codec.free_bytes(&s)
+        }
+    }
+    text_close(other)
+    heap_free(other as *u8)
+    return ok
+}
+
+// ---- Closing ----
+
+fn meant(m: *const Model, t: *const Tab) -> bool {
+    match m.leaving {
+        Leave.None => { return false }
+        Leave.Tab => { return t.row == m.leave_row }
+        Leave.Rest => { return t.row != m.leave_row }
+        Leave.Window => { return true }
+    }
+}
+fn leave(m: *Model, w: *kit.Window, what: Leave, row: i64) {
+    m.leaving = what
+    m.leave_row = row
+    go_on(m,w)
+}
+fn stop_leaving(m: *Model) {
+    m.leaving = Leave.None
+    for t in m.tabs[..m.count] { t.given_up = false }
+}
+// The next text with changes, one question after the other. Then the tabs go.
+fn go_on(m: *Model, w: *kit.Window) {
+    if m.leaving == Leave.None { return }
+    for i, t in m.tabs[..m.count] {
+        if !meant(m,t) || !must_ask(t) { continue }
+        if m.now != i { select(m,w,i) }
+        ask_close(m,w,t)
+        return
+    }
+    let what = m.leaving
+    if what == Leave.Window { m.over = true; kit.close_now(w); return }
+    var i = m.count-1
+    while i >= 0 { let t = m.tabs[i]; if meant(m,t) { drop_tab(m,w,t.row) }; i -= 1 }
+    m.leaving = Leave.None
+}
+fn ask_close(m: *Model, w: *kit.Window, t: *Tab) {
+    var a: [500]u8
+    var b: [200]u8
+    var title = txt.Text { at:&a,room:500 }
+    var body = txt.Text { at:&b,room:200 }
+    txt.add(&title,"Save your changes to "); words.quoted(&title,&t.name); txt.add(&title,"?")
+    if !doc.has_file(&t.d) { title.len = 0; txt.add(&title,"Save this new text?") }
+    txt.add(&body,"If you do not save, ")
+    if doc.has_file(&t.d) && t.since > 0 { txt.add(&body,"the changes since "); says.since(&body,t.since); txt.add(&body," are lost.") }
+    else { txt.add(&body,"it is lost.") }
+    m.about = t.row
+    let answers = ["Cancel","Do not save","Save"]
+    let q = kit.Question { title:&a,body:&b,buttons:answers[..] }
+    kit.ask(w,Id.Closing,&q)
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    let m = data as *Model
+    for t in m.tabs[..m.count] { if must_ask(t) { leave(m,w,Leave.Window,0); return false } }
+    m.over = true
+    return true
+}
+fn answer(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let i = at(m,m.about)
+    if a.id == Id.Replacing {
+        if a.value == 1 { var path = m.target; save_to(m,w,&path,true) } else { stop_leaving(m) }
+        return
+    }
+    if a.id != Id.Closing { return }
+    if a.value == 0 || i < 0 { stop_leaving(m); return }
+    let t = m.tabs[i]
+    if a.value == 1 { t.given_up = true; go_on(m,w); return }
+    if save(m,w,t,false) { go_on(m,w); return }
+    // With a file window open it goes on after that.
+    if t.ban != Ban.None { stop_leaving(m) }
+}
+
+// ---- Finding ----
+
+fn search(m: *Model, here: bool) {
+    let t = current(m)
+    if t == null || t.state != State.Text { return }
+    let what = &m.find.edit.line.text
+    m.match_text = -1
+    if !m.finding { text_search(&t.text,""[..],false); return }
+    text_search(&t.text,what.bytes[..what.len],m.exact)
+    if here { text_find_here(&t.text) }
+}
+fn show_find(m: *Model, w: *kit.Window, replacing: bool) {
+    let t = current(m)
+    if t == null || t.state != State.Text { return }
+    // What is selected is what one looks for, when it is short.
+    let n = selection_end(&t.text)-selection_start(&t.text)
+    if n > 0 && n <= 100 && !(m.finding && text_found(&t.text)) {
+        var b: [101]u8
+        text_read(&t.text,selection_start(&t.text),selection_end(&t.text),&b)
+        var ok = true
+        for c in b[..n] { if c < 32 { ok = false } }
+        if ok { layouts.put_text(&m.find,&b) }
+    }
+    m.finding = true
+    m.replacing = replacing
+    search(m,m.find.edit.line.text.len > 0)
+    let f = layouts.Find { id:Id.Find,text:&m.find }
+    layouts.focus_find(w,&f)
+}
+fn hide_find(m: *Model, w: *kit.Window) {
+    m.finding = false
+    for t in m.tabs[..m.count] { text_search(&t.text,""[..],false) }
+    kit.focus(w,Id.Text)
+}
+fn find_part(m: *Model, w: *kit.Window, row: i64) {
+    let t = current(m)
+    if t == null { return }
+    let with = &m.with.edit.line.text
+    match row {
+        layouts.FindPart.Previous => { text_find_next(&t.text,true) }
+        layouts.FindPart.Next => { text_find_next(&t.text,false) }
+        layouts.FindPart.Exact => { m.exact = !m.exact; search(m,true) }
+        layouts.FindPart.Replace => { text_replace_found(&t.text,with.bytes[..with.len]); stirred(m,w) }
+        layouts.FindPart.All => {
+            let n = text_replace_all(&t.text,with.bytes[..with.len])
+            stirred(m,w)
+            var b: [100]u8
+            var out = txt.Text { at:&b,room:100 }
+            if n < 0 { txt.add(&out,"The text would become too long") } else { words.many(&out,n,"place","places"); txt.add(&out," replaced") }
+            if n < 0 { kit.notice(w,Id.Find,&b,null) } else { kit.notice(w,Id.Find,&b,"Undo") }
+        }
+        layouts.FindPart.Close => { hide_find(m,w) }
+        _ => {}
+    }
+}
+
+// ---- Menus ----
+
+fn item(id: Id, icon: icons.Icon, name: *const u8, key: *const u8) -> menus.MenuItem {
+    return menus.MenuItem { target:kit.key(id,1),icon:icon,name:name,shortcut:key }
+}
+fn line(n: i64) -> menus.MenuItem { return menus.MenuItem { target:kit.key(900+n,1),role:menus.MenuRole.Separator } }
+fn check(id: Id, icon: icons.Icon, name: *const u8, on: bool) -> menus.MenuItem {
+    var i = item(id,icon,name,null)
+    i.role = menus.MenuRole.Check
+    i.checked = on
+    return i
+}
+fn window_menu(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    var recent = item(Id.RecentMenu,icons.Icon.Clock,"Open recent",null)
+    recent.role = menus.MenuRole.Submenu
+    let s = &settings.now
+    if s.count == 0 { recent.reason = "Nothing was opened yet" }
+    var save_ = item(Id.SaveRow,icons.Icon.Save,"Save","Ctrl+S")
+    if !may_save(t) { save_.reason = "Nothing changed" }
+    var as_ = item(Id.SaveAs,icons.Icon.Save,"Save as…","Ctrl+Shift+S")
+    var find = item(Id.FindRow,icons.Icon.Search,"Find…","Ctrl+F")
+    var with = item(Id.ReplaceRow,icons.Icon.Replace,"Find and replace…","Ctrl+H")
+    var go = item(Id.LineRow,icons.Icon.Forward,"Go to line…","Ctrl+G")
+    if t == null || t.state != State.Text { as_.reason = "There is no text"; find.reason = as_.reason; with.reason = as_.reason; go.reason = as_.reason }
+    let rows = [item(Id.New,icons.Icon.NewFile,"New","Ctrl+N"),item(Id.OpenRow,icons.Icon.OpenFolder,"Open…","Ctrl+O"),recent,line(1),
+        save_,as_,line(2),find,with,go,line(3),
+        check(Id.Wrap,icons.Icon.Wrap,"Wrap long lines",!s.long),check(Id.Numbers,icons.Icon.List,"Line numbers",!s.bare),
+        check(Id.Mono,icons.Icon.TypeSize,"Fixed-width letters",s.mono)]
+    layouts.open_menu(w,Id.More,rows[..])
+    if s.count == 0 { return }
+    var by: [settings.RECENT+2]menus.MenuItem
+    for i in 0..s.count {
+        var name: [1024]u8
+        says.name_of(&s.files[i],name[..])
+        by[i] = item(Id.Recent,icons.Icon.File,kit.text(w,name[..str_len(&name)]),null)
+        by[i].target = kit.key(Id.Recent,i+1)
+    }
+    by[s.count] = line(4)
+    by[s.count+1] = item(Id.Forget,icons.Icon.Trash,"Empty this list",null)
+    kit.submenu(w,Id.RecentMenu,1,by[..s.count+2])
+}
+fn tab_menu(m: *Model, w: *kit.Window, row: i64) {
+    let i = at(m,row)
+    if i < 0 { return }
+    var path = item(Id.CopyPath,icons.Icon.Copy,"Copy path",null)
+    if !doc.has_file(&m.tabs[i].d) { path.reason = "It has no file yet" }
+    var rest = item(Id.CloseRest,icons.Icon.Close,"Close other tabs",null)
+    if m.count < 2 { rest.reason = "It is the only tab" }
+    var rows = [path,line(1),rest,item(Id.CloseRow,icons.Icon.Close,"Close tab","Ctrl+W")]
+    for &r in rows { r.target = kit.key(r.target.name,row) }
+    kit.menu(w,0,rows[..])
+}
+
+// ---- What happens ----
+
+fn retitle(m: *Model, w: *kit.Window) {
+    let t = current(m)
+    var next: [1100]u8
+    var out = txt.Text { at:&next,room:1100 }
+    if t != null { txt.add(&out,&t.name); txt.add(&out," – ") }
+    txt.add(&out,about.NAME)
+    if str_equal(&next,&m.title) { return }
+    mem_copy_bytes(&m.title,&next,out.len+1)
+    kit.title(w,&m.title)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Stop => { stop(m,w); return }
+        kit.ActionKind.Start => { start(m,w) }
+        kit.ActionKind.Press => { press(m,w,a) }
+        kit.ActionKind.Close => { leave(m,w,Leave.Tab,a.row) }
+        kit.ActionKind.Move => { move(m,w,a) }
+        kit.ActionKind.Context => { if a.id == Id.Tabs { tab_menu(m,w,a.row) } }
+        kit.ActionKind.Change => { if a.id == Id.PanelField { m.wrong = null }; if a.id == Id.Text { stirred(m,w) }; if a.id == Id.Find && a.row == layouts.FindPart.Text { search(m,true) } }
+        kit.ActionKind.Submit => {
+            if a.id == Id.PanelField { panel_done(m,w) }
+            let t = current(m)
+            if a.id == Id.Find && t != null {
+                if a.row == layouts.FindPart.With { find_part(m,w,layouts.FindPart.Replace) } else { text_find_next(&t.text,a.value == 1) }
+            }
+        }
+        kit.ActionKind.Escape => { if m.finding { hide_find(m,w) } }
+        kit.ActionKind.Answer => { answer(m,w,a) }
+        kit.ActionKind.Undo => { let t = current(m); if t != null && text_undo(&t.text) { stirred(m,w) } }
+        kit.ActionKind.Open => {
+            var path: [doc.PATH]u8
+            if a.text.len > 0 && a.text.len < doc.PATH { mem_copy_bytes(&path,a.text.ptr,a.text.len); open_path(m,w,&path) }
+        }
+        kit.ActionKind.Drop => { for path in a.files { open_path(m,w,path) } }
+        kit.ActionKind.File => { picked(m,w,a) }
+        kit.ActionKind.Ready => { if a.id == Id.Folder && watch.changes(&m.watch) != watch.Change.None { kit.after(w,Id.Look,200) }; kit.still(w); return }
+        kit.ActionKind.Timer => {
+            if a.id == Id.KeepCopies { keep_copies(m,w); kit.still(w); return }
+            if a.id == Id.Look { let t = current(m); if t != null { hear(m,w,t) }; follow(m,w) }
+        }
+        _ => {}
+    }
+    if m.count > 0 { retitle(m,w) }
+}
+fn start(m: *Model, w: *kit.Window) {
+    settings.read()
+    bring_back(m,w)
+    if m.count == 0 { let _ = new_tab(m,w) }
+    if m.count == 0 { kit.close_now(w); return }
+    select(m,w,m.count-1)
+}
+fn stop(m: *Model, w: *kit.Window) {
+    // When nobody was asked, as at the end of the session, the copies stay for the next time.
+    for t in m.tabs[..m.count] {
+        if m.over || !must_ask(t) { rescue.drop(&t.copy) } else { let _ = rescue.keep(&t.copy,&t.d,&t.text) }
+        rescue.let_go(&t.copy)
+        free_tab(t)
+    }
+    m.count = 0
+    watch.close_watch(&m.watch)
+    sweep()
+    left = m
+}
+fn move(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let i = at(m,a.row)
+    if i < 0 || a.value < 0 || a.value >= m.count { return }
+    let shown = m.tabs[m.now].row
+    let t = m.tabs[i]
+    var k = i
+    while k < a.value { m.tabs[k] = m.tabs[k+1]; k += 1 }
+    while k > a.value { m.tabs[k] = m.tabs[k-1]; k -= 1 }
+    m.tabs[a.value] = t
+    m.now = at(m,shown)
+    kit.focus(w,Id.Text)
+}
+fn picked(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    match a.value {
+        kit.FileEnd.Picked => {
+            if a.id == Id.Opening { for path in a.files { open_path(m,w,path) } }
+            else if a.files.len > 0 { save_to(m,w,a.files[0],false) }
+        }
+        // No desktop service for it. Then a path is typed.
+        kit.FileEnd.Missing => { if a.id == Id.Opening { ask_path(m,w,Panel.Open) } else { ask_path(m,w,Panel.Save) } }
+        kit.FileEnd.TooMany => { kit.notice(w,Id.Open,"These are too many files at once",null) }
+        _ => { if a.id == Id.Saving { stop_leaving(m) } }
+    }
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let t = current(m)
+    let s = &settings.now
+    match a.id {
+        Id.Tabs => { select(m,w,at(m,a.row)) }
+        Id.NewTab,Id.New => { add_untitled(m,w) }
+        Id.Open,Id.OpenRow => { ask_open(m,w) }
+        Id.FindShow => { if m.finding && kit.focused(w) == Id.Find { hide_find(m,w) } else { show_find(m,w,m.replacing && m.finding) } }
+        Id.FindRow => { show_find(m,w,false) }
+        Id.ReplaceRow => { show_find(m,w,true) }
+        Id.Find => { find_part(m,w,a.row) }
+        Id.More => { window_menu(m,w) }
+        Id.Recent => { if a.row >= 1 && a.row <= s.count { var path = s.files[a.row-1]; open_path(m,w,&path) } }
+        Id.Forget => { settings.forget() }
+        Id.Wrap => { s.long = !s.long; settings.write() }
+        Id.Numbers => { s.bare = !s.bare; settings.write() }
+        Id.Mono => { s.mono = !s.mono; settings.write() }
+        Id.CloseRow => { leave(m,w,Leave.Tab,a.row) }
+        Id.CloseRest => { leave(m,w,Leave.Rest,a.row) }
+        Id.CopyPath => { let i = at(m,a.row); if i >= 0 { let p = &m.tabs[i].d.path; kit.copy(w,p[..str_len(p)]) } }
+        Id.PanelDone => { panel_done(m,w) }
+        Id.PanelCancel => { kit.close_panel(w); stop_leaving(m); kit.focus(w,Id.Text) }
+        _ => { if t != null { for_text(m,w,t,a.id) } }
+    }
+}
+fn for_text(m: *Model, w: *kit.Window, t: *Tab, id: i64) {
+    match id {
+        Id.Save,Id.SaveRow,Id.Again => { if may_save(t) { let _ = save(m,w,t,false) }; kit.focus(w,Id.Text) }
+        Id.SaveAs => { if t.state == State.Text { ask_save_as(m,w,t) } }
+        Id.LineRow => { if t.state == State.Text { show_panel(m,w,Panel.Line,"") } }
+        Id.CloseKey,Id.CloseTab => { leave(m,w,Leave.Tab,t.row) }
+        Id.NextKey => { if m.find.edit.line.text.len > 0 { if !m.finding { show_find(m,w,false) } else { text_find_next(&t.text,false) } } }
+        Id.BackKey => { if m.finding { text_find_next(&t.text,true) } }
+        Id.Load => { if !reload(t) { kit.notice(w,Id.Load,"The other version could not be read",null) }; kit.focus(w,Id.Text) }
+        Id.Keep => {
+            if doc.accept(&t.d) != 0 { kit.notice(w,Id.Keep,"The file could not be read",null) }
+            else { t.ban = Ban.None; t.text.saved = -1 }
+            kit.focus(w,Id.Text)
+        }
+        Id.AsUtf8 => { t.d.form = codec.Form {}; let _ = save(m,w,t,false); kit.focus(w,Id.Text) }
+        Id.GoWrong => { if t.d.wrong >= 0 { text_select(&t.text,t.d.wrong,text_next(&t.text,t.d.wrong)) }; kit.focus(w,Id.Text) }
+        Id.Discard => { discard(m,w,t); kit.focus(w,Id.Text) }
+        Id.Retry => { var path = t.d.path; load(t,&path); select(m,w,m.now) }
+        Id.With => {
+            let one = [&t.d.path as *const u8]
+            if !apps.launch(&m.app.id,one[..]) { kit.notice(w,Id.With,"The program could not be started",null) }
+        }
+        _ => {}
+    }
+}

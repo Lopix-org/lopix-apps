@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lopad
+GenericName=Text Editor
+Comment=Write and change texts
+Exec=lopad %F
+Icon=org.lopix.Lopad
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=text;notes;write;edit;code;
+MimeType=text/plain;text/markdown;text/x-csrc;text/x-chdr;text/x-python;text/x-log;text/css;text/csv;application/json;application/xml;application/x-shellscript;application/x-yaml;application/toml;application/javascript;
+StartupWMClass=org.lopix.Lopad

@@ -1,0 +1,96 @@
+// Lopad as a person uses it, under a real window manager: lopix or sonic.
+// The files say what happened. Pictures go to /output.
+import std.io
+import std.mem
+import std.os
+import std.process
+import explorer.world as world
+import help.desk as desk
+import help.check as t
+
+const CLASS = "org.lopix.Lopad"
+const FILE = "/tmp/home/Trail notes.txt"
+var id: u32
+var gone: ProcStatus
+
+fn waits(path: *const u8, want: *const u8) -> bool {
+    for i in 0..300 { if world.has(path,want) { return true }; os_sleep_ms(10) }
+    return desk.fail(path)
+}
+fn begin(path: *const u8) -> *Process {
+    let args = ["/apps/lopad",path]
+    let p = desk.run(args[..])
+    id = desk.window(CLASS,0)
+    if p == null || id == 0 || !desk.active(id) { desk.fail("Lopad with the keyboard") }
+    else if !desk.place(id,480,150,960,680) { desk.fail("its place") }
+    os_sleep_ms(300)
+    return p
+}
+fn use_it(sonic: bool) -> bool {
+    let p = begin(FILE)
+    if p == null || id == 0 { return false }
+    if !desk.titled(id,"Trail notes.txt – Lopad") { return desk.fail("title") }
+    desk.write("one two ")
+    os_sleep_ms(100); desk.shot("lopad")
+    desk.ctrl('s')
+    if !waits(FILE,"one two north ridge\n") { return false }
+    desk.ctrl('z'); desk.ctrl('z'); desk.ctrl('s')
+    if !waits(FILE,"north ridge\n") { return false }
+    // Another program writes, and nothing was changed here.
+    world.file(FILE,"south ridge\n")
+    os_sleep_ms(700); desk.shot("other")
+    desk.ctrl('h'); desk.write("south"); os_sleep_ms(100)
+    desk.shot("find")
+    desk.key(desk.ESCAPE)
+    // A second start gives its file to this window.
+    let more = ["/apps/lopad","/tmp/home/second.txt"]
+    let q = desk.run(more[..])
+    if q == null { return desk.fail("a second start") }
+    defer proc_close(q)
+    if !desk.ended(q) || !desk.titled(id,"second.txt – Lopad") { return desk.fail("a second file in the same window") }
+    desk.write("two")
+    desk.ctrl('s')
+    if !waits("/tmp/home/second.txt","two") { return false }
+    // No service for files here, so a path is typed.
+    desk.ctrl('n'); desk.write("three"); desk.ctrl('s'); os_sleep_ms(700)
+    desk.shot("path")
+    desk.write("/tmp/home/third.txt"); desk.key(desk.ENTER)
+    if !waits("/tmp/home/third.txt","three") { return false }
+    if !sonic {
+        desk.publish("lopix-theme 1 1\nlight=1\nscale=200\n"); os_sleep_ms(300); desk.shot("lopad-200")
+        desk.publish("lopix-theme 1 1\nlight=0\n")
+    }
+    // It ends without a chance to say anything. The text comes back.
+    desk.write(" lost")
+    os_sleep_ms(2600)
+    proc_kill(p)
+    let _ = proc_wait(p,&gone)
+    if !world.has("/tmp/home/third.txt","three") { return desk.fail("the file stays as it was saved") }
+    let again = begin(FILE)
+    if again == null || id == 0 { return false }
+    desk.ctrl('w'); os_sleep_ms(300)
+    if !desk.titled(id,"third.txt – Lopad") { return desk.fail("the text is back") }
+    desk.shot("back")
+    desk.ctrl('s')
+    if !waits("/tmp/home/third.txt","three lost") { return false }
+    // Closing with changes asks. The keyboard begins on Cancel.
+    desk.write("!"); desk.ask_to_close(id); os_sleep_ms(400)
+    desk.shot("question")
+    desk.key(0xff09); desk.key(0xff09)
+    desk.key(desk.ENTER)
+    if !desk.ended(again) { return desk.fail("closes after saving") }
+    if !waits("/tmp/home/third.txt","!three lost") { return false }
+    proc_close(again)
+    return true
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 2 }
+    world.file(FILE,"north ridge\n")
+    if !desk.open(argv[1]) { return 2 }
+    let ok = use_it(str_equal(argv[1],"sonic")) && t.result() == 0
+    if !ok { desk.shot("failed") }
+    desk.close()
+    if !ok { return 1 }
+    io_print("Lopad works under "); io_println(argv[1])
+    return 0
+}

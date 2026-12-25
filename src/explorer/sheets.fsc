@@ -2,7 +2,7 @@
 // work, properties, and choosing an application.
 import std.math
 import std.mem
-import explorer.apps as apps
+import shared.apps as apps
 import explorer.drives as drives
 import explorer.listing as listing
 import explorer.measure as measure
@@ -10,7 +10,7 @@ import explorer.pane as pn
 import explorer.places as places
 import explorer.tasks as tasks
 import explorer.window as window
-import explorer.words as words
+import shared.words as words
 import explorer.work as work
 import lopix.access.bridge as at
 import lopix.app.kit as kit

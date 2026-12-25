@@ -3,7 +3,7 @@
 import std.math
 import std.mem
 import explorer.about as about
-import explorer.apps as apps
+import shared.apps as apps
 import explorer.commands as commands
 import explorer.drives as drives
 import explorer.listing as listing
@@ -14,8 +14,8 @@ import explorer.settings as settings
 import explorer.sheets as sheets
 import explorer.tasks as tasks
 import explorer.views as views
-import explorer.watch as watch
-import explorer.words as words
+import shared.watch as watch
+import shared.words as words
 import explorer.work as work
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts

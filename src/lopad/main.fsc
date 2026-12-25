@@ -1,0 +1,26 @@
+// lopad [FILE...]     a tab for every file. A running Lopad takes them.
+import std.io
+import std.mem
+import lopad.about as about
+import lopad.window as window
+import lopix.app.kit as kit
+
+const HELP = "lopad [FILE...]\nEvery file opens in a tab. One that is not there yet is made when it is saved."
+fn main(argc: i64, argv: **u8) -> i64 {
+    var from = 1
+    if argc > 1 {
+        let s = argv[1]
+        if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
+        if str_equal(s,"--version") { io_print("lopad "); io_println(about.VERSION); return 0 }
+        if str_equal(s,"--") { from = 2 }
+        else if s[0] == '-' { io_eprint("lopad: unknown option "); io_eprintln(s); io_eprintln(HELP); return 2 }
+    }
+    let m = window.new_model()
+    if m == null { return 1 }
+    let p = window.program()
+    let code = kit.run(&p,m,(argv as **const u8)[from..argc])
+    // A second start only handed its files over.
+    if window.left != m { heap_free(m as *u8) }
+    window.sweep()
+    return code
+}

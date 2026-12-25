@@ -1,0 +1,297 @@
+// The window of Lopad without a display. With a folder, percent and light or
+// dark it also writes pictures there: make -f quick.mk pictures WINDOWS=lopad
+import std.math
+import std.mem
+import std.os
+import explorer.world as world
+import help.check as t
+import lopad.document as doc
+import lopad.rescue as rescue
+import lopad.settings as settings
+import lopad.window as window
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.config.values as values
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.text_edit
+import shared.disk as disk
+import shared.text as txt
+
+const DOCS = "/tmp/home/Documents"
+const TRAIL = "/tmp/home/Documents/Trail notes.txt"
+const BUILD = "/tmp/home/Documents/Build notes.txt"
+const NOTE = "North ridge, Saturday\n\nThe upper path reopened on Saturday. Start from the north car park, where the first two kilometres are flat and mostly shaded. Bring water: the hut at the ridge is closed until March.\n\nWhat to bring\n- tent, stove, two mugs\n- the map, printed, because the path has no signal\n- a spare battery for the lamp\n\nTimes\n07:40  bus from the station\n08:25  car park, start of the path\n10:10  second lookout, best view across the lake\n11:30  ridge\n\nClouds usually lift by eleven. If they do not, turn back at the second lookout and take the lower path along the lake.\n\nMira has the key for the hut on the lower path."
+const CTRL = COMMAND_CTRL
+const SHIFT = COMMAND_SHIFT
+const ESCAPE = 0xff1bu32
+var app: kit.App
+var m: *window.Model
+var w: *kit.Window
+var out: *const u8
+var style: kit.Style
+var scale: i64
+
+fn open() -> bool {
+    m = window.new_model()
+    if m == null { return false }
+    var p = window.program()
+    p.style = &style
+    app = kit.App {}
+    w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
+    if w == null { t.check(false,"window"); return false }
+    return true
+}
+fn close() { trial.close(w); window.sweep() }
+fn show(path: *const u8) { window.open_path(m,w,path); window.retitle(m,w); again() }
+fn again() { kit.refresh(w); trial.settle(w) }
+fn press(id: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:1 }; window.act(m as *void,w,&a); again() }
+fn tab() -> *window.Tab { return window.current(m) }
+fn name(want: *const u8) { let s = &tab().name; t.same(s[..str_len(s)],want,"tab") }
+fn holds(want: *const u8, what: *const u8) { var a = doc.whole(&tab().text); t.same(a.at[..a.len],want,what); if a.at != null { heap_free(a.at) } }
+fn asks(want: *const u8) { let q = trial.question(w); if q == null { t.check(false,want); return }; t.same(q[..str_len(q)],want,"question") }
+fn ban(want: window.Ban, what: *const u8) { t.check(tab().ban == want,what) }
+// What the folder of the file says, without waiting for the kernel.
+fn elsewhere(path: *const u8, s: *const u8) { world.file(path,s); window.hear(m,w,tab()); again() }
+fn picture(what: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,what); txt.add(&p,".png")
+    again()
+    t.check(trial.picture(w,&path),"picture")
+}
+
+fn writing() {
+    name("Untitled")
+    picture("lopad-empty")
+    show(TRAIL); show(BUILD); show(TRAIL)
+    t.check(m.count == 2,"the empty text made room, and a file has one tab")
+    t.same((&m.title)[..str_len(&m.title)],"Trail notes.txt – Lopad","title")
+    text_go_to(&tab().text,8,31)
+    picture("lopad")
+    trial.click(w,window.Id.More,1)
+    picture("lopad-app-menu")
+    trial.key(w,ESCAPE,0)
+    kit.focus(w,window.Id.Text); again()
+    trial.type_text(w,"s"[..])
+    t.check(window.changed(tab()) && tab().since > 0,"changed")
+    picture("lopad-changed")
+    trial.key(w,'z',CTRL)
+    t.check(!window.changed(tab()),"undone, so it is the file again")
+    trial.type_text(w,", full"[..])
+    trial.key(w,'s',CTRL)
+    t.check(!window.changed(tab()),"saved")
+    var i: disk.Info
+    t.check(disk.look(disk.HERE,TRAIL,true,&i) == 0 && i.size == str_len(NOTE)+6,"in the file")
+    text_go_to(&tab().text,7,12); text_select(&tab().text,text_find(TRAIL_WORD),text_find(TRAIL_WORD)+7)
+    trial.key(w,0xff67,0)
+    picture("lopad-menu")
+    trial.key(w,ESCAPE,0)
+    trial.key(w,'g',CTRL)
+    trial.write(w,window.Id.PanelField,"x"[..]); trial.submit(w,false)
+    t.check(m.wrong != null,"no line")
+    picture("line")
+    trial.write(w,window.Id.PanelField,"10"[..]); trial.submit(w,false)
+    let p = text_position(&tab().text)
+    t.check(p.line == 10 && p.column == 1 && !kit.panel_open(w,window.Id.Panel),"line 10")
+}
+const TRAIL_WORD = "printed"
+fn text_find(what: *const u8) -> i64 {
+    var a = doc.whole(&tab().text)
+    var at = 0
+    for i in 0..a.len-str_len(what) { if mem_cmp_bytes(a.at+i,what,str_len(what)) == 0 { at = i; break } }
+    heap_free(a.at)
+    return at
+}
+fn note(want: *const u8) { let f = window.find_bar(m,w,tab()); t.same(f.note[..str_len(f.note)],want,"found") }
+fn finding() {
+    text_go_to(&tab().text,4,1)
+    trial.key(w,'f',CTRL)
+    trial.write(w,window.Id.Find,"path"[..])
+    note("2 of 5")
+    picture("lopad-find")
+    trial.key(w,0xffc0,0); note("3 of 5")
+    trial.key(w,0xffc0,SHIFT); note("2 of 5")
+    trial.write(w,window.Id.Find,"paht"[..])
+    note("Nothing found")
+    picture("lopad-find-none")
+    trial.key(w,'h',CTRL)
+    text_go_to(&tab().text,4,1)
+    trial.write(w,window.Id.Find,"path"[..])
+    trial.click(w,window.Id.Find,layouts.FindPart.With)
+    trial.type_text(w,"trail"[..])
+    picture("lopad-replace")
+    trial.click(w,window.Id.Find,layouts.FindPart.Replace)
+    note("2 of 4")
+    trial.click(w,window.Id.Find,layouts.FindPart.All)
+    note("Nothing found")
+    t.check(trial.undo(w),"undo of all"); note("2 of 4")
+    trial.key(w,ESCAPE,0)
+    t.check(!m.finding,"the bar is closed")
+    window.reload(tab()); again()
+}
+// Two programs and one file: nothing is lost without a choice.
+fn others() {
+    elsewhere(TRAIL,"from the other")
+    holds("from the other","taken over, as nothing was changed here")
+    text_undo(&tab().text); text_redo(&tab().text)
+    text_go_to(&tab().text,1,99)
+    kit.focus(w,window.Id.Text); again()
+    trial.type_text(w," and mine"[..])
+    elsewhere(TRAIL,"from the other again")
+    ban(window.Ban.Changed,"both changed")
+    trial.key(w,'s',CTRL)
+    t.check(world.has(TRAIL,"from the other again"),"saving does not write over it")
+    holds("from the other and mine","and mine is here")
+    trial.click(w,window.Id.Keep,1)
+    ban(window.Ban.None,"chosen")
+    trial.key(w,'s',CTRL)
+    t.check(world.has(TRAIL,"from the other and mine"),"mine, as I chose")
+    trial.type_text(w,"!"[..])
+    elsewhere(TRAIL,NOTE)
+    text_go_to(&tab().text,8,31)
+    picture("lopad-on-disk")
+    trial.click(w,window.Id.Load,1)
+    holds(NOTE,"theirs")
+    trial.key(w,'z',CTRL)
+    holds("from the other and mine!","and mine with Undo")
+    trial.key(w,'z',CTRL | SHIFT)
+    @syscall(87,TRAIL)
+    window.hear(m,w,tab()); again()
+    ban(window.Ban.Gone,"gone")
+    t.check(window.must_ask(tab()),"this is the only place where the text is")
+    picture("gone")
+    trial.key(w,'s',CTRL)
+    t.check(world.has(TRAIL,NOTE),"written again")
+}
+fn trouble() {
+    // A drive of 4 MB that is full.
+    let small = "/small/Trail notes.txt"
+    world.file(small,NOTE)
+    show(small)
+    text_go_to(&tab().text,8,31)
+    trial.type_text(w,"s"[..])
+    let some = heap_alloc_zeroed(65536)
+    let fd = os_open("/small/rest",OS_O_WRONLY_CREAT_TRUNC,0x1a4)
+    if some != null { while os_write(fd,some,65536) > 0 {}; while os_write(fd,some,1) > 0 {}; heap_free(some) }
+    let _ = os_close(fd)
+    trial.key(w,'s',CTRL)
+    ban(window.Ban.Failed,"the disk is full")
+    t.check(world.has(small,NOTE) && window.changed(tab()),"the old file is whole, the text is here")
+    picture("lopad-save-failed")
+    @syscall(87,"/small/rest")
+    trial.click(w,window.Id.Again,1)
+    ban(window.Ban.None,"saved with more room")
+    t.check(!world.has(small,NOTE),"the new text")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+    // A letter that the encoding does not have.
+    world.file("/tmp/home/Documents/old.txt","caf\xe9")
+    show("/tmp/home/Documents/old.txt")
+    text_go_to(&tab().text,1,9)
+    trial.type_text(w,"→"[..])
+    trial.key(w,'s',CTRL)
+    ban(window.Ban.Failed,"no arrow in Windows-1252")
+    picture("letter")
+    trial.click(w,window.Id.AsUtf8,1)
+    t.check(world.has("/tmp/home/Documents/old.txt","café→"),"as UTF-8")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+    // Not a text, a folder, a file that is not there.
+    world.file("/tmp/home/Documents/Demo mix.flac","fLaC\0\0\0\x22")
+    let bytes = [102u8,76,97,67,0,0,0,34,16,0,16,0]
+    world.bytes("/tmp/home/Documents/Demo mix.flac",bytes[..])
+    show("/tmp/home/Documents/Demo mix.flac")
+    t.check(tab().state == window.State.Failed && tab().error == disk.NOT_TEXT,"music")
+    picture("lopad-cannot-open")
+    trial.key(w,'s',CTRL)
+    t.check(world.there("/tmp/home/Documents/Demo mix.flac"),"stays")
+    trial.click(w,window.Id.CloseTab,1)
+    show(DOCS)
+    t.check(tab().state == window.State.Failed,"a folder")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+    show("/tmp/home/Documents/New one.txt")
+    name("New one.txt")
+    trial.type_text(w,"x"[..]); trial.key(w,'s',CTRL)
+    t.check(world.has("/tmp/home/Documents/New one.txt","x"),"made when it is saved")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+}
+fn saving_as() {
+    trial.key(w,'n',CTRL)
+    trial.type_text(w,"new"[..])
+    trial.key(w,'s',CTRL)
+    let one = [BUILD as *const u8]
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,one[..]),"where to")
+    asks("Replace “Build notes.txt”?")
+    trial.answer(w,0)
+    t.check(!world.has(BUILD,"new") && window.changed(tab()),"not over another file")
+    // Without the service of the desktop a path is typed.
+    trial.key(w,'s',CTRL)
+    trial.answer_file(w,kit.FileEnd.Missing,one[..0])
+    t.check(kit.panel_open(w,window.Id.Panel),"a panel for the path")
+    picture("path")
+    trial.write(w,window.Id.PanelField,"notes"[..]); trial.submit(w,false)
+    t.check(m.wrong != null,"not a whole path")
+    trial.write(w,window.Id.PanelField,"~/Documents/second.txt"[..]); trial.submit(w,false)
+    t.check(world.has("/tmp/home/Documents/second.txt","new"),"saved there")
+    name("second.txt")
+    // Closing asks, and saving goes on with closing.
+    trial.type_text(w,"er"[..])
+    trial.key(w,'w',CTRL)
+    asks("Save your changes to “second.txt”?")
+    trial.answer(w,0)
+    t.check(window.changed(tab()),"kept open")
+    trial.key(w,'w',CTRL); trial.answer(w,2)
+    t.check(world.has("/tmp/home/Documents/second.txt","newer") && window.at(m,m.last_row) < 0,"saved and closed")
+    t.check(settings.now.count > 2 && str_equal(&settings.now.files[0],"/tmp/home/Documents/second.txt"),"remembered")
+}
+// The window goes away without a question, then Lopad starts again.
+fn crash() {
+    show(TRAIL)
+    text_go_to(&tab().text,8,31)
+    trial.type_text(w,"s"[..])
+    t.check(trial.ring(w,window.Id.KeepCopies),"a copy after a while")
+    trial.key(w,'n',CTRL); trial.type_text(w,"never saved"[..])
+    close()
+    t.check(world.has(TRAIL,NOTE),"the file is as it was")
+    if !open() { return }
+    t.check(m.count == 2,"both are back")
+    for i in 0..m.count { if doc.has_file(&m.tabs[i].d) { window.select(m,w,i); again() } }
+    ban(window.Ban.Back,"back"); t.check(window.changed(tab()),"and still not saved")
+    text_go_to(&tab().text,8,32)
+    picture("lopad-restored")
+    trial.click(w,window.Id.Discard,1)
+    holds(NOTE,"the file"); ban(window.Ban.None,"no message")
+    trial.type_text(w,"s"[..])
+    picture("lopad-changed-again")
+    // Two texts, two questions.
+    t.check(!window.closing(m as *void,w),"asks first"); again()
+    asks("Save this new text?")
+    trial.answer(w,1)
+    asks("Save your changes to “Trail notes.txt”?")
+    picture("lopad-close")
+    trial.answer(w,1)
+    t.check(m.over,"then it closes")
+    close()
+    if !open() { return }
+    t.check(m.count == 1 && window.untouched(tab()),"what was given up does not come back")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    var light = false
+    scale = 100
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    world.folder(DOCS)
+    world.file(TRAIL,NOTE)
+    world.file(BUILD,"make\nmake install\n")
+    if !open() { return 1 }
+    writing()
+    finding()
+    others()
+    trouble()
+    saving_as()
+    crash()
+    close()
+    return t.result()
+}

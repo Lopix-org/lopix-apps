@@ -1,6 +1,7 @@
 # The applications on a private desktop with a real window manager:
 #   make -j2 -f desktop.mk larp-lopix larp-sonic
 #   make -j2 -f desktop.mk explorer-lopix explorer-sonic
+#   make -j2 -f desktop.mk lopad-lopix lopad-sonic
 # Pictures are in build/desktop.
 include Makefile
 SERVER ?= ../lopix-server/build/lopix-server
@@ -10,10 +11,13 @@ DRIVES := --tmpfs /other --size 4194304 --tmpfs /small
 system = $(lastword $(subst -, ,$@))
 program = $(firstword $(subst -, ,$@))
 
-ALL := larp-lopix larp-sonic explorer-lopix explorer-sonic
+ALL := larp-lopix larp-sonic explorer-lopix explorer-sonic lopad-lopix lopad-sonic
 .PHONY: $(ALL)
-larp-lopix larp-sonic: $(BUILD)/src/larp/main $(BUILD)/tests/larp/desktop
-explorer-lopix explorer-sonic: $(BUILD)/src/explorer/main $(BUILD)/tests/explorer/desktop $(BUILD)/src/larp/main
+larp-lopix larp-sonic: $(BUILD)/tests/larp/desktop
+explorer-lopix explorer-sonic: $(BUILD)/tests/explorer/desktop
+lopad-lopix lopad-sonic: $(BUILD)/tests/lopad/desktop
+# All are installed there, and two copies of make must not build the same one.
+$(ALL): larp explorer lopad
 $(ALL):
 	mkdir -p build/desktop/$@
 	$(MAKE) -s install DESTDIR=$(abspath build/stage-$@) PREFIX=

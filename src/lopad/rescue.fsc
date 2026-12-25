@@ -124,6 +124,12 @@ fn drop(c: *Copy) {
     *c = Copy {}
 }
 
+// Leaves it for the next start.
+fn let_go(c: *Copy) {
+    if c.lock != 0 { disk.shut(c.lock) }
+    c.lock = 0
+}
+
 // ---- After a crash ----
 
 // Copies that no running Lopad holds, at most out.len. Returns how many.
