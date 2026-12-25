@@ -45,10 +45,27 @@ fn write_all(fd: i64, s: *const u8, n: i64) -> bool {
     }
     return true
 }
+// From here on this process and its threads may read, but not write, make, rename or
+// delete any file, nor start a program. False on a kernel without Landlock.
+struct Rules { files: u64 }
+fn lock_files() -> bool {
+    let version = @syscall(444,0,0,1)
+    if version < 1 { return false }
+    // Everything but READ_FILE and READ_DIR.
+    var all = Rules { files:0x1ff3 }
+    if version >= 2 { all.files |= 0x2000 }
+    if version >= 3 { all.files |= 0x4000 }
+    let set = @syscall(444,&all,8,0)
+    if set < 0 { return false }
+    let ok = @syscall(157,38,1,0,0,0) == 0 && @syscall(446,set,0) == 0
+    @syscall(3,set)
+    return ok
+}
 fn serve() -> i64 {
     // Ends with Explorer. No new rights, 2 GB at most, no core, behind other work.
     @syscall(157,1,9,0,0,0)
     @syscall(157,38,1,0,0,0)
+    let _ = lock_files()
     let room = Limit { soft:2147483648,hard:2147483648 }
     @syscall(302,0,9,&room,0)
     let none = Limit {}

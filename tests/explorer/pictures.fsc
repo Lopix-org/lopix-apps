@@ -1,9 +1,11 @@
 // The decoder of small views: every kind of JPEG that people have, cut off ones
 // and changed ones. The right colors are known, as the pictures were made for this.
+import std.os
 import std.io
 import std.mem
 import help.check as t
 import explorer.jpeg as jpeg
+import explorer.painter as painter
 import shared.disk as disk
 
 fn near(have: u32, red: i64, green: i64, blue: i64, name: *const u8) {
@@ -56,5 +58,13 @@ fn main() -> i64 {
     one("/tests/explorer/pictures/small.jpg",48,61,41,61,41,0x1f3d52)
     one("/tests/explorer/pictures/restart.jpg",300,300,200,300,200,0x1f3d52)
     for path in ["/tests/explorer/pictures/baseline.jpg","/tests/explorer/pictures/progressive.jpg","/tests/explorer/pictures/restart.jpg"] { broken(path) }
+    // What the helper may do to files, whatever a picture makes of it.
+    let made = os_open("/tmp/keep",0x41,0x1a4)
+    t.check(made >= 0 && os_close(made) == 0,"a file")
+    if painter.lock_files() {
+        t.check(os_open("/tmp/new",0x41,0x1a4) < 0 && os_open("/tmp/keep",0x201,0) < 0,"a helper writes nothing")
+        t.check(@syscall(87,"/tmp/keep") < 0 && @syscall(82,"/tmp/keep","/tmp/other") < 0,"a helper deletes and renames nothing")
+        one("/tests/explorer/pictures/small.jpg",48,61,41,61,41,0x1f3d52)
+    } else { t.check(false,"Landlock") }
     return t.result()
 }
