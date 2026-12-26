@@ -1,6 +1,7 @@
 // The visible catalog is replaced only after the new one was read completely.
 import std.mem
 import std.math
+import std.sync
 import shared.bag
 import shared.disk as disk
 import shared.names as names
@@ -16,40 +17,162 @@ import helix.screen as screen
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.app.rules as rules
+import lopix.icons.decode as idec
+import lopix.icons.naming as inaming
 import lopix.ui.fields as fields
 import lopix.ui.long_rows
 
 enum Id {
     Files = 1, Prompt, Open, New, More, Path, Up, Search, Query, Create, Extract, Add, AddFolder, Remove, Status,
     News, Dismiss, Show, Progress, Stop, Exit, Leaving, Panel, Heading, Info, Location, Browse, Name, Commit, Cancel,
-    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel, Undo,
+    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel, Undo, Icons,
 }
 enum Mode { Empty, Archive, Draft }
 enum Panel { Open, Add, Create, Extract }
+const MIME_Q_CAP = 64
+struct MimeReq { hash: u64, len: u16, name: [256]u8 }
+struct MimeWorker {
+    mtx: Mutex, cv: CondVar, thread: Thread, started: bool, stop: bool,
+    w: *kit.Window, told: bool,
+    q: [MIME_Q_CAP]MimeReq, head: i64, tail: i64, count: i64,
+}
 struct Model {
     mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
     searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
     prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
     saved: names.Path, suggested: names.Path, done: *const u8, last: undo.Receipt,
-    cells: [3][128]u8, shown: [1024]u8, icon_size: i64,
+    cells: [3][128]u8, shown: [1024]u8, icon_size: i64, icon_percent: i64, icon_colors: idec.SymbolicColors,
+    mime_cache: inaming.MimeCache, mime_worker: MimeWorker,
     retired: *Model,
 }
 fn program() -> kit.Program {
     return kit.Program { id:about.ID,name:about.NAME,width:820,height:520,least_width:340,least_height:260,
         view:screen.view,act:act,closing:closing,many:true }
 }
-fn new_model() -> *Model { return heap_alloc_zeroed(sizeof(Model)) as *Model }
+fn mime_hash(s: []const u8) -> u64 {
+    var h = 0xcbf29ce484222325u64
+    for b in s { h = (h ^ (b as u64)) * 0x100000001b3u64 }
+    return h ^ (h >> 29)
+}
+fn mime_worker_main(m: *Model) {
+    let mw = &m.mime_worker
+    loop {
+        mutex_lock(&mw.mtx)
+        while !mw.stop && mw.count == 0 {
+            cond_wait(&mw.cv,&mw.mtx)
+        }
+        if mw.stop {
+            mutex_unlock(&mw.mtx)
+            return
+        }
+        let req = mw.q[mw.head]
+        mw.head = (mw.head + 1) % MIME_Q_CAP
+        mw.count -= 1
+        mutex_unlock(&mw.mtx)
+
+        var resolved: inaming.IconNameList
+        inaming.mime_cache_resolve(&m.mime_cache,req.name[..req.len as i64],0u32,&resolved)
+
+        mutex_lock(&mw.mtx)
+        let w = mw.w
+        let tell = !mw.told && !mw.stop && w != null
+        if tell { mw.told = true }
+        mutex_unlock(&mw.mtx)
+        if tell {
+            let msg = kit.Message { id:Id.Icons }
+            let _ = kit.post_to(w,&msg)
+        }
+    }
+}
+fn mime_tail(raw: []const u8) -> []const u8 {
+    if raw.len > 255 { return raw[raw.len - 255..] }
+    return raw
+}
+fn enqueue_mime(m: *Model, raw: []const u8) {
+    if m == null || raw.len == 0 { return }
+    let tail = mime_tail(raw)
+    let n = tail.len
+    var key: [64]u8
+    let klen = inaming.extract_mime_key(tail,key[..])
+    if klen == 0 { return }
+    let h = mime_hash(key[..klen])
+    let mw = &m.mime_worker
+    mutex_lock(&mw.mtx)
+    if mw.stop || mw.w == null { mutex_unlock(&mw.mtx); return }
+    for i in 0..mw.count {
+        let idx = (mw.head + i) % MIME_Q_CAP
+        if mw.q[idx].hash == h { mutex_unlock(&mw.mtx); return }
+    }
+    if !mw.started {
+        mem_enable_mt()
+        let t = thread_spawn(mime_worker_main,m)
+        if !thread_valid(t) { mutex_unlock(&mw.mtx); return }
+        mw.thread = t
+        mw.started = true
+    }
+    if mw.count == MIME_Q_CAP {
+        mw.head = (mw.head + 1) % MIME_Q_CAP
+        mw.count -= 1
+    }
+    var req = MimeReq { hash:h,len:n as u16 }
+    mem_copy_bytes(&req.name[0],tail.ptr,n)
+    req.name[n] = 0
+    mw.q[mw.tail] = req
+    mw.tail = (mw.tail + 1) % MIME_Q_CAP
+    mw.count += 1
+    cond_notify_one(&mw.cv)
+    mutex_unlock(&mw.mtx)
+}
+fn stop_mime_worker(m: *Model) {
+    let mw = &m.mime_worker
+    mutex_lock(&mw.mtx)
+    mw.stop = true
+    mw.w = null
+    let started = mw.started
+    cond_notify_all(&mw.cv)
+    mutex_unlock(&mw.mtx)
+    if started {
+        let _ = thread_join(&mw.thread)
+        mw.started = false
+    }
+    mw.count = 0
+}
+fn new_model() -> *Model {
+    let m = heap_alloc_zeroed(sizeof(Model)) as *Model
+    if m == null { return null }
+    if !inaming.mime_cache_open(&m.mime_cache) {
+        heap_free(m as *u8)
+        return null
+    }
+    return m
+}
+fn forget(m: *Model) {
+    if m == null { return }
+    stop_mime_worker(m)
+    inaming.mime_cache_close(&m.mime_cache)
+    heap_free(m as *u8)
+}
 var left: *Model
+fn is_retired(target: *const Model) -> bool {
+    var cur = left
+    while cur != null {
+        if cur == target { return true }
+        cur = cur.retired
+    }
+    return false
+}
 fn sweep() {
     while left != null { let m = left; left = m.retired; heap_free(m as *u8) }
 }
 fn stop(m: *Model) {
+    stop_mime_worker(m)
     job.clear(&m.task)
     undo.clear(&m.last)
     long_close(&m.list)
     rows.close(&m.rows)
     cat.close(&m.book)
+    inaming.mime_cache_close(&m.mime_cache)
     m.retired = left; left = m
 }
 fn closing(data: *void, w: *kit.Window) -> bool {
@@ -117,7 +240,7 @@ fn another(w: *kit.Window, file: *const u8) {
     if other == null { kit.notice(w,Id.Open,"There is not enough memory",null); return }
     let p = program()
     let v = kit.open_window(w.app,&p,other)
-    if v == null { heap_free(other as *u8); kit.notice(w,Id.Open,"Couldn’t open a window",null); return }
+    if v == null { forget(other); kit.notice(w,Id.Open,"Couldn’t open a window",null); return }
     open(other,v,file)
 }
 fn current_inputs(m: *Model, skip: bool) -> bool {
@@ -410,6 +533,9 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     let m = data as *Model
     match a.kind {
         kit.ActionKind.Start => {
+            mutex_lock(&m.mime_worker.mtx)
+            m.mime_worker.w = w
+            mutex_unlock(&m.mime_worker.mtx)
             if m.task.inputs.count > 0 { m.mode = Mode.Draft; retitle(m,w); launch(m,w,job.Kind.Scan) }
         }
         kit.ActionKind.Stop => { stop(m); return }
@@ -423,6 +549,11 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Message,kit.ActionKind.Timer => {
             if a.id == Id.Tick { tick(m,w) }
             if a.id == Id.Review && m.waiting { review(m,w) }
+            if a.id == Id.Icons {
+                mutex_lock(&m.mime_worker.mtx)
+                m.mime_worker.told = false
+                mutex_unlock(&m.mime_worker.mtx)
+            }
         }
         kit.ActionKind.File => { picked(m,w,a) }
         kit.ActionKind.Drop => {

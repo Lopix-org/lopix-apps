@@ -6,6 +6,7 @@ import std.math
 import std.mem
 import std.os
 import std.sync
+import lopix.icons.naming as inaming
 import lopix.service.bus
 import shared.bag
 import shared.disk as disk
@@ -36,7 +37,7 @@ fn open_mounts() -> i64 {
 struct Drive {
     key: i64, name: [128]u8, path: [1024]u8, block: [192]u8, whole: [192]u8,
     // Full is in thousandths, zero when it is not mounted.
-    full: i64, size: i64, free: i64, system: bool, can_eject: bool,
+    full: i64, size: i64, free: i64, system: bool, can_eject: bool, kind: inaming.DriveKind,
 }
 enum Wish { None, Mount, Eject }
 // Busy: somebody uses it. Refused: no permission. Failed: words says why.
@@ -159,7 +160,10 @@ fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options:
 // ---- What is there ----
 
 struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, part: [64]u8, root: bool }
-struct Whole { name: [192]u8, ejectable: bool, removable: bool, off: bool, usb: bool }
+struct Whole {
+    name: [192]u8, ejectable: bool, removable: bool, off: bool,
+    optical: bool, media_flash: bool, connection_bus: [64]u8, media: [64]u8,
+}
 struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, line: [4096]u8, source: [256]u8 }
 fn keep(out: []u8, s: *const u8) {
     if s == null { return }
@@ -188,6 +192,24 @@ fn number_of(m: *void) -> i64 {
     sd_bus_message_read_basic(m,'t',&n)
     sd_bus_message_exit_container(m)
     return n as i64
+}
+fn media_compat_of(m: *void, out_flash: *bool) {
+    if sd_bus_message_enter_container(m,'v',"as") <= 0 { sd_bus_message_skip(m,"v"); return }
+    if sd_bus_message_enter_container(m,'a',"s") > 0 {
+        var s: *const u8
+        while sd_bus_message_read_basic(m,'s',&s) > 0 {
+            if s != null && starts(s,"flash") { *out_flash = true }
+        }
+        sd_bus_message_exit_container(m)
+    }
+    sd_bus_message_exit_container(m)
+}
+fn classify_drive(q: *const Whole, hint_system: bool) -> inaming.DriveKind {
+    if q.optical || starts(&q.media[0],"optical") { return inaming.DriveKind.Optical }
+    if q.media_flash || starts(&q.media[0],"flash") || str_equal(&q.connection_bus[0],"sdio") { return inaming.DriveKind.Flash }
+    if str_equal(&q.connection_bus[0],"usb") || str_equal(&q.connection_bus[0],"ieee1394") { return inaming.DriveKind.Usb }
+    if (q.removable || q.ejectable) && !hint_system { return inaming.DriveKind.Removable }
+    return inaming.DriveKind.Harddisk
 }
 fn mounts_of(m: *void, b: *Block) {
     if sd_bus_message_enter_container(m,'v',"aay") <= 0 { sd_bus_message_skip(m,"v"); return }
@@ -260,6 +282,10 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
                 else if drive && str_equal(key,"Ejectable") { q.ejectable = flag_of(m) }
                 else if drive && str_equal(key,"Removable") { q.removable = flag_of(m) }
                 else if drive && str_equal(key,"CanPowerOff") { q.off = flag_of(m) }
+                else if drive && str_equal(key,"Optical") { q.optical = flag_of(m) }
+                else if drive && str_equal(key,"ConnectionBus") { text_of(m,'s',q.connection_bus[..]) }
+                else if drive && str_equal(key,"Media") { text_of(m,'s',q.media[..]) }
+                else if drive && str_equal(key,"MediaCompatibility") { media_compat_of(m,&q.media_flash) }
                 else { sd_bus_message_skip(m,"v") }
                 sd_bus_message_exit_container(m)
             }
@@ -336,7 +362,12 @@ fn look(w: *Watcher) {
         *d = b.drive
         keep(d.path[..],&b.mount)
         name_it(d,&b.label)
-        for q in f.wholes[..f.whole_count] { if str_equal(&q.name,&d.whole) && (q.ejectable || q.removable || q.off) && !b.hint_system { d.can_eject = true } }
+        for &q in f.wholes[..f.whole_count] {
+            if str_equal(&q.name,&d.whole) {
+                if (q.ejectable || q.removable || q.off) && !b.hint_system { d.can_eject = true }
+                d.kind = classify_drive(q,b.hint_system)
+            }
+        }
         n += 1
     }
     n = others(f,list,n,w.has_service)
@@ -429,6 +460,7 @@ fn one_mount(f: *Found, line: []const u8, list: *Drive, n: i64, service: bool) -
     for i in 0..n { if str_equal(&list[i].path,&path) { return n } }
     let d = list+n
     *d = Drive {}
+    if starts(&path,"/run/media/") || starts(&path,"/media/") { d.kind = inaming.DriveKind.Removable }
     keep(d.path[..],&path)
     name_it(d,"")
     return n+1

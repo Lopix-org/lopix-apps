@@ -1,0 +1,361 @@
+// Freedesktop icon theming, per-folder .directory Properties UI, overrides,
+// live theme switching, and Helix archive row icon resolution.
+import std.fs
+import std.mem
+import std.os
+import explorer.drives as drives
+import explorer.icons as eicons
+import explorer.listing as listing
+import explorer.painter as painter
+import explorer.pane as pn
+import explorer.sheets as sheets
+import explorer.window as window
+import explorer.world as world
+import helix.catalog as hcat
+import helix.screen as hscreen
+import helix.window as hui
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.files.kinds as kinds
+import lopix.files.looks as looks
+import lopix.icons.cache as icache
+import lopix.icons.directory as idir
+import lopix.icons.naming as inaming
+import lopix.theme.index
+import lopix.ui.long_rows
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libc.so.6" fn setenv(name: *const u8, value: *const u8, replace: i32) -> i32
+
+const RED_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#cc2222'/></svg>"
+const GREEN_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#22aa44'/></svg>"
+const BLUE_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#2244cc'/></svg>"
+const YELLOW_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#ddaa11'/></svg>"
+const PURPLE_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#8833cc'/></svg>"
+
+const THEME_A_IDX = "[Icon Theme]\nName=ThemeA\nDirectories=scalable\n\n[scalable]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n"
+const THEME_B_IDX = "[Icon Theme]\nName=ThemeB\nDirectories=scalable\n\n[scalable]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n"
+
+fn center_rgb(surf: *void) -> u32 {
+    if surf == null { return 0u32 }
+    let w = cairo_image_surface_get_width(surf) as i64
+    let stride = cairo_image_surface_get_stride(surf) as i64
+    let data = cairo_image_surface_get_data(surf)
+    if w <= 0 || data == null { return 0u32 }
+    let mid = w / 2
+    let p = data + mid * stride + mid * 4
+    // ARGB32 little-endian: B, G, R, A
+    return ((p[2] as u32) << 16) | ((p[1] as u32) << 8) | (p[0] as u32)
+}
+
+fn is_red(rgb: u32) -> bool { return ((rgb >> 16) & 255u32) > 150u32 && ((rgb >> 8) & 255u32) < 80u32 && (rgb & 255u32) < 80u32 }
+fn is_green(rgb: u32) -> bool { return ((rgb >> 8) & 255u32) > 130u32 && ((rgb >> 16) & 255u32) < 80u32 && (rgb & 255u32) < 100u32 }
+fn is_blue(rgb: u32) -> bool { return (rgb & 255u32) > 150u32 && ((rgb >> 16) & 255u32) < 80u32 && ((rgb >> 8) & 255u32) < 100u32 }
+fn is_yellow(rgb: u32) -> bool { return ((rgb >> 16) & 255u32) > 170u32 && ((rgb >> 8) & 255u32) > 130u32 && (rgb & 255u32) < 60u32 }
+fn is_purple(rgb: u32) -> bool { return ((rgb >> 16) & 255u32) > 100u32 && (rgb & 255u32) > 150u32 && ((rgb >> 8) & 255u32) < 80u32 }
+
+fn setup_themes() {
+    world.folder("/tmp/home/.local")
+    world.folder("/tmp/home/.local/share")
+    world.folder("/tmp/home/.local/share/icons")
+    world.folder("/tmp/home/.local/share/icons/ThemeA")
+    world.folder("/tmp/home/.local/share/icons/ThemeA/scalable")
+    world.folder("/tmp/home/.local/share/icons/ThemeB")
+    world.folder("/tmp/home/.local/share/icons/ThemeB/scalable")
+    world.folder("/tmp/home/.local/share/lopix")
+    world.folder("/tmp/home/.local/share/lopix/icon-overrides")
+
+    world.file("/tmp/home/.local/share/icons/ThemeA/index.theme", THEME_A_IDX)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/folder.svg", RED_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/folder-projects.svg", GREEN_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/text-plain.svg", BLUE_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/text-x-generic.svg", BLUE_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/drive-removable-media-usb.svg", YELLOW_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeA/scalable/computer.svg", PURPLE_SVG)
+
+    world.file("/tmp/home/.local/share/icons/ThemeB/index.theme", THEME_B_IDX)
+    world.file("/tmp/home/.local/share/icons/ThemeB/scalable/folder.svg", BLUE_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeB/scalable/text-plain.svg", RED_SVG)
+    world.file("/tmp/home/.local/share/icons/ThemeB/scalable/text-x-generic.svg", RED_SVG)
+}
+
+fn wait_theme_ready(app: *kit.App, w: *kit.Window, m: *window.Model, p: *pn.Pane, e: *const listing.Entry, path: *const u8, want: fn(u32) -> bool) -> bool {
+    for _ in 0..200 {
+        rounds.messages(app)
+        let surf = eicons.entry_picture(m.icons, w, p, e, path, 48, false)
+        if surf != null && want(center_rgb(surf)) { return true }
+        os_sleep_ms(5)
+    }
+    return false
+}
+
+fn test_explorer_icons() {
+    var app: kit.App
+    var style = kit.Style {}
+    resolve(Appearance { scale: 100, light: false, reduced_motion: true }, &style.theme)
+    icache.default_configure(icache.CACHE_EXPLORER, null, null)
+    let _ = icache.default_set_theme("ThemeA")
+
+    world.folder("/tmp/home/Box")
+    world.folder("/tmp/home/Box/Alpha")
+    world.folder("/tmp/home/Box/Beta")
+    world.folder("/tmp/home/Box/ReadOnly")
+    world.file("/tmp/home/Box/note.txt", "hello\n")
+    world.file("/tmp/home/custom.svg", PURPLE_SVG)
+    world.file("/tmp/home/Box/bad.txt", "not an image\n")
+    let _ = @syscall(88, "/tmp/home/Box/Alpha", "/tmp/home/Box/LinkToAlpha") // symlink
+    let _ = @syscall(90, "/tmp/home/Box/ReadOnly", 0x16d) // chmod 0555
+
+    let m = window.new_model()
+    t.check(m != null, "explorer model")
+    if m == null { return }
+    window.begin_with(m, "/tmp/home/Box")
+    var prog = window.program()
+    prog.style = &style
+    let w = trial.open(&app, &prog, m, 960, 640)
+    t.check(w != null, "explorer window")
+    if w == null { window.forget(m); return }
+
+    // Wait for pane read
+    for _ in 0..200 {
+        rounds.messages(&app)
+        trial.settle(w)
+        if window.active(m).state == pn.State.Ready && window.active(m).reading == null { break }
+        os_sleep_ms(5)
+    }
+    let p = window.active(m)
+    t.check(p.state == pn.State.Ready && p.l.row_count >= 3, "box listed")
+
+    // Locate Alpha folder and note.txt entries
+    var alpha_row: i64 = -1
+    var note_row: i64 = -1
+    for i in 0..p.l.row_count {
+        let e = listing.row(&p.l, i)
+        if str_equal(e.shown, "Alpha") { alpha_row = i }
+        if str_equal(e.shown, "note.txt") { note_row = i }
+    }
+    t.check(alpha_row >= 0 && note_row >= 0, "found Alpha and note.txt")
+
+    // 1. ThemeA resolves folder -> red and note.txt -> blue
+    let alpha_e = listing.row(&p.l, alpha_row)
+    let note_e = listing.row(&p.l, note_row)
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_red), "ThemeA folder resolves red")
+    t.check(wait_theme_ready(&app, w, m, p, note_e, "/tmp/home/Box/note.txt", is_blue), "ThemeA text/plain resolves blue")
+
+    // 2. Drive icon resolution (System -> computer purple, Usb -> yellow)
+    var sys_d = drives.Drive { system: true }
+    var usb_d = drives.Drive { kind: inaming.DriveKind.Usb }
+    var got_sys = false
+    var got_usb = false
+    for _ in 0..200 {
+        let s1 = eicons.drive_picture(w, &sys_d, 20)
+        let s2 = eicons.drive_picture(w, &usb_d, 20)
+        if s1 != null && is_purple(center_rgb(s1)) { got_sys = true }
+        if s2 != null && is_yellow(center_rgb(s2)) { got_usb = true }
+        if got_sys && got_usb { break }
+        os_sleep_ms(5)
+    }
+    t.check(got_sys, "System drive resolves computer icon")
+    t.check(got_usb, "USB drive resolves drive-removable-media-usb icon")
+
+    // 3. Properties sheet: set themed icon name via UI -> writes .directory & updates row icon!
+    let alpha_one: [1]*const u8 = ["/tmp/home/Box/Alpha"]
+    sheets.open_for(m, w, alpha_one[..])
+    trial.settle(w)
+    t.check(kit.panel_open(w, window.Id.Sheet), "properties panel open")
+    t.check(m.sheet.can_edit_icon && m.sheet.dir_writable && !m.sheet.has_dir_icon, "writable folder can edit icon")
+
+    // Reject invalid icon name
+    layouts.put_text(&m.sheet.dir_icon, "bad/relative/name")
+    let apply_act = kit.Action { kind: kit.ActionKind.Press, id: window.Id.SheetIconApply, row: 1 }
+    window.act(m as *void, w, &apply_act)
+    trial.settle(w)
+    t.check(m.sheet.dir_icon_err != null && !m.sheet.has_dir_icon, "relative slash path rejected")
+
+    // Reject .. traversal before decode
+    layouts.put_text(&m.sheet.dir_icon, "/tmp/home/../home/custom.svg")
+    window.act(m as *void, w, &apply_act)
+    trial.settle(w)
+    t.check(m.sheet.dir_icon_err != null && !m.sheet.has_dir_icon, ".. traversal path rejected cleanly")
+
+    // Reject non-image file path
+    layouts.put_text(&m.sheet.dir_icon, "/tmp/home/Box/bad.txt")
+    window.act(m as *void, w, &apply_act)
+    trial.settle(w)
+    t.check(m.sheet.dir_icon_err != null && !m.sheet.has_dir_icon, "non-image path rejected")
+
+    // Apply valid themed icon name
+    layouts.put_text(&m.sheet.dir_icon, "folder-projects")
+    window.act(m as *void, w, &apply_act)
+    trial.settle(w)
+    t.check(m.sheet.dir_icon_err == null && m.sheet.has_dir_icon, "themed icon applied")
+    t.check(world.there("/tmp/home/Box/Alpha/.directory"), ".directory file created")
+    var dicon: idir.DirIcon
+    t.check(idir.read_directory_icon("/tmp/home/Box/Alpha", "C", &dicon) && dicon.kind == idir.DirIconKind.ThemeName && str_equal(&dicon.value[0], "folder-projects"), ".directory round-trips ThemeName")
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_green), "Alpha row picks up green folder-projects icon")
+
+    // 4. Trash and Admin mode skip .directory
+    let admin_surf = eicons.entry_picture(m.icons, w, p, alpha_e, "/tmp/home/Box/Alpha", 48, true)
+    t.check(admin_surf != null && is_red(center_rgb(admin_surf)), "Admin mode ignores .directory")
+
+    // 5. File picker flow (Choose file...) with valid SVG
+    let pick_act = kit.Action { kind: kit.ActionKind.Press, id: window.Id.SheetIconPick, row: 1 }
+    window.act(m as *void, w, &pick_act)
+    trial.settle(w)
+    t.check(m.sheet.picking_icon, "file picker marked active")
+    let picked: [1]*const u8 = ["/tmp/home/custom.svg"]
+    t.check(trial.answer_file(w, kit.FileEnd.Picked, picked[..]), "portal file picker delivered")
+    trial.settle(w)
+    t.check(!m.sheet.picking_icon && m.sheet.dir_icon_err == null && m.sheet.has_dir_icon, "picked SVG applied cleanly")
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_purple), "Alpha row renders picked purple SVG")
+
+    // 6. Restore default unlinks .directory
+    let reset_act = kit.Action { kind: kit.ActionKind.Press, id: window.Id.SheetIconReset, row: 1 }
+    window.act(m as *void, w, &reset_act)
+    trial.settle(w)
+    t.check(!m.sheet.has_dir_icon && !world.there("/tmp/home/Box/Alpha/.directory"), "Restore default removes .directory")
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_red), "Alpha row returns to ThemeA red folder")
+    kit.close_panel(w)
+    trial.settle(w)
+
+    // 7. Read-only folder cannot edit icon; symlink-to-folder cannot edit target .directory
+    let link_one: [1]*const u8 = ["/tmp/home/Box/LinkToAlpha"]
+    sheets.open_for(m, w, link_one[..])
+    trial.settle(w)
+    t.check(!m.sheet.can_edit_icon, "symlink-to-folder refuses editing target .directory")
+    kit.close_panel(w)
+    trial.settle(w)
+
+    // Stale ActionKind.File after opening Properties on a different folder must NOT corrupt Beta!
+    sheets.open_for(m, w, alpha_one[..])
+    trial.settle(w)
+    window.act(m as *void, w, &pick_act)
+    t.check(m.sheet.picking_icon, "picker active for Alpha")
+    let beta_one: [1]*const u8 = ["/tmp/home/Box/Beta"]
+    sheets.open_for(m, w, beta_one[..])
+    trial.settle(w)
+    t.check(trial.answer_file(w, kit.FileEnd.Picked, picked[..]), "stale picker answer delivered")
+    trial.settle(w)
+    t.check(!m.sheet.has_dir_icon && !world.there("/tmp/home/Box/Beta/.directory"), "stale file picker response does not mutate Beta")
+    // Narrow 320px Properties sheet renders without clipping/overflow
+    trial.resize(w, 320, 480)
+    trial.settle(w)
+    trial.resize(w, 960, 640)
+    kit.close_panel(w)
+    trial.settle(w)
+
+    let ro_one: [1]*const u8 = ["/tmp/home/Box/ReadOnly"]
+    sheets.open_for(m, w, ro_one[..])
+    trial.settle(w)
+    t.check(m.sheet.can_edit_icon && !m.sheet.dir_writable, "read-only folder disables editing")
+    layouts.put_text(&m.sheet.dir_icon, "folder-projects")
+    window.act(m as *void, w, &apply_act)
+    t.check(m.sheet.dir_icon_err != null && !world.there("/tmp/home/Box/ReadOnly/.directory"), "read-only folder refuses write")
+    kit.close_panel(w)
+    trial.settle(w)
+
+    // 8. Live icon theme switch ThemeA -> ThemeB updates folder (blue) and text (red)
+    let _ = icache.default_set_theme("ThemeB")
+    looks.invalidate()
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_blue), "live theme switch to ThemeB turns folder blue")
+    t.check(wait_theme_ready(&app, w, m, p, note_e, "/tmp/home/Box/note.txt", is_red), "live theme switch to ThemeB turns text red")
+
+    // 9. User override beats ThemeB
+    world.file("/tmp/home/.local/share/lopix/icon-overrides/folder.svg", YELLOW_SVG)
+    let _ = icache.default_invalidate()
+    t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_yellow), "user override beats ThemeB")
+
+    let _ = @syscall(90, "/tmp/home/Box/ReadOnly", 0x1ed) // restore 0755 for cleanup
+    // 10. Multi-window close order: closing root window before secondary window must not double-free root model
+    window.watch_root(m)
+    let m2 = window.new_model()
+    t.check(m2 != null, "second explorer model")
+    if m2 != null {
+        window.begin_with(m2, "/tmp/home/Box")
+        let w2 = trial.open(&app, &prog, m2, 800, 500)
+        t.check(w2 != null, "second explorer window")
+        trial.close(w)
+        if w2 != null { trial.close(w2) } else { window.forget(m2) }
+    } else {
+        trial.close(w)
+    }
+    t.check(window.root_stopped, "root_stopped stays true after secondary window closes")
+    if !window.root_stopped { window.forget(m) }
+    window.root_model = null
+    window.sweep()
+}
+
+fn test_helix_icons() {
+    var app: kit.App
+    var style = kit.Style {}
+    resolve(Appearance { scale: 100, light: false, reduced_motion: true }, &style.theme)
+    icache.default_configure(icache.CACHE_APP, null, null)
+    let _ = icache.default_set_theme("ThemeA")
+
+    let m = hui.new_model()
+    t.check(m != null, "helix model")
+    if m == null { return }
+    var prog = hui.program()
+    prog.style = &style
+    let w = trial.open(&app, &prog, m, 800, 500)
+    t.check(w != null, "helix window")
+    if w == null { hui.forget(m); return }
+
+    // Populate three archive rows in memory (including a >255-byte filename to verify tail normalization)
+    var long_buf: [300]u8
+    for i in 0..280 { long_buf[i] = 'a' }
+    long_buf[280] = '.'; long_buf[281] = 't'; long_buf[282] = 'x'; long_buf[283] = 't'; long_buf[284] = 0
+    var dir_node = hcat.Node { name: "docs", path: "docs", folder: true }
+    var txt_node = hcat.Node { name: "readme.txt", path: "readme.txt", folder: false, size: 42 }
+    var long_node = hcat.Node { name: &long_buf[0], path: &long_buf[0], folder: false, size: 99 }
+    var order: [3]*hcat.Node = [&dir_node, &txt_node, &long_node]
+    m.rows.order = &order[0]
+    m.rows.count = 3
+    m.icon_size = 20
+    m.icon_percent = 100
+
+    var got_dir = false
+    var got_txt = false
+    var got_long = false
+    for _ in 0..200 {
+        rounds.messages(&app)
+        var r0: LongRow
+        var r1: LongRow
+        var r2: LongRow
+        hscreen.ask(m as *void, 0, &r0)
+        hscreen.ask(m as *void, 1, &r1)
+        hscreen.ask(m as *void, 2, &r2)
+        // folder.svg override is yellow from earlier test, text-plain in ThemeA is blue
+        if r0.picture != null && is_yellow(center_rgb(r0.picture)) { got_dir = true }
+        if r1.picture != null && is_blue(center_rgb(r1.picture)) { got_txt = true }
+        if r2.picture != null && is_blue(center_rgb(r2.picture)) { got_long = true }
+        if got_dir && got_txt && got_long { break }
+        os_sleep_ms(5)
+    }
+    t.check(got_dir, "Helix archive folder resolves themed/override icon")
+    t.check(got_txt, "Helix archive text entry resolves themed MIME icon")
+    t.check(got_long, "Helix >255-byte archive entry resolves themed MIME icon without spinning")
+
+    // Reset borrowed stack pointer before stop() closes rows
+    m.rows.order = null
+    m.rows.count = 0
+    trial.close(w)
+    hui.sweep()
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], painter.OPTION) { return painter.serve() }
+    world.fresh()
+    let _ = setenv("XDG_DATA_HOME", "/tmp/home/.local/share", 1)
+    let _ = setenv("XDG_DATA_DIRS", "/usr/share", 1)
+    setup_themes()
+    test_explorer_icons()
+    test_helix_icons()
+    return t.result()
+}

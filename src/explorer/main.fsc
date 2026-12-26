@@ -7,6 +7,7 @@ import explorer.places as places
 import explorer.window as window
 import lopix.app.kit as kit
 import lopix.app.rules as rules
+import lopix.icons.cache as icache
 import shared.names as names
 
 const HELP = "explorer [PATH...]\nEvery folder opens in a tab. A file is selected in its folder. trash:/ is the trash."
@@ -41,11 +42,15 @@ fn main(argc: i64, argv: **u8) -> i64 {
     return code
 }
 fn open(paths: *const names.Path, n: i64) -> i64 {
+    icache.default_configure(icache.CACHE_EXPLORER,null,null)
     let m = window.new_model()
     if m == null { return 1 }
     for i in 0..n { window.begin_with(m,&paths[i].text) }
+    window.watch_root(m)
     let p = window.program()
     let code = kit.run(&p,m,(null as **const u8)[..0])
+    if !window.root_stopped { window.forget(m) }
+    window.root_model = null
     window.sweep()
     return code
 }

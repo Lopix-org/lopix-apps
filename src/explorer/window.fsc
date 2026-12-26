@@ -9,6 +9,7 @@ import explorer.archives as archives
 import shared.apps as apps
 import explorer.commands as commands
 import explorer.drives as drives
+import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.measure as measure
 import explorer.pane as pn
@@ -53,10 +54,10 @@ enum Id {
     TypePath, CloseKey, UpKey, BackKey, Refresh, Larger, Smaller, Normal, AsTiles, AsList,
     // Panels and their parts.
     Conflict, ConflictHead, ConflictText, ConflictOld, ConflictOldText, ConflictNew, ConflictNewText, Newer, All, KeepBoth, Replace, Skip, StopAll, Merge, Retry, PanelRetry, PanelScroll,
-    Sheet, SheetHead, SheetFact, SheetWith, SheetWithName, SheetClose = 200,
+    Sheet, SheetHead, SheetFact, SheetWith, SheetWithName, SheetIcon, SheetIconApply, SheetIconPick, SheetIconReset, SheetIconErr, SheetReopen, SheetClose = 200,
     Chooser = 220, ChooserHead, ChooserFind, ChooserList, Always, ChooserOpen, ChooserCancel,
     // Questions, timers, messages, descriptors.
-    Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, WatchOne, WatchTwo,
+    Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, DirIcons, WatchOne, WatchTwo,
     // Administrator mode.
     Mode, Leave, Admin, ModeTold,
     // Commands supplied by Helix.
@@ -81,6 +82,7 @@ struct Model {
     starts: [16]*u8, start_count: i64, guest: *Tab,
     // Administrator mode: called is the helper, office the same once it answers.
     called: *admin.Admin, office: *admin.Admin,
+    icons: *eicons.Icons,
     // One row of a list is written here while it is drawn.
     cells: [4][400]u8,
 }
@@ -91,6 +93,8 @@ fn program() -> kit.Program {
 fn new_model() -> *Model {
     let m = heap_alloc_zeroed(sizeof(Model)) as *Model
     if m == null { return null }
+    m.icons = eicons.new_icons()
+    if m.icons == null { heap_free(m as *u8); return null }
     settings.read()
     places.home(m.home[..])
     m.place_count = places.read_places(m.places[..])
@@ -103,6 +107,9 @@ fn begin_with(m: *Model, path: *const u8) {
 }
 // The kit may look at a model until its window is gone.
 var left: *Model
+var root_model: *Model
+var root_stopped: bool
+fn watch_root(m: *Model) { root_model = m; root_stopped = false }
 fn sweep() { if left != null { heap_free(left as *u8); left = null } }
 
 fn at(m: *const Model, row: i64) -> i64 {
@@ -257,14 +264,16 @@ fn side(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
     own[n] = layouts.Place { name:"Places",heading:true }
     n += 1
     for i in 0..m.place_count {
-        own[n] = layouts.Place { row:i+1,name:&m.places[i].name,icon:m.places[i].icon }
+        let pic = eicons.place_picture(m.icons,w,&m.places[i].path,places.is_trash(&m.places[i].path),17,m.office != null)
+        own[n] = layouts.Place { row:i+1,name:&m.places[i].name,icon:m.places[i].icon,picture:pic }
         if str_equal(path,&m.places[i].path) { chosen = i+1 }
         n += 1
     }
     if m.drive_count > 0 { own[n] = layouts.Place { name:"Drives",heading:true }; n += 1 }
     var deep = -1
     for i, &d in all_drives(m) {
-        own[n] = layouts.Place { row:DRIVE_ROWS+d.key,name:&d.name,icon:icons.Icon.Drive,full:d.full }
+        let pic = eicons.drive_picture(w,d,17)
+        own[n] = layouts.Place { row:DRIVE_ROWS+d.key,name:&d.name,icon:icons.Icon.Drive,picture:pic,full:d.full }
         if d.system { own[n].icon = icons.Icon.Laptop }
         if d.can_eject && d.path[0] != 0 { own[n].button = layouts.join(w,"Eject ",&d.name); own[n].button_icon = icons.Icon.Eject }
         n += 1
@@ -562,14 +571,16 @@ fn ask(data: *void, row: i64, r: *LongRow) {
     var side = 20
     if tiled(p) { side = p.zoom }
     let px = snap_edge(side,w.view.percent)
+    var one: names.Path
+    var path: *const u8 = null
     if p.show == pn.Show.Folder || p.show == pn.Show.Search {
-        var one: names.Path
         if pn.path_of(p,row,&one) {
-            r.faint = kit.is_cut(w,&one.text)
-            if e.what == kinds.What.Picture { r.picture = views.picture(w,&one.text,e.changed,e.size,px) }
+            path = &one.text
+            r.faint = kit.is_cut(w,path)
+            if e.what == kinds.What.Picture { r.picture = views.picture(w,path,e.changed,e.size,px) }
         }
     }
-    if r.picture == null { r.picture = pictures.picture(kinds.thing(e.what),px) }
+    if r.picture == null { r.picture = eicons.entry_picture(m.icons,w,p,e,path,side,m.office != null) }
     if tiled(p) { return }
     for i in 0..4 { m.cells[i][0] = 0 }
     var a = txt.Text { at:&m.cells[0],room:400 }
@@ -615,15 +626,17 @@ fn aside(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
         if p.chosen_files > 0 { fact(w,&facts,&n,"Size",&out) }
     } else if e != null {
         title = e.shown
-        look.thing = kinds.thing(e.what)
+        var one: names.Path
+        var path_ptr: *const u8 = null
+        if p.show != pn.Show.Trash && pn.path_of(p,long_next_selected(&p.rows,0),&one) { path_ptr = &one.text }
+        eicons.fill_entry_look(m.icons,p,e,path_ptr,m.office != null,&look)
         txt.add(&out,kinds.word(e.what)); fact(w,&facts,&n,"Type",&out)
         if !e.folder { out.len = 0; words.size(&out,e.size); fact(w,&facts,&n,"Size",&out) }
-        var one: names.Path
-        if e.what == kinds.What.Picture && p.show != pn.Show.Trash && pn.path_of(p,long_next_selected(&p.rows,0),&one) {
-            look.picture = views.picture(w,&one.text,e.changed,e.size,snap_edge(228,w.view.percent))
+        if e.what == kinds.What.Picture && path_ptr != null {
+            look.picture = views.picture(w,path_ptr,e.changed,e.size,snap_edge(228,w.view.percent))
             var wide: i64
             var high: i64
-            if views.pixels(&one.text,e.changed,e.size,&wide,&high) {
+            if views.pixels(path_ptr,e.changed,e.size,&wide,&high) {
                 out.len = 0; txt.add_number(&out,wide); txt.add(&out," × "); txt.add_number(&out,high)
                 fact(w,&facts,&n,"Pixels",&out)
             }
@@ -633,7 +646,9 @@ fn aside(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
     } else {
         pane_name(m,p,&out)
         title = kit.text(w,b[..out.len])
-        if p.show == pn.Show.Trash { look.thing = pictures.Thing.Trash }
+        if p.show == pn.Show.Trash { eicons.fill_trash_look(m.icons,&look) }
+        else if p.show == pn.Show.Folder { eicons.fill_folder_look(m.icons,&p.path,-1,m.office == null,true,&look) }
+        else { eicons.fill_folder_look(m.icons,&p.base,-1,false,true,&look) }
         out.len = 0; words.many(&out,p.l.row_count,"item","items"); fact(w,&facts,&n,"Contents",&out)
     }
     let d = layouts.Details { id:Id.Details,name:"Details",look:&look,title:title,facts:facts[..n] }
@@ -792,7 +807,19 @@ fn open_window(m: *Model, w: *kit.Window, path: *const u8) {
     if left != n { forget(n) }
     kit.notice(w,Id.Tabs,"The new window could not open",null)
 }
+fn invalidate_dir_icon_all(w: *kit.Window, folder: *const u8) {
+    if w == null || w.app == null { return }
+    let a = w.app
+    for other_w in a.windows[..a.count] {
+        if other_w == null || other_w.done || other_w.data == null { continue }
+        let other = other_w.data as *Model
+        eicons.invalidate_dir_icon(other.icons,folder)
+        kit.refresh(other_w)
+    }
+}
 fn forget(m: *Model) {
+    eicons.close_icons(m.icons)
+    m.icons = null
     for s in m.starts[..m.start_count] { heap_free(s) }
     m.start_count = 0
     heap_free(m as *u8)
@@ -981,6 +1008,8 @@ fn drives_told(data: *void) { let w = data as *kit.Window; let q = kit.Message {
 fn measured(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Measured }; let _ = kit.post_to(w,&q) }
 fn start(m: *Model, w: *kit.Window) {
     m.w = w
+    eicons.attach(m.icons,w)
+    eicons.refresh_trash(m.icons)
     m.now = 0
     m.side.width = settings.now.side
     m.drive_count = 1
@@ -1017,10 +1046,13 @@ fn stop(m: *Model) {
     admin.leave(office)
     if m.watcher != null { drives.close_watcher(m.watcher) }
     m.watcher = null
+    eicons.close_icons(m.icons)
+    m.icons = null
     views.leave(m.w)
     for s in m.starts[..m.start_count] { heap_free(s) }
     m.start_count = 0
     settings.write()
+    if m == root_model { root_stopped = true; root_model = null }
     sweep()
     left = m
 }
@@ -1029,14 +1061,16 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         pn.READ => {
             let p = pane_of(m,a.value)
             if p == null || !pn.take(p) { kit.still(w); return }
+            if p.show == pn.Show.Trash && p.state == pn.State.Ready { eicons.set_trash_full(m.icons,p.l.count > 0) }
             after_reading(m,w,p)
         }
         pn.FOUND => { let p = pane_of(m,a.value); if p != null { pn.take_found(p) } }
         Id.Job => { commands.look(m,w) }
         Id.ModeTold => { mode_told(m,w) }
-        Id.Drives => { heard_drives(m,w) }
+        Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
         Id.Measured => {}
         Id.Views => { views.settle() }
+        Id.DirIcons => { eicons.settle(m.icons) }
         _ => { kit.still(w) }
     }
 }
@@ -1116,6 +1150,7 @@ fn timer(m: *Model, w: *kit.Window, id: i64) {
         }
         Id.Typing => { search(m,w) }
         Id.Tick => { commands.look(m,w) }
+        Id.SheetReopen => { if m.sheet.pick_reopen { sheets.reopen_sheet(m,w) } }
         _ => {}
     }
 }
@@ -1326,7 +1361,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.TypePath => { m.lost = null; m.guess_count = 0; layouts.edit_path(w,Id.Path,&p.path,&m.path) }
         Id.Stop => { pn.stop_reading(p) }
         Id.Reload => { pn.load(p,kit.text(w,(&p.path)[..str_len(&p.path)]),null); waits(w,p) }
-        Id.Refresh => { if p.show == pn.Show.Search { search(m,w) } else { pn.refresh(p) } }
+        Id.Refresh => { eicons.clear_dir_cache(m.icons); eicons.refresh_trash(m.icons); if p.show == pn.Show.Search { search(m,w) } else { pn.refresh(p) } }
         Id.Split => { split(m,w) }
         Id.Aside => { settings.now.details = !settings.now.details }
         Id.Hidden => { p.hidden = !p.hidden; remember(p); if p.show == pn.Show.Search { search(m,w) } else { pn.arrange(p) } }

@@ -9,6 +9,7 @@ import std.sync
 import explorer.drives as drives
 import explorer.world as world
 import help.check as t
+import lopix.icons.naming as inaming
 import lopix.service.bus
 
 extern "libsystemd.so.0" fn sd_bus_add_filter(bus: *void, slot: **void, f: fn(*void,*void,*void) -> i32, data: *void) -> i32
@@ -122,6 +123,7 @@ fn objects(m: *void) {
         object(m,WHOLE)
         begin(m,"org.freedesktop.UDisks2.Drive")
         flag(m,"Ejectable",true); flag(m,"Removable",true); flag(m,"CanPowerOff",true)
+        text(m,"ConnectionBus",'s',"usb")
         end(m)
         end(m)
     }
@@ -198,6 +200,7 @@ fn stick() {
     until(2,false,"a stick comes")
     let first = list[1].key
     t.check(first > 0 && list[1].can_eject && list[1].full == 0,"a stick that is not open yet")
+    t.check(list[1].kind == inaming.DriveKind.Usb,"usb stick classified as Usb")
     for c in list[1].name[..str_len(&list[1].name)] { t.check(c >= 32,"its name cannot do harm") }
     // Not allowed first.
     @atomic_store(&refused,true,seq_cst)
@@ -258,7 +261,28 @@ fn without_service() {
     t.check(n == 3 && has("HD","/home/sam/HD") && has("My NVME","/home/sam/My NVME"),"drives without UDisks2")
     drives.close_watcher(w)
 }
+fn drive_kinds() {
+    var q = drives.Whole { optical:true }
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Optical,"optical flag")
+    q = drives.Whole {}
+    drives.keep(q.media[..],"optical_dvd")
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Optical,"optical media prefix")
+    q = drives.Whole { media_flash:true }
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Flash,"flash MediaCompatibility")
+    q = drives.Whole {}
+    drives.keep(q.connection_bus[..],"sdio")
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Flash,"sdio bus -> Flash")
+    q = drives.Whole {}
+    drives.keep(q.connection_bus[..],"usb")
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Usb,"usb bus -> Usb")
+    q = drives.Whole { removable:true }
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Removable,"removable non-usb")
+    t.check(drives.classify_drive(&q,true) == inaming.DriveKind.Harddisk,"hint_system -> Harddisk")
+    q = drives.Whole {}
+    t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Harddisk,"default -> Harddisk")
+}
 fn main() -> i64 {
+    drive_kinds()
     for path in ["/run","/run/media","/run/media/me",HERE] { world.folder(path) }
     world.file("/tmp/bus.conf",CONFIG)
     let args = ["/usr/bin/dbus-daemon","--config-file=/tmp/bus.conf","--nofork","--nopidfile"]

@@ -14,7 +14,12 @@ import lopix.app.layouts as layouts
 import lopix.draw.canvas
 import lopix.draw.icons as icons
 import lopix.files.kinds as kinds
+import lopix.files.looks as looks
 import lopix.files.pictures as pictures
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.lookup as ilook
+import lopix.icons.naming as inaming
 import lopix.theme.metrics
 import lopix.ui.commands as strip
 import lopix.ui.collection
@@ -128,7 +133,28 @@ fn ask(data: *void, row: i64, r: *LongRow) {
     let raw = n.name[..str_len(n.name)]
     let _ = names.shown(raw,m.shown[..])
     r.name = &m.shown
-    r.picture = pictures.picture(kinds.thing(kinds.kind_of(raw,n.folder,false,0)),m.icon_size)
+    var list: inaming.IconNameList
+    var have_list = false
+    let mraw = mime_tail(raw)
+    if n.folder {
+        inaming.place_icons(inaming.PlaceKind.Folder,&list)
+        have_list = true
+    } else if inaming.mime_cache_get_mode(&m.mime_cache,mraw,0u32,&list) {
+        have_list = true
+    } else {
+        enqueue_mime(m,mraw)
+    }
+    var pct = m.icon_percent
+    if pct < 75 { pct = 100 }
+    let store = icache.default_store()
+    if have_list && store != null && list.count > 0 {
+        var ptrs: [inaming.MAX_ICON_NAMES]*const u8
+        let cnt = inaming.list_ptrs(&list,ptrs[..])
+        // Non-symbolic full-color lookup keeps selected-row contrast clean.
+        let surf = icache.store_acquire_cached(store,ptrs[..cnt],null,20,pct,0u32,m.icon_colors,true)
+        if surf != null { r.picture = looks.borrow_put(surf) }
+    }
+    if r.picture == null { r.picture = pictures.picture(kinds.thing(kinds.kind_of(raw,n.folder,false,0)),m.icon_size) }
     var a = txt.Text { at:&m.cells[0],room:128 }
     words.size_cell(&a,n.size)
     r.cells[0] = &m.cells[0]
@@ -147,6 +173,8 @@ fn ask(data: *void, row: i64, r: *LongRow) {
 }
 fn files(m: *Model, w: *kit.Window, room: Box) {
     m.icon_size = snap_edge(20,w.view.percent)
+    m.icon_percent = w.view.percent
+    m.icon_colors = idec.symbolic_colors_from_theme(&w.theme)
     var columns = [LongColumn { name:"Name" },LongColumn { name:"Size",width:100,trailing:true },
         LongColumn { name:"Packed",width:100,trailing:true },LongColumn { name:"Modified",width:156 }]
     var sorted = m.rows.column-1

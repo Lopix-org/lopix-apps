@@ -7,6 +7,7 @@ import explorer.admin as admin
 import explorer.archives as archives
 import shared.apps as apps
 import explorer.drives as drives
+import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.pane as pn
 import explorer.places as places
@@ -419,6 +420,9 @@ fn ended(m: *window.Model, w: *kit.Window, t: *tasks.Task) {
         let one = ["Close"]
         let q = kit.Question { title:&a,body:&b,buttons:one[..] }
         kit.ask(w,window.Id.Troubles,&q)
+    }
+    if t.kind == work.Work.Trash || t.kind == work.Work.Restore || t.kind == work.Work.Forget || t.kind == work.Work.Delete || t.kind == work.Work.Undo {
+        eicons.refresh_trash(m.icons)
     }
     let number = t.number
     let kind = t.kind

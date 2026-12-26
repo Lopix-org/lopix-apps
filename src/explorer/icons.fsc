@@ -1,0 +1,721 @@
+// Freedesktop icon resolution for Explorer:
+// - ZERO disk I/O and ZERO GIO calls on the UI paint thread (ask / side / aside / file_card):
+//   * Files: non-blocking lookup in 512-entry MimeCache; cache misses enqueue onto Icons.worker
+//     and immediately show Tier 7 compiled-in Lopix artwork until worker completes.
+//   * Folders: per-folder .directory icon reader on Icons.worker (enabled in Folder & Search,
+//     explicitly skipped in Trash & Administrator mode) + XDG special dirs.
+//   * Monotonic seq tokens on DirEntry/DirReq/DirAns prevent stale-worker overwrites and
+//     preserve prior cached icons if the request queue overflows.
+//   * Trash empty/full state checked off-thread via trash.each (home + mounted drive trashes).
+// - LongRow & sidebar icons request full-color (flags = 0) so selected-row contrast stays clean.
+import std.mem
+import std.sync
+import explorer.drives as drives
+import explorer.listing as listing
+import explorer.pane as pn
+import explorer.trash as trash
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.files.kinds as kinds
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.directory as idir
+import lopix.icons.dirs as idirs
+import lopix.icons.lookup as ilook
+import lopix.icons.naming as inaming
+import shared.disk as disk
+
+const DIR_CACHE_CAP = 256
+const QUEUE_CAP = 64
+const MIME_QUEUE_CAP = 64
+
+struct DirEntry {
+    occupied: bool,
+    has_icon: bool,
+    inflight: bool,
+    seq: u64,
+    hash: u64,
+    mtime: i64,
+    path: [idirs.PATH_CAP]u8,
+    icon: idir.DirIcon,
+    used: u64,
+}
+
+struct DirReq {
+    seq: u64,
+    hash: u64,
+    mtime: i64,
+    path: *u8,
+}
+
+struct DirAns {
+    seq: u64,
+    hash: u64,
+    mtime: i64,
+    path: *u8,
+    icon: idir.DirIcon,
+}
+
+struct MimeReq {
+    hash: u64,
+    mode: u32,
+    len: u16,
+    name: [256]u8,
+}
+
+struct Icons {
+    mime_cache: inaming.MimeCache,
+    mtx: Mutex,
+    cv: CondVar,
+    worker: Thread,
+    worker_started: bool,
+    stop: bool,
+    w: *kit.Window,
+    told: bool,
+    locale: [64]u8,
+    q: [QUEUE_CAP]DirReq,
+    q_head: i64,
+    q_tail: i64,
+    q_count: i64,
+    done: [QUEUE_CAP]DirAns,
+    done_head: i64,
+    done_tail: i64,
+    done_count: i64,
+    mq: [MIME_QUEUE_CAP]MimeReq,
+    mq_head: i64,
+    mq_tail: i64,
+    mq_count: i64,
+    trash_check_pending: bool,
+    trash_full_done: bool,
+    trash_full_ready: bool,
+    // Main-thread-only state.
+    entries: *DirEntry,
+    tick: u64,
+    next_seq: u64,
+    trash_full: bool,
+}
+
+fn hash_bytes(ptr: *const u8, len: i64) -> u64 {
+    var h = 0xcbf29ce484222325u64
+    for i in 0..len {
+        h = (h ^ (ptr[i] as u64)) * 0x100000001b3u64
+    }
+    return h ^ (h >> 29)
+}
+
+fn hash_cstr(s: *const u8) -> u64 {
+    return hash_bytes(s, str_len(s))
+}
+
+fn new_icons() -> *Icons {
+    let ic = heap_alloc_zeroed(sizeof(Icons)) as *Icons
+    if ic == null { return null }
+    if !inaming.mime_cache_open(&ic.mime_cache) {
+        heap_free(ic as *u8)
+        return null
+    }
+    ic.entries = heap_alloc_zeroed(DIR_CACHE_CAP * sizeof(DirEntry)) as *DirEntry
+    if ic.entries == null {
+        inaming.mime_cache_close(&ic.mime_cache)
+        heap_free(ic as *u8)
+        return null
+    }
+    let _ = idirs.current_locale(ic.locale[..])
+    return ic
+}
+
+fn attach(ic: *Icons, w: *kit.Window) {
+    if ic == null { return }
+    mutex_lock(&ic.mtx)
+    ic.w = w
+    mutex_unlock(&ic.mtx)
+}
+
+fn close_icons(ic: *Icons) {
+    if ic == null { return }
+    mutex_lock(&ic.mtx)
+    ic.stop = true
+    ic.w = null
+    let started = ic.worker_started
+    cond_notify_all(&ic.cv)
+    mutex_unlock(&ic.mtx)
+    if started {
+        let _ = thread_join(&ic.worker)
+    }
+    while ic.q_count > 0 {
+        let req = ic.q[ic.q_head]
+        ic.q_head = (ic.q_head + 1) % QUEUE_CAP
+        ic.q_count -= 1
+        if req.path != null { heap_free(req.path) }
+    }
+    while ic.done_count > 0 {
+        let ans = ic.done[ic.done_head]
+        ic.done_head = (ic.done_head + 1) % QUEUE_CAP
+        ic.done_count -= 1
+        if ans.path != null { heap_free(ans.path) }
+    }
+    ic.mq_count = 0
+    inaming.mime_cache_close(&ic.mime_cache)
+    if ic.entries != null {
+        heap_free(ic.entries as *u8)
+        ic.entries = null
+    }
+    heap_free(ic as *u8)
+}
+
+fn ensure_worker_locked(ic: *Icons) -> bool {
+    if ic.worker_started { return true }
+    mem_enable_mt()
+    let t = thread_spawn(worker_main, ic)
+    if !thread_valid(t) { return false }
+    ic.worker = t
+    ic.worker_started = true
+    return true
+}
+
+fn notify_window(ic: *Icons) {
+    mutex_lock(&ic.mtx)
+    let w = ic.w
+    let tell = !ic.told && !ic.stop && w != null
+    if tell { ic.told = true }
+    mutex_unlock(&ic.mtx)
+    if tell {
+        let msg = kit.Message { id: window.Id.DirIcons }
+        let _ = kit.post_to(w, &msg)
+    }
+}
+
+fn found_trash_item(data: *void, file: *const u8, n: *const trash.Note, i: *const disk.Info, note: []const u8) -> bool {
+    *(data as *bool) = true
+    return false
+}
+
+fn check_any_trash_full() -> bool {
+    var full = false
+    trash.each(found_trash_item, &full as *void)
+    return full
+}
+
+fn worker_main(ic: *Icons) {
+    loop {
+        mutex_lock(&ic.mtx)
+        while !ic.stop && !ic.trash_check_pending && ic.mq_count == 0 && (ic.q_count == 0 || ic.done_count >= QUEUE_CAP) {
+            cond_wait(&ic.cv, &ic.mtx)
+        }
+        if ic.stop {
+            mutex_unlock(&ic.mtx)
+            return
+        }
+        if ic.mq_count > 0 {
+            let mreq = ic.mq[ic.mq_head]
+            ic.mq_head = (ic.mq_head + 1) % MIME_QUEUE_CAP
+            ic.mq_count -= 1
+            mutex_unlock(&ic.mtx)
+            var resolved: inaming.IconNameList
+            inaming.mime_cache_resolve(&ic.mime_cache, mreq.name[..mreq.len as i64], mreq.mode, &resolved)
+            notify_window(ic)
+            continue
+        }
+        if ic.trash_check_pending {
+            ic.trash_check_pending = false
+            mutex_unlock(&ic.mtx)
+            let full = check_any_trash_full()
+            mutex_lock(&ic.mtx)
+            ic.trash_full_done = full
+            ic.trash_full_ready = true
+            mutex_unlock(&ic.mtx)
+            notify_window(ic)
+            continue
+        }
+        let req = ic.q[ic.q_head]
+        ic.q_head = (ic.q_head + 1) % QUEUE_CAP
+        ic.q_count -= 1
+        let loc = ic.locale
+        mutex_unlock(&ic.mtx)
+
+        var dicon: idir.DirIcon
+        if req.path != null {
+            let _ = idir.read_directory_icon(req.path, &loc[0], &dicon)
+        }
+
+        mutex_lock(&ic.mtx)
+        if ic.stop || ic.done_count >= QUEUE_CAP {
+            mutex_unlock(&ic.mtx)
+            if req.path != null { heap_free(req.path) }
+            continue
+        }
+        ic.done[ic.done_tail] = DirAns { seq: req.seq, hash: req.hash, mtime: req.mtime, path: req.path, icon: dicon }
+        ic.done_tail = (ic.done_tail + 1) % QUEUE_CAP
+        ic.done_count += 1
+        mutex_unlock(&ic.mtx)
+        notify_window(ic)
+    }
+}
+
+fn refresh_trash(ic: *Icons) {
+    if ic == null { return }
+    mutex_lock(&ic.mtx)
+    if !ic.stop && ic.w != null && !ic.trash_check_pending {
+        if ensure_worker_locked(ic) {
+            ic.trash_check_pending = true
+            cond_notify_one(&ic.cv)
+        }
+    }
+    mutex_unlock(&ic.mtx)
+}
+
+fn set_trash_full(ic: *Icons, full: bool) {
+    if ic == null { return }
+    ic.trash_full = full
+}
+
+fn is_trash_full(ic: *const Icons) -> bool {
+    if ic == null { return false }
+    return ic.trash_full
+}
+
+fn mime_tail(name: []const u8) -> []const u8 {
+    if name.len > 255 { return name[name.len - 255..] }
+    return name
+}
+
+fn enqueue_mime_req(ic: *Icons, name: []const u8, mode: u32) {
+    if ic == null || name.len == 0 { return }
+    let tail = mime_tail(name)
+    let n = tail.len
+    let exec_bit = mode & 0x49u32
+    var key: [64]u8
+    let klen = inaming.extract_mime_key_mode(tail, exec_bit, key[..])
+    if klen == 0 { return }
+    let h = hash_bytes(&key[0], klen)
+    mutex_lock(&ic.mtx)
+    if ic.stop || ic.w == null {
+        mutex_unlock(&ic.mtx)
+        return
+    }
+    for i in 0..ic.mq_count {
+        let idx = (ic.mq_head + i) % MIME_QUEUE_CAP
+        if ic.mq[idx].hash == h && (ic.mq[idx].mode & 0x49u32) == exec_bit {
+            mutex_unlock(&ic.mtx)
+            return
+        }
+    }
+    if !ensure_worker_locked(ic) {
+        mutex_unlock(&ic.mtx)
+        return
+    }
+    if ic.mq_count == MIME_QUEUE_CAP {
+        // Drop oldest unstarted entry so current viewport wins during rapid scroll.
+        ic.mq_head = (ic.mq_head + 1) % MIME_QUEUE_CAP
+        ic.mq_count -= 1
+    }
+    var req = MimeReq { hash: h, mode: exec_bit, len: n as u16 }
+    mem_copy_bytes(&req.name[0], tail.ptr, n)
+    req.name[n] = 0
+    ic.mq[ic.mq_tail] = req
+    ic.mq_tail = (ic.mq_tail + 1) % MIME_QUEUE_CAP
+    ic.mq_count += 1
+    cond_notify_one(&ic.cv)
+    mutex_unlock(&ic.mtx)
+}
+
+fn enqueue_dir_req(ic: *Icons, seq: u64, h: u64, mtime: i64, path: *const u8) -> bool {
+    let n = str_len(path)
+    if n < 1 || n >= idirs.PATH_CAP { return false }
+    let copy = heap_alloc(n + 1)
+    if copy == null { return false }
+    mem_copy_bytes(copy, path, n + 1)
+    mutex_lock(&ic.mtx)
+    if ic.stop || ic.w == null {
+        mutex_unlock(&ic.mtx)
+        heap_free(copy)
+        return false
+    }
+    if !ensure_worker_locked(ic) {
+        mutex_unlock(&ic.mtx)
+        heap_free(copy)
+        return false
+    }
+    if ic.q_count == QUEUE_CAP {
+        let dropped = ic.q[ic.q_head]
+        ic.q_head = (ic.q_head + 1) % QUEUE_CAP
+        ic.q_count -= 1
+        if dropped.path != null {
+            // Clear inflight on the dropped seq without wiping any prior valid cached icon!
+            for i in 0..DIR_CACHE_CAP {
+                let e = &ic.entries[i]
+                if e.occupied && e.seq == dropped.seq {
+                    e.inflight = false
+                    if !e.has_icon { e.occupied = false }
+                    break
+                }
+            }
+            heap_free(dropped.path)
+        }
+    }
+    ic.q[ic.q_tail] = DirReq { seq: seq, hash: h, mtime: mtime, path: copy }
+    ic.q_tail = (ic.q_tail + 1) % QUEUE_CAP
+    ic.q_count += 1
+    cond_notify_one(&ic.cv)
+    mutex_unlock(&ic.mtx)
+    return true
+}
+
+fn settle(ic: *Icons) {
+    if ic == null { return }
+    var woke = false
+    loop {
+        mutex_lock(&ic.mtx)
+        ic.told = false
+        if ic.trash_full_ready {
+            ic.trash_full = ic.trash_full_done
+            ic.trash_full_ready = false
+        }
+        if ic.done_count == 0 {
+            if woke { cond_notify_all(&ic.cv) }
+            mutex_unlock(&ic.mtx)
+            return
+        }
+        let ans = ic.done[ic.done_head]
+        ic.done_head = (ic.done_head + 1) % QUEUE_CAP
+        ic.done_count -= 1
+        woke = true
+        mutex_unlock(&ic.mtx)
+
+        if ans.path != null {
+            for i in 0..DIR_CACHE_CAP {
+                let e = &ic.entries[i]
+                if e.occupied && e.seq == ans.seq && e.hash == ans.hash && str_equal(&e.path[0], ans.path) {
+                    e.icon = ans.icon
+                    e.has_icon = true
+                    e.inflight = false
+                    break
+                }
+            }
+            heap_free(ans.path)
+        }
+    }
+}
+
+fn invalidate_dir_icon(ic: *Icons, path: *const u8) {
+    if ic == null || ic.entries == null || path == null || path[0] == 0 { return }
+    let h = hash_cstr(path)
+    for i in 0..DIR_CACHE_CAP {
+        let e = &ic.entries[i]
+        if e.occupied && e.hash == h && str_equal(&e.path[0], path) {
+            *e = DirEntry {}
+        }
+    }
+}
+
+fn clear_dir_cache(ic: *Icons) {
+    if ic == null || ic.entries == null { return }
+    for i in 0..DIR_CACHE_CAP {
+        ic.entries[i] = DirEntry {}
+    }
+}
+
+// Non-blocking lookup of cached per-folder .directory icon on the main thread.
+// Pass mtime < 0 when directory mtime is unknown (e.g. sidebar places).
+fn lookup_dir_icon(ic: *Icons, path: *const u8, mtime: i64, out: *idir.DirIcon) -> bool {
+    *out = idir.DirIcon {}
+    if ic == null || ic.entries == null || path == null || path[0] != '/' { return false }
+    let n = str_len(path)
+    if n < 1 || n >= idirs.PATH_CAP { return false }
+    let h = hash_cstr(path)
+    var slot: i64 = -1
+    var old_ready: i64 = -1
+    var old_ready_tick: u64 = 0xFFFFFFFFFFFFFFFFu64
+    var old_any: i64 = 0
+    var old_any_tick: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0..DIR_CACHE_CAP {
+        let e = &ic.entries[i]
+        if e.occupied && e.hash == h && str_equal(&e.path[0], path) {
+            ic.tick += 1u64
+            e.used = ic.tick
+            if mtime < 0 || e.mtime == mtime {
+                if !e.has_icon && !e.inflight {
+                    ic.next_seq += 1u64
+                    e.seq = ic.next_seq
+                    e.inflight = enqueue_dir_req(ic, e.seq, h, mtime, path)
+                }
+                if e.has_icon {
+                    *out = e.icon
+                    return true
+                }
+                return false
+            }
+            // Directory mtime changed: refresh asynchronously, keeping prior cached icon until ready.
+            let prev_ready = e.has_icon
+            if prev_ready { *out = e.icon }
+            e.mtime = mtime
+            ic.next_seq += 1u64
+            e.seq = ic.next_seq
+            e.inflight = enqueue_dir_req(ic, e.seq, h, mtime, path)
+            return prev_ready
+        }
+        if !e.occupied && slot < 0 { slot = i }
+        if e.has_icon && !e.inflight && e.used < old_ready_tick { old_ready_tick = e.used; old_ready = i }
+        if e.used < old_any_tick { old_any_tick = e.used; old_any = i }
+    }
+    if slot < 0 {
+        if old_ready >= 0 { slot = old_ready } else { slot = old_any }
+    }
+    ic.next_seq += 1u64
+    let seq = ic.next_seq
+    let dst = &ic.entries[slot]
+    *dst = DirEntry { occupied: true, inflight: true, seq: seq, hash: h, mtime: mtime }
+    mem_copy_bytes(&dst.path[0], path, n + 1)
+    ic.tick += 1u64
+    dst.used = ic.tick
+    if !enqueue_dir_req(ic, seq, h, mtime, path) {
+        *dst = DirEntry {}
+    }
+    return false
+}
+
+// ---- Candidate & surface helpers ---------------------------------------------
+
+fn basename_of(s: *const u8) -> []const u8 {
+    if s == null { return ""[..0] }
+    let n = str_len(s)
+    var at = n
+    while at > 0 && s[at - 1] != '/' { at -= 1 }
+    return s[at..n]
+}
+
+// Non-symbolic full-color row icon acquisition (preserves selected-row contrast).
+fn acquire_surface(w: *kit.Window, names: []const *const u8, logical_size: i64, fallback_thing: i64) -> *void {
+    let pct = w.view.percent
+    if names.len > 0 {
+        let store = icache.default_store()
+        if store != null {
+            let colors = idec.symbolic_colors_from_theme(&w.theme)
+            let surf = icache.store_acquire_cached(store, names, null, logical_size, pct, 0u32, colors, true)
+            if surf != null {
+                return looks.borrow_put(surf)
+            }
+        }
+    }
+    return pictures.picture(fallback_thing, ilook.physical_px(logical_size, pct))
+}
+
+// Non-symbolic full-color sidebar icon acquisition (falls back to dynamic-ink bars.Cell.icon).
+fn acquire_sidebar_surface(w: *kit.Window, names: []const *const u8, logical_size: i64) -> *void {
+    if names.len == 0 { return null }
+    let store = icache.default_store()
+    if store == null { return null }
+    let colors = idec.symbolic_colors_from_theme(&w.theme)
+    let surf = icache.store_acquire_cached(store, names, null, logical_size, w.view.percent, 0u32, colors, true)
+    if surf != null { return looks.borrow_put(surf) }
+    return null
+}
+
+fn build_folder_ptrs(ic: *Icons, path: *const u8, mtime: i64, allow_dir_file: bool, allow_special: bool,
+                     dicon: *idir.DirIcon, plist: *inaming.IconNameList, ptrs: []*const u8) -> i64 {
+    var n: i64 = 0
+    *dicon = idir.DirIcon {}
+    if allow_dir_file && path != null && path[0] == '/' {
+        if lookup_dir_icon(ic, path, mtime, dicon) && dicon.kind != idir.DirIconKind.None && n < ptrs.len {
+            ptrs[n] = &dicon.value[0]
+            n += 1
+        }
+    }
+    var kind = inaming.PlaceKind.Folder
+    if allow_special && path != null && path[0] == '/' {
+        kind = inaming.special_folder_kind(path)
+    }
+    inaming.place_icons(kind, plist)
+    for i in 0..plist.count {
+        if n >= ptrs.len { break }
+        ptrs[n] = &plist.names[i][0]
+        n += 1
+    }
+    return n
+}
+
+fn entry_picture(ic: *Icons, w: *kit.Window, p: *const pn.Pane, e: *const listing.Entry,
+                 path: *const u8, logical_size: i64, admin_on: bool) -> *void {
+    if e.folder {
+        var dicon: idir.DirIcon
+        var plist: inaming.IconNameList
+        var ptrs: [inaming.MAX_ICON_NAMES + 1]*const u8
+        let allow_dir = !admin_on && p.show != pn.Show.Trash
+        let allow_spec = p.show != pn.Show.Trash
+        let n = build_folder_ptrs(ic, path, e.changed, allow_dir, allow_spec, &dicon, &plist, ptrs[..])
+        return acquire_surface(w, ptrs[..n], logical_size, plist.fallback_thing)
+    }
+    if e.broken {
+        let broken_names: [2]*const u8 = ["emblem-unreadable", "unknown"]
+        return acquire_surface(w, broken_names[..], logical_size, kinds.thing(e.what))
+    }
+    var fname: []const u8
+    if p.show == pn.Show.Trash {
+        fname = e.shown[..str_len(e.shown)]
+    } else {
+        fname = basename_of(e.name)
+    }
+    let mname = mime_tail(fname)
+    var mlist: inaming.IconNameList
+    if ic != null && inaming.mime_cache_get_mode(&ic.mime_cache, mname, e.mode, &mlist) {
+        var ptrs: [inaming.MAX_ICON_NAMES]*const u8
+        let n = inaming.list_ptrs(&mlist, ptrs[..])
+        return acquire_surface(w, ptrs[..n], logical_size, kinds.thing(e.what))
+    }
+    // Non-blocking miss: schedule GIO MIME lookup off the UI thread and show Tier 7 fallback now.
+    enqueue_mime_req(ic, mname, e.mode)
+    return pictures.picture(kinds.thing(e.what), ilook.physical_px(logical_size, w.view.percent))
+}
+
+fn place_picture(ic: *Icons, w: *kit.Window, path: *const u8, is_trash: bool, logical_size: i64, admin_on: bool) -> *void {
+    if is_trash {
+        var list: inaming.IconNameList
+        if is_trash_full(ic) { inaming.place_icons(inaming.PlaceKind.TrashFull, &list) }
+        else { inaming.place_icons(inaming.PlaceKind.TrashEmpty, &list) }
+        var ptrs: [inaming.MAX_ICON_NAMES]*const u8
+        let n = inaming.list_ptrs(&list, ptrs[..])
+        return acquire_sidebar_surface(w, ptrs[..n], logical_size)
+    }
+    var dicon: idir.DirIcon
+    var plist: inaming.IconNameList
+    var ptrs: [inaming.MAX_ICON_NAMES + 1]*const u8
+    let n = build_folder_ptrs(ic, path, -1, !admin_on, true, &dicon, &plist, ptrs[..])
+    return acquire_sidebar_surface(w, ptrs[..n], logical_size)
+}
+
+fn drive_picture(w: *kit.Window, d: *const drives.Drive, logical_size: i64) -> *void {
+    var list: inaming.IconNameList
+    if d.system {
+        inaming.place_icons(inaming.PlaceKind.Computer, &list)
+    } else {
+        inaming.drive_icons(d.kind, &list)
+    }
+    var ptrs: [inaming.MAX_ICON_NAMES]*const u8
+    let n = inaming.list_ptrs(&list, ptrs[..])
+    return acquire_sidebar_surface(w, ptrs[..n], logical_size)
+}
+
+// ---- Look builders for Details pane, Properties sheet & Conflict dialog ------
+
+fn copy_look_list(out: *looks.Look, list: *const inaming.IconNameList) {
+    for i in 0..list.count {
+        looks.push_candidate(out, &list.names[i][0])
+    }
+}
+
+fn apply_dir_icon_to_look(dicon: *const idir.DirIcon, out: *looks.Look) {
+    if dicon.kind == idir.DirIconKind.FilePath {
+        looks.copy(out.icon_path[..], &dicon.value[0])
+    } else if dicon.kind == idir.DirIconKind.ThemeName {
+        looks.push_candidate(out, &dicon.value[0])
+    }
+}
+
+fn fill_folder_look(ic: *Icons, path: *const u8, mtime: i64, allow_dir_file: bool, allow_special: bool, out: *looks.Look) {
+    *out = looks.Look { thing: pictures.Thing.Folder, folder: true }
+    var dicon: idir.DirIcon
+    if allow_dir_file && path != null && path[0] == '/' {
+        if lookup_dir_icon(ic, path, mtime, &dicon) && dicon.kind != idir.DirIconKind.None {
+            apply_dir_icon_to_look(&dicon, out)
+        }
+    }
+    var kind = inaming.PlaceKind.Folder
+    if allow_special && path != null && path[0] == '/' {
+        kind = inaming.special_folder_kind(path)
+    }
+    var plist: inaming.IconNameList
+    inaming.place_icons(kind, &plist)
+    out.thing = plist.fallback_thing
+    copy_look_list(out, &plist)
+}
+
+fn fill_folder_look_sync(path: *const u8, allow_dir_file: bool, out: *looks.Look) {
+    *out = looks.Look { thing: pictures.Thing.Folder, folder: true }
+    if allow_dir_file && path != null && path[0] == '/' {
+        var loc: [64]u8
+        let _ = idirs.current_locale(loc[..])
+        var dicon: idir.DirIcon
+        if idir.read_directory_icon(path, &loc[0], &dicon) && dicon.kind != idir.DirIconKind.None {
+            apply_dir_icon_to_look(&dicon, out)
+        }
+    }
+    var kind = inaming.PlaceKind.Folder
+    if path != null && path[0] == '/' {
+        kind = inaming.special_folder_kind(path)
+    }
+    var plist: inaming.IconNameList
+    inaming.place_icons(kind, &plist)
+    out.thing = plist.fallback_thing
+    copy_look_list(out, &plist)
+}
+
+// Non-blocking UI-thread Look builder: reads MimeCache only, enqueues off-thread on miss.
+fn fill_file_look(ic: *Icons, name: []const u8, mode: u32, broken: bool, fallback_thing: i64, out: *looks.Look) {
+    *out = looks.Look { thing: fallback_thing, folder: false }
+    if broken {
+        looks.push_candidate(out, "emblem-unreadable")
+        looks.push_candidate(out, "unknown")
+        return
+    }
+    let mname = mime_tail(name)
+    var mlist: inaming.IconNameList
+    if ic != null && inaming.mime_cache_get_mode(&ic.mime_cache, mname, mode, &mlist) {
+        copy_look_list(out, &mlist)
+        return
+    }
+    enqueue_mime_req(ic, mname, mode)
+    var tlist: inaming.IconNameList
+    inaming.thing_icons(fallback_thing, &tlist)
+    copy_look_list(out, &tlist)
+}
+
+// Synchronous Look builder for one-shot Properties open (already performing disk.look / handlers.local).
+fn fill_file_look_sync(ic: *Icons, name: []const u8, mode: u32, broken: bool, fallback_thing: i64, out: *looks.Look) {
+    *out = looks.Look { thing: fallback_thing, folder: false }
+    if broken {
+        looks.push_candidate(out, "emblem-unreadable")
+        looks.push_candidate(out, "unknown")
+        return
+    }
+    let mname = mime_tail(name)
+    var mlist: inaming.IconNameList
+    var mc: *inaming.MimeCache = null
+    if ic != null { mc = &ic.mime_cache }
+    inaming.mime_cache_resolve(mc, mname, mode, &mlist)
+    copy_look_list(out, &mlist)
+}
+
+fn fill_entry_look(ic: *Icons, p: *const pn.Pane, e: *const listing.Entry, path: *const u8, admin_on: bool, out: *looks.Look) {
+    if e.folder {
+        fill_folder_look(ic, path, e.changed, !admin_on && p.show != pn.Show.Trash, p.show != pn.Show.Trash, out)
+        return
+    }
+    var fname: []const u8
+    if p.show == pn.Show.Trash {
+        fname = e.shown[..str_len(e.shown)]
+    } else {
+        fname = basename_of(e.name)
+    }
+    fill_file_look(ic, fname, e.mode, e.broken, kinds.thing(e.what), out)
+}
+
+fn fill_trash_look(ic: *const Icons, out: *looks.Look) {
+    *out = looks.Look { thing: pictures.Thing.Trash, folder: true }
+    var list: inaming.IconNameList
+    if is_trash_full(ic) { inaming.place_icons(inaming.PlaceKind.TrashFull, &list) }
+    else { inaming.place_icons(inaming.PlaceKind.TrashEmpty, &list) }
+    copy_look_list(out, &list)
+}
+
+fn fill_drive_look(d: *const drives.Drive, out: *looks.Look) {
+    var list: inaming.IconNameList
+    if d.system {
+        inaming.place_icons(inaming.PlaceKind.Computer, &list)
+    } else {
+        inaming.drive_icons(d.kind, &list)
+    }
+    *out = looks.Look { thing: list.fallback_thing }
+    copy_look_list(out, &list)
+}

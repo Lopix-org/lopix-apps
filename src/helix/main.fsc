@@ -6,6 +6,7 @@ import helix.inflate as helper
 import helix.window as window
 import lopix.app.kit as kit
 import lopix.app.rules as rules
+import lopix.icons.cache as icache
 import shared.bag
 
 const HELP = "helix [--] [ARCHIVE…]\nhelix --create [--format zip|tar|tar.gz] [--] PATH…\nhelix --extract [--] ARCHIVE\nReview the destination before creating or extracting an archive."
@@ -37,6 +38,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         at += 1
     }
     if (extract && argc-at != 1) || (create && at == argc) { io_eprintln(HELP); return 2 }
+    icache.default_configure(icache.CACHE_APP,null,null)
     let m = window.new_model()
     if m == null { return 1 }
     m.prompt = create || extract
@@ -47,7 +49,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if @syscall(79,&base,4096) < 0 { base[0] = 0 }
         for i in at..argc {
             if !rules.whole_path(&base,argv[i],path[..]) || !bag_add(&m.task.inputs,path[..str_len(&path)]) {
-                bag_close(&m.task.inputs); heap_free(m as *u8)
+                bag_close(&m.task.inputs); window.forget(m)
                 io_eprintln("helix: cannot open this selection")
                 return 2
             }
@@ -56,6 +58,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
     let p = window.program()
     let code = kit.run(&p,m,(argv as **const u8)[at..argc])
+    if !window.is_retired(m) {
+        bag_close(&m.task.inputs)
+        window.forget(m)
+    }
     window.sweep()
     return code
 }
