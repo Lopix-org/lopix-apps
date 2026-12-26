@@ -90,7 +90,7 @@ fn thing(k: What) -> i64 {
         What.Folder => { return pictures.Thing.Folder }
         What.Picture,What.Video => { return pictures.Thing.Photo }
         What.Music => { return pictures.Thing.Music }
-        What.Web => { return pictures.Thing.Browser }
+        What.Web => { return pictures.Thing.Page }
         What.Script,What.Program => { return pictures.Thing.Terminal }
         What.Image => { return pictures.Thing.Drive }
         _ => { return pictures.Thing.Document }
