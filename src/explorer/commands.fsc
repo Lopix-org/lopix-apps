@@ -43,7 +43,7 @@ fn open(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
     }
     if n > 0 { open_files(w,files[..n]) }
     if k > MOST_TABS { kit.notice(w,window.Id.Open,"These are too many folders to open at once",null); return }
-    for i in 1..k { let _ = window.add_tab(m,w,folders[i],false) }
+    for i in 1..k { window.add_tab(m,w,folders[i],null,false) }
     if k > 0 { window.go(m,w,folders[0],null) }
 }
 fn no_app(w: *kit.Window, path: *const u8) {
@@ -464,7 +464,7 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
     let front = tasks.front(&m.jobs,kit.now())
     match a.id {
         window.Id.Open => { open(m,w,p) }
-        window.Id.OpenTab => { for path in pn.chosen(p,w) { let _ = window.add_tab(m,w,path,true) } }
+        window.Id.OpenTab => { for path in pn.chosen(p,w) { window.add_tab(m,w,path,null,true) } }
         window.Id.OpenWindow => { for path in pn.chosen(p,w) { window.open_window(m,w,path); break } }
         window.Id.With => { if a.row >= 1 && a.row <= m.fit_count { start_app(w,&m.fits[a.row-1].id,pn.chosen(p,w)) } }
         window.Id.Choose => { sheets.open_chooser(m,w,p) }

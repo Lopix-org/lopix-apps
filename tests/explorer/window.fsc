@@ -455,8 +455,8 @@ fn moments() {
     window.folder_menu(m,w,window.active(m))
     picture("explorer-folder-menu")
     trial.key(w,0xff1b,0)
-    let _ = window.add_tab(m,w,"/tmp/home/Documents/Travel",false)
-    let _ = window.add_tab(m,w,"/other/BACKUP",false)
+    window.add_tab(m,w,"/tmp/home/Documents/Travel",null,false)
+    window.add_tab(m,w,"/other/BACKUP",null,false)
     read()
     picture("explorer-tabs")
     while m.count > 1 { window.drop_tab(m,w,m.count-1) }

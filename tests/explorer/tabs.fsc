@@ -1,0 +1,138 @@
+// Tabs and halves of Explorer: every folder is read once, only what is shown is
+// watched, no change is missed, and nothing keeps the window awake.
+import std.mem
+import std.os
+import explorer.pane as pn
+import explorer.painter as painter
+import explorer.views as views
+import explorer.window as window
+import explorer.world as world
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.theme.index
+import lopix.ui.long_rows
+import shared.bell as bell
+
+var app: kit.App
+var m: *window.Model
+var w: *kit.Window
+struct PollFd { fd: i32, events: i16, returned: i16 }
+// As the loop of the kit does. How many descriptors had something to say.
+fn turn() -> i64 {
+    var n = 0
+    for q in app.rounds.watches {
+        if q.window == null { continue }
+        var p = PollFd { fd:q.fd as i32,events:1 }
+        if @syscall(7,&p,1,0) < 1 { continue }
+        n += 1
+        let a = kit.Action { kind:kit.ActionKind.Ready,id:q.id }
+        window.act(m as *void,w,&a)
+    }
+    rounds.messages(&app)
+    rounds.timers(&app)
+    trial.settle(w)
+    os_sleep_ms(2)
+    return n
+}
+fn late(end: i64, name: *const u8) -> bool { if os_clock_ns() < end { return false }; t.check(false,name); return true }
+fn soon() -> i64 { return os_clock_ns()+5000000000 }
+fn reads_on() -> bool {
+    for q in m.tabs[..m.count] { if q.one.reading != null || (q.two != null && q.two.reading != null) { return true } }
+    return false
+}
+fn quiet(name: *const u8) {
+    let end = soon()
+    while reads_on() { if late(end,name) { return }; turn() }
+    var n = 0
+    for i in 0..10 { n += turn() }
+    t.check(n == 0,name)
+    // One watch for each half that is shown, the right one, and no other open.
+    var held = 0
+    for q in app.rounds.watches { if q.window != null { held += 1 } }
+    var shown = 0
+    for i in 0..m.count {
+        let q = m.tabs[i]
+        for p in [q.one,q.two] {
+            if p == null { continue }
+            if i != m.now { t.check(p.watch.fd < 0,name); continue }
+            shown += 1
+            var ok = false
+            for e in app.rounds.watches { if e.window == w && e.id == p.watch_id && e.fd == p.watch.fd && e.fd >= 0 { ok = true } }
+            t.check(ok,name)
+        }
+    }
+    t.check(held == shown,name)
+}
+fn has(p: *pn.Pane, name: *const u8) -> bool {
+    for i in 0..p.l.row_count { if str_equal(window.name_of(p as *void,i),name) { return true } }
+    return false
+}
+fn noticed(p: *pn.Pane, folder: *const u8, name: *const u8) {
+    var path: [256]u8
+    let n = str_len(folder)
+    mem_copy_bytes(&path,folder,n); path[n] = '/'; mem_copy_bytes(&path[n+1],name,str_len(name)+1)
+    world.file(&path,"x")
+    let end = soon()
+    while !has(p,name) { if late(end,name) { return }; turn() }
+    quiet(name)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
+    var style = kit.Style {}
+    resolve(Appearance { scale:100,reduced_motion:true },&style.theme)
+    world.fresh()
+    for path in ["/tmp/w/a/one","/tmp/w/b/one","/tmp/w/b/two","/tmp/w/c/one"] { if path[7] == 'c' { world.folder("/tmp/w/c") }; world.file(path,"1") }
+    m = window.new_model()
+    if m == null { return 1 }
+    for path in ["/tmp/w/a","/tmp/w/b/two","/tmp/w/c"] { window.begin_with(m,path) }
+    var p = window.program()
+    p.style = &style
+    let before = pn.reads
+    w = trial.open(&app,&p,m,p.width,p.height)
+    if w == null { t.check(false,"window"); return 1 }
+    quiet("three folders")
+    t.check(pn.reads-before == 3,"every folder is read once, also that of a file")
+    let b = m.tabs[1].one
+    t.check(m.now == 0 && b.chosen == 1 && long_selected(&b.rows,1),"the file is selected")
+    // Behind another one.
+    world.file("/tmp/w/b/behind","x")
+    quiet("a change behind")
+    noticed(m.tabs[0].one,"/tmp/w/a","in front")
+    // There and back before anything was read.
+    window.select(m,w,1); window.select(m,w,0); window.select(m,w,1)
+    quiet("there and back")
+    t.check(has(b,"behind"),"read again when it comes back")
+    noticed(b,"/tmp/w/b","after the change")
+    window.select(m,w,0)
+    quiet("back")
+    var n = pn.reads
+    window.add_tab(m,w,"/tmp/w/c",null,true)
+    quiet("a new tab")
+    t.check(pn.reads-n == 1 && m.now == 3,"a new tab reads its folder once")
+    window.drop_tab(m,w,3)
+    quiet("a tab closed")
+    // The second half stays.
+    window.split(m,w)
+    quiet("two halves")
+    let two = window.current(m).two
+    window.go(m,w,"/tmp/w/b",null)
+    quiet("another folder in it")
+    window.split(m,w)
+    t.check(window.current(m).one == two,"the half in use stays")
+    quiet("one half")
+    noticed(two,"/tmp/w/b","in the half that stayed")
+    // While a slow folder is read, the names of the last one are gone.
+    long_select_all(&two.rows)
+    pn.tally(two)
+    pn.load(two,"/tmp/w/a",null)
+    t.check(two.state == pn.State.Reading && two.chosen == 0 && two.l.count == 0,"nothing to delete in the wrong folder")
+    quiet("and there")
+    t.check(two.state == pn.State.Ready && two.l.count > 0,"it came with its message")
+    var never: i32
+    t.check(!bell.hear(&never,1),"a bell that does not ring")
+    trial.close(w)
+    window.sweep()
+    return t.result()
+}

@@ -1,0 +1,18 @@
+// A thread is done, and somebody waits for it, but not for long. A cleared i32 is
+// ready. It rings once, and must stay where it is until the thread has ended.
+import std.math
+import std.os
+
+struct Time { sec: i64, nsec: i64 }
+fn ring(bell: *i32) { @atomic_store(bell,1,seq_cst); @syscall(202,bell,1,0x7fffffff,null,null,0) }
+// False when it did not ring within ms.
+fn hear(bell: *i32, ms: i64) -> bool {
+    let end = os_clock_ns()+ms*1000000
+    loop {
+        if @atomic_load(bell,seq_cst) != 0 { return true }
+        let rest = end-os_clock_ns()
+        if rest <= 0 { return false }
+        let time = Time { sec:rest/1000000000,nsec:rest%1000000000 }
+        @syscall(202,bell,0,0,&time,null,0)
+    }
+}

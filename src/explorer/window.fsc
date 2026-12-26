@@ -560,7 +560,9 @@ fn list(m: *Model, w: *kit.Window, room: Box, p: *pn.Pane, id: Id) {
         kit.takes(w,id,&drops)
     }
 }
-fn name_of(data: *void, row: i64) -> *const u8 { return listing.row(&(data as *const pn.Pane).l,row).shown }
+fn name_of(data: *void, row: i64) -> *const u8 {
+    if row >= (data as *const pn.Pane).l.row_count { return "" }
+    return listing.row(&(data as *const pn.Pane).l,row).shown }
 fn ask(data: *void, row: i64, r: *LongRow) {
     let p = data as *pn.Pane
     let w = p.w
@@ -726,24 +728,24 @@ fn new_tab(m: *Model, w: *kit.Window) -> *Tab {
     m.count += 1
     return t
 }
-fn add_tab(m: *Model, w: *kit.Window, path: *const u8, select_it: bool) -> *Tab {
+// Name is a file that gets the cursor, or null.
+fn add_tab(m: *Model, w: *kit.Window, path: *const u8, name: *const u8, select_it: bool) {
     let t = new_tab(m,w)
-    if t == null { return null }
-    pn.open(t.one,path,null)
-    waits(w,t.one)
+    if t == null { return }
+    pn.open(t.one,path,name)
     if select_it || m.count == 1 { select(m,w,m.count-1) }
-    return t
+    waits(w,t.one)
 }
 // Only what is seen is watched. The rest is read again when it comes back.
 fn select(m: *Model, w: *kit.Window, i: i64) {
     let before = current(m)
-    if before != null && i != m.now { pn.unwatch(before.one); if before.two != null { pn.unwatch(before.two) } }
-    let other = i != m.now
     m.now = i
     let t = current(m)
+    if before != null && before != t { pn.vanish(before.one); if before.two != null { pn.vanish(before.two) } }
     if t == null { return }
     m.path.editing = false
-    if other { pn.refresh(t.one); if t.two != null { pn.refresh(t.two) } }
+    pn.appear(t.one)
+    if t.two != null { pn.appear(t.two) }
     let p = active(m)
     if p.show == pn.Show.Search { layouts.put_text(&m.query,&p.query) }
     focus(m,w)
@@ -764,8 +766,8 @@ fn drop_tab(m: *Model, w: *kit.Window, i: i64) {
 fn select_again(m: *Model, w: *kit.Window) {
     let t = current(m)
     if t == null { return }
-    pn.refresh(t.one)
-    if t.two != null { pn.refresh(t.two) }
+    pn.appear(t.one)
+    if t.two != null { pn.appear(t.two) }
     focus(m,w)
 }
 fn split(m: *Model, w: *kit.Window) {
@@ -773,9 +775,11 @@ fn split(m: *Model, w: *kit.Window) {
     if t == null { return }
     if t.two != null {
         // The half that is in use stays.
-        if t.half.second { let p = t.one; t.one = t.two; t.two = p; swap_watch(t.one,Id.WatchOne) }
+        let second = t.half.second
+        if second { let p = t.one; t.one = t.two; t.two = p }
         pn.close_pane(t.two)
         t.two = null
+        if second { pn.move_watch(t.one,Id.WatchOne) }
         t.half = layouts.HalfState {}
         focus(m,w)
         return
@@ -783,6 +787,7 @@ fn split(m: *Model, w: *kit.Window) {
     let p = pn.new_pane(w,Id.WatchTwo)
     if p == null { return }
     pn.like(p,t.one)
+    p.shown = true
     var from = &t.one.path
     if t.one.show == pn.Show.Search { from = &t.one.base }
     t.two = p
@@ -790,11 +795,6 @@ fn split(m: *Model, w: *kit.Window) {
     pn.open(p,from,null)
     waits(w,p)
     kit.focus(w,Id.Others)
-}
-fn swap_watch(p: *pn.Pane, id: i64) {
-    pn.unwatch(p)
-    p.watch_id = id
-    pn.begin_watch(p)
 }
 fn open_window(m: *Model, w: *kit.Window, path: *const u8) {
     sweep()
@@ -828,7 +828,10 @@ fn forget(m: *Model) {
 // ---- Going somewhere ----
 
 // Shows that a slow folder is being read, and how far.
-fn waits(w: *kit.Window, p: *const pn.Pane) { if p.state == pn.State.Reading { kit.after(w,Id.Slow,300) } }
+fn waits(w: *kit.Window, p: *pn.Pane) {
+    if p.shown && p.state == pn.State.Reading { pn.wait_shortly(p) }
+    if p.state == pn.State.Reading { kit.after(w,Id.Slow,300) }
+}
 fn go(m: *Model, w: *kit.Window, path: *const u8, select_name: *const u8) {
     let p = active(m)
     if p == null { return }
@@ -848,7 +851,7 @@ fn go_side(m: *Model, w: *kit.Window, row: i64, how: Id) {
 }
 fn go_as(m: *Model, w: *kit.Window, path: *const u8, how: Id) {
     match how {
-        Id.OpenTab => { let _ = add_tab(m,w,path,true) }
+        Id.OpenTab => { add_tab(m,w,path,null,true) }
         Id.OpenWindow => { open_window(m,w,path) }
         _ => { go(m,w,path,null) }
     }
@@ -889,7 +892,7 @@ fn heard_drives(m: *Model, w: *kit.Window) {
     for t in m.tabs[..m.count] { back_in_touch(w,t.one); if t.two != null { back_in_touch(w,t.two) } }
 }
 fn back_in_touch(w: *kit.Window, p: *pn.Pane) {
-    if p.show == pn.Show.Folder && p.watch.fd < 0 && p.reading == null && drives.is_place(&p.path) { pn.refresh(p) }
+    if p.shown && p.show == pn.Show.Folder && p.watch.fd < 0 && p.reading == null && drives.is_place(&p.path) { pn.refresh(p) }
 }
 fn typed(m: *Model, w: *kit.Window) {
     let s = &m.path.field.edit.line.text
@@ -1021,12 +1024,12 @@ fn start(m: *Model, w: *kit.Window) {
     for s in m.starts[..m.start_count] {
         var folder: names.Path
         var name: [256]u8
-        if places.is_trash(s) || places.is_folder(s) || !fs_there(s) || !names.split(s[..str_len(s)],&folder,&name) { let _ = add_tab(m,w,s,false) }
-        else { let t = add_tab(m,w,&folder.text,false); if t != null { pn.load(t.one,&folder.text,&name) } }
+        if places.is_trash(s) || places.is_folder(s) || !fs_there(s) || !names.split(s[..str_len(s)],&folder,&name) { add_tab(m,w,s,null,false) }
+        else { add_tab(m,w,&folder.text,&name,false) }
     }
     for s in m.starts[..m.start_count] { heap_free(s) }
     m.start_count = 0
-    if m.count == 0 { let _ = add_tab(m,w,&m.home,true) }
+    if m.count == 0 { add_tab(m,w,&m.home,null,true) }
     if m.count == 0 { kit.close_now(w); return }
     focus(m,w)
 }
@@ -1162,7 +1165,8 @@ fn stirred(m: *Model, w: *kit.Window, id: i64) {
     if t == null { return }
     var p = t.one
     if id == Id.WatchTwo as i64 { p = t.two }
-    if p == null { return }
+    // Nobody would read what waits there, and the window would never rest.
+    if p == null || p.watch.fd < 0 { kit.unwatch(w,id); return }
     match watch.changes(&p.watch) {
         watch.Change.None => {}
         watch.Change.Gone => { pn.unwatch(p); pn.refresh(p) }
@@ -1327,7 +1331,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
     match a.id {
         Id.Files,Id.Others => { commands.open(m,w,p) }
         Id.Tabs => { let i = at(m,a.row); if i >= 0 { select(m,w,i) } }
-        Id.NewTab => { let _ = add_tab(m,w,&m.home,true) }
+        Id.NewTab => { add_tab(m,w,&m.home,null,true) }
         Id.CloseKey => { drop_tab(m,w,m.now) }
         Id.CloseTab => { let i = at(m,a.row); if i >= 0 { drop_tab(m,w,i) } }
         Id.CloseRest => { var i = m.count-1; while i >= 0 { if m.tabs[i].row != a.row { drop_tab(m,w,i) }; i -= 1 } }

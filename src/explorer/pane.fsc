@@ -14,6 +14,7 @@ import explorer.trash as trash
 import shared.watch as watch
 import shared.words as words
 import shared.bag
+import shared.bell as bell
 import shared.disk as disk
 import shared.names as names
 import shared.text as txt
@@ -28,6 +29,8 @@ struct Reading {
     lock: Mutex, thread: Thread, stop: bool, left: bool, done: bool,
     trash: bool, path: [4096]u8, l: listing.Listing, w: *kit.Window, number: i64,
     free: i64, dev: u64, may_write: bool, began: i64, took: i64, office: *admin.Admin,
+    // Watching: the thread watches the folder from before it reads, so no change is lost.
+    watching: bool, watch: watch.Watch, bell: i32,
 }
 const WAYS = 60
 // A place in the history, with the file that had the cursor.
@@ -38,7 +41,8 @@ struct Pane {
     // Fresh: the next contents are other ones, not the same folder again.
     fresh: bool, again: bool, took: i64, read_at: i64, want: Bag, rename: bool,
     back: [WAYS]Way, back_count: i64, on: [WAYS]Way, on_count: i64,
-    watch: watch.Watch, watch_id: i64, free: i64, dev: u64, may_write: bool,
+    // Only a pane that is shown has a watch, so the number belongs to one at a time.
+    shown: bool, watch: watch.Watch, watch_id: i64, free: i64, dev: u64, may_write: bool,
     // How it is shown. Tiles, order and the rest are the pane's.
     tiles: bool, order: listing.Order, down: bool, hidden: bool, mixed: bool, zoom: i64,
     // A search. Where: 0 this folder, 1 home, 2 the whole system.
@@ -50,6 +54,8 @@ struct Pane {
     office: *admin.Admin,
 }
 var last_number: i64
+// How often a folder was read. For the tests.
+var reads: i64
 fn new_pane(w: *kit.Window, watch_id: i64) -> *Pane {
     let p = heap_alloc_zeroed(sizeof(Pane)) as *Pane
     if p == null { return null }
@@ -144,16 +150,17 @@ fn load(p: *Pane, path: *const u8, select: *const u8) {
     p.rename = false
     p.offset = 0
     unwatch(p)
+    // The old names do not belong to the new path, so nothing can be done with them.
+    listing.close_listing(&p.l)
+    let _ = long_reset(&p.rows,0)
+    tally(p)
     read(p)
     if p.reading == null { return }
-    // Most folders are there at once. So nothing flickers.
-    for i in 0..40 {
-        if is_done(p.reading) { take(p); return }
-        os_sleep_ms(1)
-    }
     p.state = State.Reading
     p.slow = false
 }
+// Most folders are there at once. So nothing flickers. For one that is shown, once.
+fn wait_shortly(p: *Pane) { if p.reading != null && bell.hear(&p.reading.bell,40) { take(p) } }
 fn is_done(r: *Reading) -> bool { mutex_lock(&r.lock); let ok = r.done; mutex_unlock(&r.lock); return ok }
 // The same folder again. What is shown stays until the new list is there.
 fn refresh(p: *Pane) {
@@ -171,7 +178,10 @@ fn read(p: *Pane) {
         r.trash = p.show == Show.Trash
         mem_copy_bytes(&r.path,&p.path,4096)
         r.began = kit.now()
+        r.watching = p.watch.fd < 0
+        r.watch = watch.new_watch()
         if !r.trash { r.office = admin.hold(p.office) }
+        reads += 1
         r.thread = thread_spawn(read_through,r)
         if thread_valid(r.thread) { p.reading = r; return }
         admin.release(r.office)
@@ -198,6 +208,7 @@ fn read_far(r: *Reading) {
 }
 fn read_through(r: *Reading) {
     r.free = -1
+    if r.watching { begin_watch(r) }
     if r.trash { listing.read_trash(&r.l) }
     else if r.office != null { read_far(r) }
     else {
@@ -213,16 +224,22 @@ fn read_through(r: *Reading) {
         }
     }
     r.took = kit.now()-r.began
-    mutex_lock(&r.lock)
-    let left = r.left
-    if !left {
-        r.done = true
-        let m = kit.Message { id:READ,value:r.number }
-        let _ = kit.post_to(r.w,&m)
+    let m = kit.Message { id:READ,value:r.number }
+    loop {
+        mutex_lock(&r.lock)
+        let left = r.left
+        var told = false
+        // Stop: somebody took it without the message.
+        if !left { r.done = true; told = @atomic_load(&r.stop,relaxed) || kit.post_to(r.w,&m) }
+        mutex_unlock(&r.lock)
+        if left { drop_reading(r); return }
+        bell.ring(&r.bell)
+        if told { return }
+        // Too many messages wait. The window may not miss this one.
+        os_sleep_ms(50)
     }
-    mutex_unlock(&r.lock)
-    if left { listing.close_listing(&r.l); heap_free(r as *u8) }
 }
+fn drop_reading(r: *Reading) { listing.close_listing(&r.l); watch.close_watch(&r.watch); heap_free(r as *u8) }
 // A drive that does not answer must not hold the window.
 fn leave_reading(p: *Pane) {
     let r = p.reading
@@ -235,8 +252,7 @@ fn leave_reading(p: *Pane) {
     mutex_unlock(&r.lock)
     if !done { let _ = thread_detach(&r.thread); return }
     let _ = thread_join(&r.thread)
-    listing.close_listing(&r.l)
-    heap_free(r as *u8)
+    drop_reading(r)
 }
 fn stop_reading(p: *Pane) {
     leave_reading(p)
@@ -248,6 +264,7 @@ fn take(p: *Pane) -> bool {
     let r = p.reading
     if r == null || !is_done(r) { return false }
     p.reading = null
+    @atomic_store(&r.stop,true,relaxed)
     let _ = thread_join(&r.thread)
     p.took = r.took
     p.read_at = kit.now()
@@ -256,8 +273,10 @@ fn take(p: *Pane) -> bool {
     p.may_write = r.may_write || r.trash
     if r.office != null { mem_copy_bytes(&p.path,&r.path,4096) }
     var new = r.l
-    heap_free(r as *u8)
     let failed = new.error != 0 && new.count == 0
+    if !failed && p.shown && p.watch.fd < 0 && r.watch.fd >= 0 { p.watch = r.watch; r.watch = watch.new_watch(); register(p) }
+    watch.close_watch(&r.watch)
+    heap_free(r as *u8)
     new.mixed = p.mixed
     var order = p.order
     var down = p.down
@@ -271,7 +290,6 @@ fn take(p: *Pane) -> bool {
     p.error = new.error
     if failed { p.state = State.Failed }
     p.fresh = false
-    if !failed && p.watch.fd < 0 { begin_watch(p) }
     select_wanted(p)
     tally(p)
     if p.again { refresh(p) }
@@ -343,15 +361,26 @@ fn tally(p: *Pane) {
 
 // ---- Watching ----
 
-fn begin_watch(p: *Pane) {
-    var path: [4096]u8
-    if p.show == Show.Trash {
-        // Only the one of the account. Those of drives are read again with it.
-        var root: names.Path
-        if !trash_folder(&root) { return }
-        mem_copy_bytes(&path,&root.text,4096)
-    } else { mem_copy_bytes(&path,&p.path,4096) }
-    if watch.watch_folder(&p.watch,&path) { let _ = kit.watch(p.w,p.watch_id,p.watch.fd) }
+fn begin_watch(r: *Reading) {
+    if !r.trash { let _ = watch.watch_folder(&r.watch,&r.path); return }
+    // Only the one of the account. Those of drives are read again with it.
+    var root: names.Path
+    if trash_folder(&root) { let _ = watch.watch_folder(&r.watch,&root.text) }
+}
+fn register(p: *Pane) { if p.watch.fd >= 0 && !kit.watch(p.w,p.watch_id,p.watch.fd) { watch.close_watch(&p.watch) } }
+// On the screen again. What changed meanwhile is read, unless that is on its way.
+fn appear(p: *Pane) {
+    if p.shown { return }
+    p.shown = true
+    if p.reading == null || !p.reading.watching { refresh(p) }
+}
+// Before another one appears in its place.
+fn vanish(p: *Pane) { p.shown = false; unwatch(p) }
+// From one half to the other, whose pane is gone.
+fn move_watch(p: *Pane, id: i64) {
+    if p.watch.fd >= 0 { kit.unwatch(p.w,p.watch_id) }
+    p.watch_id = id
+    register(p)
 }
 fn unwatch(p: *Pane) {
     if p.watch.fd >= 0 { kit.unwatch(p.w,p.watch_id) }
