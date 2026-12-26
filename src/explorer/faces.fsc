@@ -1,0 +1,33 @@
+// The pictures of programs for a menu. Looking for them asks many folders, so a thread
+// does it, and lopix.files.looks keeps what it found. The menu waits a moment and shows
+// a drawing in place of those that are not there by then. They are there the next time.
+import std.math
+import std.mem
+import explorer.errand as errand
+import lopix.files.looks as looks
+import shared.apps as apps
+
+const MOST = 8
+struct Faces { e: errand.Errand, ids: [MOST][200]u8, count: i64, looks: [MOST]looks.Look, ready: i64 }
+fn start(all: []const apps.App) -> *Faces {
+    let f = heap_alloc_zeroed(sizeof(Faces)) as *Faces
+    if f == null { return null }
+    f.count = min_i64(MOST,all.len)
+    for i in 0..f.count { f.ids[i] = all[i].id }
+    if !errand.start(&f.e,null,0,0,look,drop,f as *void) { heap_free(f as *u8); return null }
+    return f
+}
+fn look(data: *void) {
+    let f = data as *Faces
+    for i in 0..f.count {
+        if errand.is_stopped(&f.e) { return }
+        f.looks[i] = looks.app(&f.ids[i])
+        @atomic_store(&f.ready,i+1,release)
+    }
+}
+fn drop(data: *void) { heap_free(data as *u8) }
+// Null while it is not there.
+fn face(f: *const Faces, i: i64) -> *const looks.Look {
+    if f == null || i >= @atomic_load(&f.ready,acquire) { return null }
+    return &f.looks[i]
+}

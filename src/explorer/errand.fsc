@@ -1,0 +1,82 @@
+// Work that may wait for a drive, in a thread, for a window that must not. The window
+// takes the result after a message, or leaves it, and then the thread clears up.
+import std.mem
+import std.os
+import std.sync
+import lopix.app.kit as kit
+import shared.bell as bell
+
+type Step = fn(*void)
+struct Errand {
+    // Work fills data and looks at stop now and then. Drop frees data, which holds this.
+    work: Step, drop: Step, data: *void,
+    w: *kit.Window, id: i64, value: i64,
+    lock: Mutex, thread: Thread, stop: bool, taken: bool, left: bool, done: bool, bell: i32,
+}
+// Those that are not freed yet, also the ones that were left.
+var living: i64
+// Before the program ends. False when one still waits for a drive after ms.
+fn wait_for_all(ms: i64) -> bool {
+    let end = os_clock_ns()+ms*1000000
+    while @atomic_load(&living,acquire) > 0 { if os_clock_ns() > end { return false }; os_sleep_ms(1) }
+    return true
+}
+// The message has this id and value. Without a window there is none. False: nothing
+// runs, and data still belongs to the caller.
+fn start(e: *Errand, w: *kit.Window, id: i64, value: i64, work: Step, drop: Step, data: *void) -> bool {
+    e.work = work
+    e.drop = drop
+    e.data = data
+    e.w = w
+    e.id = id
+    e.value = value
+    let _ = @atomic_fetch_add(&living,1,relaxed)
+    e.thread = thread_spawn(through,e)
+    if thread_valid(e.thread) { return true }
+    let _ = @atomic_fetch_sub(&living,1,release)
+    return false
+}
+fn through(e: *Errand) {
+    e.work(e.data)
+    let m = kit.Message { id:e.id,value:e.value }
+    loop {
+        mutex_lock(&e.lock)
+        let left = e.left
+        var told = false
+        // Taken: somebody waits for the thread, and needs no message.
+        if !left { e.done = true; told = e.w == null || @atomic_load(&e.taken,relaxed) || kit.post_to(e.w,&m) }
+        mutex_unlock(&e.lock)
+        if left { e.drop(e.data); let _ = @atomic_fetch_sub(&living,1,release); return }
+        bell.ring(&e.bell)
+        if told { return }
+        // Too many messages wait. The window may not miss this one.
+        os_sleep_ms(50)
+    }
+}
+// It ends early, with its message.
+fn stop(e: *Errand) { @atomic_store(&e.stop,true,relaxed) }
+fn is_stopped(e: *const Errand) -> bool { return @atomic_load(&e.stop,relaxed) }
+fn is_done(e: *Errand) -> bool { mutex_lock(&e.lock); let ok = e.done; mutex_unlock(&e.lock); return ok }
+// Whether it is done within ms.
+fn wait(e: *Errand, ms: i64) -> bool { return bell.hear(&e.bell,ms) }
+// True when it is done. Its thread is gone then, and data belongs to the caller.
+fn finish(e: *Errand) -> bool {
+    if !is_done(e) { return false }
+    join(e)
+    return true
+}
+// Nobody wants it any more. A drive that does not answer does not hold the caller.
+fn leave(e: *Errand) {
+    stop(e)
+    mutex_lock(&e.lock)
+    let done = e.done
+    e.left = !done
+    if !done { let _ = thread_detach(&e.thread) }
+    mutex_unlock(&e.lock)
+    if !done { return }
+    join(e)
+    e.drop(e.data)
+}
+// The same, but the thread has ended when this returns.
+fn end(e: *Errand) { stop(e); join(e); e.drop(e.data) }
+fn join(e: *Errand) { @atomic_store(&e.taken,true,relaxed); let _ = thread_join(&e.thread); let _ = @atomic_fetch_sub(&living,1,release) }

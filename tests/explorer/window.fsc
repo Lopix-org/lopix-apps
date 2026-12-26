@@ -6,9 +6,11 @@ import std.mem
 import std.os
 import explorer.admin as admin
 import explorer.drives as drives
+import explorer.errand as errand
 import explorer.pane as pn
 import explorer.painter as painter
 import explorer.places as places
+import explorer.trash as trash
 import explorer.views as views
 import explorer.window as window
 import explorer.tasks as tasks
@@ -64,6 +66,14 @@ fn done() {
 fn asked(id: i64) {
     let end = soon()
     while !kit.panel_open(w,id) { if late(end,"a panel comes") { return }; turn() }
+}
+fn questioned() {
+    let end = soon()
+    while trial.question(w) == null { if late(end,"a question comes") { return }; turn() }
+}
+fn guessed() {
+    let end = soon()
+    while m.guesser != null { if late(end,"suggestions") { return }; turn() }
 }
 fn sure() { t.check(trial.question(w) != null,"a question") }
 fn row_of(name: *const u8) -> i64 {
@@ -141,6 +151,7 @@ fn walking() {
     press(window.Id.Aside)
     beside()
     menu_of("Meeting 14 December.txt")
+    t.check(m.fit_count == 0 || (m.faces != null && m.faces.count == m.fit_count),"a thread looks for the pictures of the programs")
     picture("explorer-menu")
     trial.key(w,0xff1b,0)
     trial.click(w,window.Id.More,1)
@@ -220,6 +231,16 @@ fn halves() {
     window.go(m,w,DOCS,null); read()
     trial.key(w,'l',CTRL)
     trial.write(w,window.Id.Path,"/tmp/home/Doc"[..])
+    guessed()
+    t.check(m.guess_count == 1 && str_equal(&m.guesses[0].text,DOCS),"a suggestion")
+    trial.write(w,window.Id.Path,"/tmp/home/Documents/"[..]); guessed()
+    t.check(m.guess_count == 3 && places.looked == 3,"the folders in it, without a look at each file")
+    // What is found for an older text is not shown.
+    window.guess(m,w)
+    trial.write(w,window.Id.Path,"/tmp/home/Doc"[..])
+    t.check(m.guess_count == 0,"none of another folder")
+    guessed()
+    t.check(m.guess_count == 1 && str_equal(&m.guesses[0].text,DOCS),"the last text counts")
     picture("explorer-path")
     trial.key(w,0xff1b,0)
     trial.key(w,'l',CTRL)
@@ -249,13 +270,17 @@ fn the_trash() {
     t.check(window.active(m).l.row_count == 5,"three in the trash, and two copies")
     only("Sunset.svg")
     picture("explorer-trash")
-    press(window.Id.Empty)
+    let read = trash.notes_read
+    press(window.Id.Empty); questioned()
+    t.check(trash.notes_read == read,"no note is read for the question")
+    t.same(trial.question(w)[..str_len(trial.question(w))],"Delete 5 items for good?","all of them")
     picture("explorer-trash-confirm")
     trial.answer(w,0)
+    t.check(m.emptying == null,"nothing is kept after Cancel")
     only("Sunset.svg")
     press(window.Id.Restore); done()
     t.check(world.there("/tmp/home/Documents/Sunset.svg"),"restored")
-    press(window.Id.Empty); trial.answer(w,1); done()
+    press(window.Id.Empty); questioned(); trial.answer(w,1); done()
     t.check(window.active(m).l.row_count == 0,"empty")
     picture("explorer-trash-empty")
     world.folder("/tmp/w/private")
@@ -534,6 +559,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     trial.close(w)
     window.sweep()
     drives.wait_for_all()
+    t.check(errand.wait_for_all(5000),"no thread is left")
     let end = soon()
     while @atomic_load(&admin.living,acquire) != 0 { if late(end,"the helper ends with the window") { break }; os_sleep_ms(1) }
     return t.result()

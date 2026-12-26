@@ -1,0 +1,28 @@
+// Which files Empty trash is about, looked up in a thread. The question names exactly
+// these, and only these are deleted.
+import std.mem
+import explorer.errand as errand
+import explorer.listing as listing
+import explorer.trash as trash
+import explorer.window as window
+import lopix.app.kit as kit
+import shared.bag
+import shared.disk as disk
+
+// Bad: there was no memory for all of them. Asked: the question is about them.
+struct Emptying { e: errand.Errand, notes: Bag, bad: bool, asked: bool }
+fn start(w: *kit.Window) -> *Emptying {
+    let q = heap_alloc_zeroed(sizeof(Emptying)) as *Emptying
+    if q == null { return null }
+    if !errand.start(&q.e,w,window.Id.Gathered,0,look,drop,q as *void) { heap_free(q as *u8); return null }
+    return q
+}
+fn look(data: *void) { trash.each_name(one,data) }
+fn one(data: *void, file: *const u8, n: *const trash.Note, i: *const disk.Info, note: []const u8) -> bool {
+    let q = data as *Emptying
+    // As many as the window shows.
+    if errand.is_stopped(&q.e) || q.notes.count == listing.ENTRY_LIMIT { return false }
+    if !bag_add(&q.notes,note) { q.bad = true }
+    return !q.bad
+}
+fn drop(data: *void) { bag_close(&(data as *Emptying).notes); heap_free(data as *u8) }

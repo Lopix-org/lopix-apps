@@ -212,7 +212,12 @@ fn copy_rights(a: i64, b: i64, s: *const Info, owner: bool) {
 // ---- Names in a folder ----
 
 const READ_ROOM = 65536
-struct Reader { fd: i64, room: *u8, at: i64, len: i64, bad: i64 }
+// Kind belongs to the last name. Unknown on some drives: then only look tells. A link is
+// a Link, whatever it leads to.
+struct Reader { fd: i64, room: *u8, at: i64, len: i64, bad: i64, kind: u8 }
+const NAME_UNKNOWN = 0
+const NAME_FOLDER = 4
+const NAME_LINK = 10
 struct Dirent { ino: u64, off: i64, size: u16, kind: u8 }
 fn start_reading(r: *Reader, dir: i64) -> bool {
     *r = Reader { fd:-1 }
@@ -237,6 +242,7 @@ fn next_name(r: *Reader) -> *u8 {
         let d = (r.room+r.at) as *const Dirent
         let name = r.room+r.at+19
         r.at += d.size as i64
+        r.kind = d.kind
         if name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)) { continue }
         return name
     }

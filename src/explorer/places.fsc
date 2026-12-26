@@ -189,8 +189,11 @@ fn tidy(p: *names.Path) {
     p.len = w
     p.text[w] = 0
 }
-// Folders that begin like this, at most out.len. Reads one folder, so only for typing.
-fn guesses(p: *const names.Path, end_slash: bool, out: []names.Path) -> i64 {
+// Whether the last guesses had to look at a file itself, and how often. For the tests.
+var looked: i64
+// Folders that begin like this, at most out.len. Reads one folder, so in a thread and
+// only for typing. Stop may become true in another one.
+fn guesses(p: *const names.Path, end_slash: bool, stop: *const bool, out: []names.Path) -> i64 {
     var folder: names.Path
     var stem: [256]u8
     var hidden = false
@@ -204,14 +207,19 @@ fn guesses(p: *const names.Path, end_slash: bool, out: []names.Path) -> i64 {
     if dir < 0 { return 0 }
     var n = 0
     var seen = 0
+    looked = 0
     var r: disk.Reader
     if disk.start_reading(&r,dir) {
         loop {
             let s = disk.next_name(&r)
             seen += 1
-            if s == null || seen > 20000 { break }
+            if s == null || seen > 20000 || @atomic_load(stop,relaxed) { break }
             if (s[0] == '.' && !hidden) || !begins(s,&stem,k) { continue }
+            // Most names are files, and the folder says so itself.
+            let kind = r.kind as i64
+            if kind != disk.NAME_FOLDER && kind != disk.NAME_LINK && kind != disk.NAME_UNKNOWN { continue }
             var i: disk.Info
+            looked += 1
             if disk.look(dir,s,true,&i) != 0 || i.kind != disk.Kind.Folder { continue }
             var one = folder
             names.path_down(&one,s[..str_len(s)])
@@ -229,6 +237,16 @@ fn guesses(p: *const names.Path, end_slash: bool, out: []names.Path) -> i64 {
     }
     disk.shut(dir)
     return n
+}
+// Whether a guess is also one for what is typed now.
+fn fits(one: *const names.Path, p: *const names.Path, end_slash: bool) -> bool {
+    var up: names.Path
+    var folder: names.Path
+    var name: [256]u8
+    var stem: [256]u8
+    if !names.split(one.text[..one.len],&up,&name) { return false }
+    if end_slash || p.len == 1 { return str_equal(&up.text,&p.text) }
+    return names.split(p.text[..p.len],&folder,&stem) && str_equal(&up.text,&folder.text) && begins(&name,&stem,str_len(&stem))
 }
 fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
 fn begins(s: *const u8, stem: *const u8, k: i64) -> bool {

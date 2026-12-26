@@ -2,7 +2,9 @@
 // watched, no change is missed, and nothing keeps the window awake.
 import std.mem
 import std.os
+import std.sync
 import explorer.drives as drives
+import explorer.errand as errand
 import explorer.pane as pn
 import explorer.painter as painter
 import explorer.views as views
@@ -79,6 +81,50 @@ fn noticed(p: *pn.Pane, folder: *const u8, name: *const u8) {
     while !has(p,name) { if late(end,name) { return }; turn() }
     quiet(name)
 }
+// ---- Errands ----
+
+struct Slow { e: errand.Errand, ms: i64 }
+var dropped: i64
+var heard: i64
+fn slowly(data: *void) { os_sleep_ms((data as *Slow).ms) }
+fn drop(data: *void) { heap_free(data as *u8); let _ = @atomic_fetch_add(&dropped,1,seq_cst) }
+fn slow(ms: i64) -> *Slow {
+    let s = heap_alloc_zeroed(sizeof(Slow)) as *Slow
+    if s == null { return null }
+    s.ms = ms
+    if !errand.start(&s.e,w,window.Id.Measured,0,slowly,drop,s as *void) { heap_free(s as *u8); return null }
+    return s
+}
+fn errands() {
+    let one = slow(300)
+    if one == null { t.check(false,"an errand"); return }
+    let from = os_clock_ns()
+    t.check(!errand.finish(&one.e) && !errand.wait(&one.e,5),"still busy")
+    errand.leave(&one.e)
+    t.check(os_clock_ns()-from < 200000000 && @atomic_load(&dropped,seq_cst) == 0,"nobody waits for one that is left")
+    let end = soon()
+    while @atomic_load(&dropped,seq_cst) == 0 { if late(end,"it clears up itself") { return }; os_sleep_ms(1) }
+    // The messages are full for a while.
+    rounds.messages(&app)
+    app.rounds.open = false
+    let two = slow(0)
+    if two == null { t.check(false,"an errand"); return }
+    t.check(errand.wait(&two.e,2000),"done")
+    os_sleep_ms(20)
+    t.check(app.rounds.count == 0,"no message yet")
+    mutex_lock(&app.rounds.lock); app.rounds.open = true; mutex_unlock(&app.rounds.lock)
+    let more = soon()
+    loop {
+        mutex_lock(&app.rounds.lock)
+        let n = app.rounds.count
+        mutex_unlock(&app.rounds.lock)
+        if n > 0 || late(more,"the message comes later") { break }
+        os_sleep_ms(1)
+    }
+    t.check(errand.finish(&two.e),"and is taken")
+    drop(two as *void)
+    rounds.messages(&app)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
     var style = kit.Style {}
@@ -131,10 +177,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     t.check(two.state == pn.State.Reading && two.chosen == 0 && two.l.count == 0,"nothing to delete in the wrong folder")
     quiet("and there")
     t.check(two.state == pn.State.Ready && two.l.count > 0,"it came with its message")
+    errands()
     var never: i32
     t.check(!bell.hear(&never,1),"a bell that does not ring")
     trial.close(w)
     window.sweep()
     drives.wait_for_all()
+    t.check(errand.wait_for_all(5000),"no thread is left")
     return t.result()
 }

@@ -2,8 +2,6 @@
 // searching below it. A tab has one or two. The window is in explorer.window.
 import std.math
 import std.mem
-import std.os
-import std.sync
 import lopix.app.kit as kit
 import lopix.ui.long_rows
 import explorer.admin as admin
@@ -14,7 +12,7 @@ import explorer.trash as trash
 import shared.watch as watch
 import shared.words as words
 import shared.bag
-import shared.bell as bell
+import explorer.errand as errand
 import shared.disk as disk
 import shared.names as names
 import shared.text as txt
@@ -26,11 +24,10 @@ const READ = 900
 const FOUND = 901
 // Belongs to the pane until it is left, then to its thread.
 struct Reading {
-    lock: Mutex, thread: Thread, stop: bool, left: bool, done: bool,
-    trash: bool, path: [4096]u8, l: listing.Listing, w: *kit.Window, number: i64,
+    e: errand.Errand, trash: bool, path: [4096]u8, l: listing.Listing,
     free: i64, dev: u64, may_write: bool, began: i64, took: i64, office: *admin.Admin,
     // Watching: the thread watches the folder from before it reads, so no change is lost.
-    watching: bool, watch: watch.Watch, bell: i32,
+    watching: bool, watch: watch.Watch,
 }
 const WAYS = 60
 // A place in the history, with the file that had the cursor.
@@ -160,8 +157,7 @@ fn load(p: *Pane, path: *const u8, select: *const u8) {
     p.slow = false
 }
 // Most folders are there at once. So nothing flickers. For one that is shown, once.
-fn wait_shortly(p: *Pane) { if p.reading != null && bell.hear(&p.reading.bell,40) { take(p) } }
-fn is_done(r: *Reading) -> bool { mutex_lock(&r.lock); let ok = r.done; mutex_unlock(&r.lock); return ok }
+fn wait_shortly(p: *Pane) { if p.reading != null && errand.wait(&p.reading.e,40) { take(p) } }
 // The same folder again. What is shown stays until the new list is there.
 fn refresh(p: *Pane) {
     if p.show == Show.Search { return }
@@ -173,8 +169,6 @@ fn read(p: *Pane) {
     p.again = false
     let r = heap_alloc_zeroed(sizeof(Reading)) as *Reading
     if r != null {
-        r.w = p.w
-        r.number = p.number
         r.trash = p.show == Show.Trash
         mem_copy_bytes(&r.path,&p.path,4096)
         r.began = kit.now()
@@ -182,8 +176,7 @@ fn read(p: *Pane) {
         r.watch = watch.new_watch()
         if !r.trash { r.office = admin.hold(p.office) }
         reads += 1
-        r.thread = thread_spawn(read_through,r)
-        if thread_valid(r.thread) { p.reading = r; return }
+        if errand.start(&r.e,p.w,READ,p.number,read_through,drop_reading,r as *void) { p.reading = r; return }
         admin.release(r.office)
         heap_free(r as *u8)
     }
@@ -197,7 +190,7 @@ fn listed(data: *void, i: *const admin.Item) -> bool {
 }
 fn read_far(r: *Reading) {
     var f: admin.Facts
-    admin.each(r.office,&r.path,listed,&r.l as *void,&r.stop,&f)
+    admin.each(r.office,&r.path,listed,&r.l as *void,&r.e.stop,&f)
     admin.release(r.office)
     if r.l.error == 0 { r.l.error = f.error }
     r.free = f.free
@@ -206,13 +199,14 @@ fn read_far(r: *Reading) {
     // From here on without links, as the helper follows none when it works.
     if f.real[0] != 0 { mem_copy_bytes(&r.path,&f.real,4096) }
 }
-fn read_through(r: *Reading) {
+fn read_through(data: *void) {
+    let r = data as *Reading
     r.free = -1
     if r.watching { begin_watch(r) }
     if r.trash { listing.read_trash(&r.l) }
     else if r.office != null { read_far(r) }
     else {
-        listing.read_folder(&r.l,&r.path,&r.stop)
+        listing.read_folder(&r.l,&r.path,&r.e.stop)
         let fd = disk.open_folder(disk.HERE,&r.path,true)
         if fd >= 0 {
             var i: disk.Info
@@ -224,35 +218,13 @@ fn read_through(r: *Reading) {
         }
     }
     r.took = kit.now()-r.began
-    let m = kit.Message { id:READ,value:r.number }
-    loop {
-        mutex_lock(&r.lock)
-        let left = r.left
-        var told = false
-        // Stop: somebody took it without the message.
-        if !left { r.done = true; told = @atomic_load(&r.stop,relaxed) || kit.post_to(r.w,&m) }
-        mutex_unlock(&r.lock)
-        if left { drop_reading(r); return }
-        bell.ring(&r.bell)
-        if told { return }
-        // Too many messages wait. The window may not miss this one.
-        os_sleep_ms(50)
-    }
 }
-fn drop_reading(r: *Reading) { listing.close_listing(&r.l); watch.close_watch(&r.watch); heap_free(r as *u8) }
+fn drop_reading(data: *void) { let r = data as *Reading; listing.close_listing(&r.l); watch.close_watch(&r.watch); heap_free(r as *u8) }
 // A drive that does not answer must not hold the window.
 fn leave_reading(p: *Pane) {
     let r = p.reading
-    if r == null { return }
     p.reading = null
-    @atomic_store(&r.stop,true,relaxed)
-    mutex_lock(&r.lock)
-    let done = r.done
-    r.left = !done
-    mutex_unlock(&r.lock)
-    if !done { let _ = thread_detach(&r.thread); return }
-    let _ = thread_join(&r.thread)
-    drop_reading(r)
+    if r != null { errand.leave(&r.e) }
 }
 fn stop_reading(p: *Pane) {
     leave_reading(p)
@@ -262,10 +234,8 @@ fn stop_reading(p: *Pane) {
 // The new list, when it is there. True when something changed.
 fn take(p: *Pane) -> bool {
     let r = p.reading
-    if r == null || !is_done(r) { return false }
+    if r == null || !errand.finish(&r.e) { return false }
     p.reading = null
-    @atomic_store(&r.stop,true,relaxed)
-    let _ = thread_join(&r.thread)
     p.took = r.took
     p.read_at = kit.now()
     p.free = r.free

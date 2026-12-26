@@ -7,6 +7,8 @@ import explorer.admin as admin
 import explorer.archives as archives
 import shared.apps as apps
 import explorer.drives as drives
+import explorer.emptying as emptying
+import explorer.errand as errand
 import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.pane as pn
@@ -335,7 +337,9 @@ fn ask_delete(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
 fn delete_now(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
     var kind = work.Work.Delete
     if m.sheet.doomed_trash { kind = work.Work.Forget }
-    let d = &m.sheet.doomed
+    delete_these(m,w,p,kind,&m.sheet.doomed)
+}
+fn delete_these(m: *window.Model, w: *kit.Window, p: *pn.Pane, kind: work.Work, d: *Bag) {
     if d.count == 0 { return }
     let t = with_items(kind,(d.at as **const u8)[..d.count])
     bag_close(d)
@@ -345,22 +349,36 @@ fn delete_now(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
     let _ = run(m,w,t)
 }
 fn ask_empty(m: *window.Model, w: *kit.Window) {
-    var l: listing.Listing
-    listing.read_trash(&l)
-    bag_close(&m.sheet.doomed)
-    m.sheet.doomed_trash = true
-    for i in 0..l.count { let _ = bag_add(&m.sheet.doomed,l.at[i].name[..str_len(l.at[i].name)]) }
-    let n = l.count
-    listing.close_listing(&l)
-    if n == 0 { kit.notice(w,window.Id.Empty,"The trash is empty",null); return }
+    if m.emptying != null {
+        // The question is on its way already.
+        if !m.emptying.asked && !errand.is_done(&m.emptying.e) { return }
+        forget_emptying(m)
+    }
+    m.emptying = emptying.start(w)
+    if m.emptying == null { kit.notice(w,window.Id.Empty,"There is not enough memory",null) }
+}
+fn gathered(m: *window.Model, w: *kit.Window) {
+    let q = m.emptying
+    if q == null || q.asked || !errand.is_done(&q.e) { kit.still(w); return }
+    let n = q.notes.count
+    if q.bad { kit.notice(w,window.Id.Empty,"There is not enough memory",null); forget_emptying(m); return }
+    if n == 0 { kit.notice(w,window.Id.Empty,"The trash is empty",null); forget_emptying(m); return }
+    // They stay there for the answer, whatever another question is about.
+    q.asked = true
     var b: [200]u8
     var out = txt.Text { at:&b,room:200 }
     txt.add(&out,"Delete "); words.many(&out,n,"item","items"); txt.add(&out," for good?")
     let buttons = ["Cancel","Delete"]
-    let q = kit.Question { title:&b,body:"This cannot be undone.",buttons:buttons[..] }
-    kit.ask(w,window.Id.Emptying,&q)
+    let question = kit.Question { title:&b,body:"This cannot be undone.",buttons:buttons[..] }
+    kit.ask(w,window.Id.Emptying,&question)
 }
-fn empty_now(m: *window.Model, w: *kit.Window) { let p = window.active(m); if p != null { delete_now(m,w,p) } }
+fn empty_now(m: *window.Model, w: *kit.Window, yes: bool) {
+    let p = window.active(m)
+    if m.emptying == null || !m.emptying.asked { return }
+    if yes && p != null { delete_these(m,w,p,work.Work.Forget,&m.emptying.notes) }
+    forget_emptying(m)
+}
+fn forget_emptying(m: *window.Model) { if m.emptying != null { errand.leave(&m.emptying.e); m.emptying = null } }
 
 // ---- The end of a job ----
 

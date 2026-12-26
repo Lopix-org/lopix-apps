@@ -9,6 +9,10 @@ import explorer.archives as archives
 import shared.apps as apps
 import explorer.commands as commands
 import explorer.drives as drives
+import explorer.emptying as emptying
+import explorer.errand as errand
+import explorer.faces as faces
+import explorer.guesser as guesser
 import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.measure as measure
@@ -62,6 +66,8 @@ enum Id {
     Mode, Leave, Admin, ModeTold,
     // Commands supplied by Helix.
     Compress, Extract,
+    // Messages of errands.
+    Guessed, Gathered,
     Undone = 1000,
 }
 const TABS = 32
@@ -71,12 +77,14 @@ struct Model {
     w: *kit.Window, tabs: [TABS]*Tab, count: i64, now: i64, last_row: i64,
     home: [4096]u8, places: [8]places.Place, place_count: i64,
     watcher: *drives.Watcher, drives: [drives.DRIVES]drives.Drive, drive_count: i64, side: layouts.SideState, side_row: i64,
-    crumbs: [2]places.Crumbs, path: layouts.PathState, lost: *const u8, guesses: [8]names.Path, guess_count: i64,
+    crumbs: [2]places.Crumbs, path: layouts.PathState, lost: *const u8, guesses: [guesser.MOST]names.Path, guess_count: i64, guesser: *guesser.Guesser,
     query: fields.FieldState, details_offset: i64,
     jobs: tasks.Tasks, busy: drives.Result, ejecting: bool, eject_name: [128]u8, reopen: [4096]u8, reopen_kind: Id,
     sheet: sheets.Sheets, dragged: u64, drags: bool,
     // What the menu for "Open with" offers.
-    fits: [8]apps.App, fit_count: i64, kind: handlers.Association,
+    fits: [faces.MOST]apps.App, fit_count: i64, kind: handlers.Association, faces: *faces.Faces, faces_late: bool,
+    // Looks what is in the trash, for the question.
+    emptying: *emptying.Emptying,
     larp: i64, title: [400]u8,
     // Of the command line, or a tab that moved here.
     starts: [16]*u8, start_count: i64, guest: *Tab,
@@ -918,14 +926,43 @@ fn typed(m: *Model, w: *kit.Window) {
     }
     layouts.edit_path(w,Id.Path,kit.text(w,s.bytes[..s.len]),&m.path)
 }
-fn guess(m: *Model) {
+// The path that is typed now, and whether everything in it is wanted.
+fn wanted(m: *Model, to: *names.Path, slash: *bool) -> bool {
     let s = &m.path.field.edit.line.text
     let p = active(m)
+    if p == null || s.len == 0 || !places.typed(s.bytes[..s.len],&p.path,&m.home,to) { return false }
+    *slash = s.bytes[s.len-1] == '/'
+    return true
+}
+fn guess(m: *Model, w: *kit.Window) {
     m.lost = null
-    m.guess_count = 0
     var to: names.Path
-    if p == null || s.len == 0 || !places.typed(s.bytes[..s.len],&p.path,&m.home,&to) { return }
-    m.guess_count = places.guesses(&to,s.bytes[s.len-1] == '/',m.guesses[..])
+    var slash = false
+    let ok = wanted(m,&to,&slash)
+    // Those that still fit stay until the new ones are there.
+    var n = 0
+    for i in 0..m.guess_count { if ok && places.fits(&m.guesses[i],&to,slash) { m.guesses[n] = m.guesses[i]; n += 1 } }
+    m.guess_count = n
+    if m.guesser != null { errand.stop(&m.guesser.e) } else if ok { m.guesser = guesser.start(w,&to,slash) }
+}
+fn guessed(m: *Model, w: *kit.Window) {
+    let g = m.guesser
+    if g == null || !errand.finish(&g.e) { kit.still(w); return }
+    m.guesser = null
+    var to: names.Path
+    var slash = false
+    if m.path.editing && wanted(m,&to,&slash) {
+        if guesser.is_for(g,&to,slash) { show_guesses(m,g,&to) } else { m.guesser = guesser.start(w,&to,slash) }
+    }
+    guesser.drop(g as *void)
+}
+fn show_guesses(m: *Model, g: *const guesser.Guesser, to: *const names.Path) {
+    // The one that is marked stays marked.
+    var marked = 0
+    if m.path.guess > 0 && m.path.guess <= m.guess_count { for i in 0..g.count { if str_equal(&g.out[i].text,&m.guesses[m.path.guess-1].text) { marked = i+1 } } }
+    m.path.guess = marked
+    for i in 0..g.count { m.guesses[i] = g.out[i] }
+    m.guess_count = g.count
     // Nothing to suggest when it is written already.
     if m.guess_count == 1 && str_equal(&m.guesses[0].text,&to.text) { m.guess_count = 0 }
 }
@@ -1037,6 +1074,10 @@ fn fs_there(path: *const u8) -> bool { var i: disk.Info; return disk.look(disk.H
 fn stop(m: *Model) {
     tasks.close_all(&m.jobs)
     sheets.close(m)
+    if m.guesser != null { errand.leave(&m.guesser.e); m.guesser = null }
+    commands.forget_emptying(m)
+    // The pictures are gone with the last window.
+    if m.faces != null { errand.end(&m.faces.e); m.faces = null }
     let office = m.called
     m.called = null
     m.office = null
@@ -1072,6 +1113,8 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.ModeTold => { mode_told(m,w) }
         Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
         Id.Measured => {}
+        Id.Guessed => { guessed(m,w) }
+        Id.Gathered => { commands.gathered(m,w) }
         Id.Views => { views.settle() }
         Id.DirIcons => { eicons.settle(m.icons) }
         _ => { kit.still(w) }
@@ -1183,7 +1226,7 @@ fn other(m: *Model, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Change => {
             match a.id {
                 Id.Files,Id.Others => { pn.tally(p) }
-                Id.Path => { guess(m) }
+                Id.Path => { guess(m,w) }
                 Id.Query => { kit.after(w,Id.Typing,180) }
                 Id.Where => { p.where = a.value; search(m,w) }
                 _ => {}
@@ -1251,10 +1294,10 @@ fn drag(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if !m.drags && paths.len > 0 { kit.notice(w,Id.Files,"These are too many files for dragging. Copy and paste them.",null) }
 }
 fn answered(m: *Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
+    if a.id == Id.Emptying as i64 { commands.empty_now(m,w,a.value == 1); return }
     if a.value != 1 { return }
     match a.id {
         Id.Sure => { commands.delete_now(m,w,p) }
-        Id.Emptying => { commands.empty_now(m,w) }
         Id.Leaving => { kit.close_now(w) }
         _ => {}
     }
@@ -1525,6 +1568,22 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),check(Id.Split,icons.Icon.Tile,"Split view","F3",t != null && t.two != null)]
     kit.submenu(w,Id.ViewMenu,1,looks_[..])
 }
+fn find_faces(m: *Model) {
+    if m.faces != null {
+        // One that still looks for the last menu goes on, and nobody waits for it.
+        if !errand.finish(&m.faces.e) { m.faces_late = true; return }
+        faces.drop(m.faces as *void)
+    }
+    m.faces_late = false
+    m.faces = faces.start(m.fits[..m.fit_count])
+    if m.faces != null { let _ = errand.wait(&m.faces.e,40) }
+}
+fn face_of(m: *Model, w: *kit.Window, i: i64) -> *void {
+    if m.faces_late { return null }
+    let l = faces.face(m.faces,i)
+    if l == null { return null }
+    return kit.row_picture(w,l)
+}
 fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     let e = pn.one(p)
     if e == null { return }
@@ -1551,7 +1610,8 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         if pn.path_of(p,long_next_selected(&p.rows,0),&path) {
             m.kind = handlers.local(&path.text)
             m.fit_count = apps.fitting(&m.kind,m.fits[..])
-            if m.fit_count > 0 { let l = kit.app_look(&m.fits[0].id); rows[0].picture = kit.row_picture(w,&l) }
+            find_faces(m)
+            if m.fit_count > 0 { rows[0].picture = face_of(m,w,0) }
         }
         rows[n] = item(Id.OpenWith,icons.Icon.OpenFolder,"Open with",null)
         rows[n].role = menus.MenuRole.Submenu
@@ -1581,8 +1641,7 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if e.folder { return }
     var with: [10]menus.MenuItem
     for i in 0..m.fit_count {
-        let l = kit.app_look(&m.fits[i].id)
-        with[i] = menus.MenuItem { target:kit.key(Id.With,i+1),name:&m.fits[i].name,picture:kit.row_picture(w,&l),icon:icons.Icon.Applications }
+        with[i] = menus.MenuItem { target:kit.key(Id.With,i+1),name:&m.fits[i].name,picture:face_of(m,w,i),icon:icons.Icon.Applications }
     }
     var k = m.fit_count
     if k > 0 { with[k] = line(3); k += 1 }
