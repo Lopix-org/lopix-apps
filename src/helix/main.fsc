@@ -1,19 +1,22 @@
 import std.io
 import std.mem
 import helix.about as about
+import helix.catalog as cat
 import helix.inflate as helper
 import helix.window as window
 import lopix.app.kit as kit
 import lopix.app.rules as rules
 import shared.bag
 
-const HELP = "helix [--] [ARCHIVE…]\nhelix --create [--] PATH…\nhelix --extract [--] ARCHIVE\nReview the destination before creating or extracting a ZIP."
+const HELP = "helix [--] [ARCHIVE…]\nhelix --create [--format zip|tar|tar.gz] [--] PATH…\nhelix --extract [--] ARCHIVE\nReview the destination before creating or extracting an archive."
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
     kit.picture_helper()
     var at = 1
     var create = false
     var extract = false
+    var format = cat.Format.Zip
+    var chosen = false
     while at < argc {
         let s = argv[at]
         if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
@@ -22,6 +25,14 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if s[0] != '-' { break }
         if !create && !extract && str_equal(s,"--create") { create = true }
         else if !create && !extract && str_equal(s,"--extract") { extract = true }
+        else if create && !chosen && str_equal(s,"--format") && at+1 < argc {
+            at += 1
+            let name = argv[at]
+            if str_equal(name,"tar") { format = cat.Format.Tar }
+            else if str_equal(name,"tar.gz") || str_equal(name,"tgz") { format = cat.Format.Gzip }
+            else if !str_equal(name,"zip") { io_eprintln(HELP); return 2 }
+            chosen = true
+        }
         else { io_eprintln(HELP); return 2 }
         at += 1
     }
@@ -29,6 +40,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let m = window.new_model()
     if m == null { return 1 }
     m.prompt = create || extract
+    m.format = format
     if create {
         var base: [4096]u8
         var path: [4096]u8

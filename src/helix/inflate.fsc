@@ -1,5 +1,5 @@
 // A single restricted child handles all compressed payloads of one job.
-// Input is a read-only ZIP on descriptor 0. Descriptor 1 is a packet socket.
+// Input is a read-only archive on descriptor 0. Descriptor 1 is a packet socket.
 // The child never gets an output path or a writable file descriptor.
 import std.math
 import std.mem
@@ -13,8 +13,8 @@ import helix.catalog as cat
 
 const OPTION = "--helix-inflate"
 const CHUNK = 32768
-struct Request { at: i64, packed: i64, size: i64 }
-struct Reader { at: *const u8, left: i64 }
+struct Request { at: i64, packed: i64, size: i64, streaming: bool }
+struct Reader { at: *const u8, left: i64, streaming: bool }
 fn input(data: *void, to: *u8, want: i64) -> i64 {
     let r = data as *Reader
     let n = min_i64(want,r.left)
@@ -24,10 +24,18 @@ fn input(data: *void, to: *u8, want: i64) -> i64 {
     return n
 }
 fn send(data: *void, from: *const u8, len: i64) -> bool {
+    let r = data as *Reader
     var i = 0
     while i < len {
         let n = min_i64(CHUNK,len-i)
-        if @syscall(1,1,from+i,n) != n { return false }
+        if r.streaming {
+            // Gzip carries only the low 32 bits of its length. Tag data so
+            // that even a final one-byte packet is distinct from completion.
+            var packet: [32769]u8
+            packet[0] = '+'
+            mem_copy_bytes(&packet[1],from+i,n)
+            if @syscall(1,1,&packet,n+1) != n+1 { return false }
+        } else if @syscall(1,1,from+i,n) != n { return false }
         i += n
     }
     return true
@@ -43,9 +51,9 @@ fn serve() -> i64 {
     var r: Request
     while @syscall(0,1,&r,sizeof(Request)) == sizeof(Request) {
         if r.at < 0 || r.at > file.size || r.packed < 0 || r.packed > file.size-r.at || r.size < 0 { return 1 }
-        var src = Reader { at:(base as *const u8)+r.at,left:r.packed }
+        var src = Reader { at:(base as *const u8)+r.at,left:r.packed,streaming:r.streaming }
         var s = codec.Stream { data:&src as *void,read:input,write:send,input:r.packed,limit:r.size }
-        if !codec.inflate(&s) || s.written != r.size || s.consumed != r.packed { return 1 }
+        if !codec.inflate(&s) || (!r.streaming && s.written != r.size) || s.consumed != r.packed { return 1 }
         if @syscall(1,1,"!",1) != 1 { return 1 }
     }
     return 0
@@ -72,7 +80,7 @@ fn close(h: *Child) {
     *h = Child {}
 }
 struct Poll { fd: i32, events: i16, got: i16 }
-fn receive(h: *Child, out: *u8, p: *cat.Progress) -> i64 {
+fn packet(h: *Child, out: *u8, room: i64, p: *cat.Progress) -> i64 {
     var poll = Poll { fd:h.fd as i32,events:1 }
     var quiet = 0
     loop {
@@ -81,14 +89,18 @@ fn receive(h: *Child, out: *u8, p: *cat.Progress) -> i64 {
         if ok == -4 { continue }
         if ok == 0 && quiet < 300 { quiet += 1; continue }
         if ok <= 0 { return -cat.BROKEN }
-        let n = @syscall(45,h.fd,out,CHUNK,0x20,0,0)
+        let n = @syscall(45,h.fd,out,room,0x20,0,0)
         if n == -4 { continue }
-        if n <= 0 || n > CHUNK { return -cat.BROKEN }
+        if n <= 0 || n > room { return -cat.BROKEN }
         return n
     }
 }
-fn begin(h: *Child, archive: i64, n: *const cat.Node) -> bool {
+fn receive(h: *Child, out: *u8, p: *cat.Progress) -> i64 { return packet(h,out,CHUNK,p) }
+fn request(h: *Child, archive: i64, r: *const Request) -> bool {
     if h.process == null && !launch(h,archive) { return false }
+    return @syscall(44,h.fd,r,sizeof(Request),0x4000,0,0) == sizeof(Request)
+}
+fn begin(h: *Child, archive: i64, n: *const cat.Node) -> bool {
     let r = Request { at:n.data,packed:n.packed,size:n.size }
-    return @syscall(44,h.fd,&r,sizeof(Request),0x4000,0,0) == sizeof(Request)
+    return request(h,archive,&r)
 }

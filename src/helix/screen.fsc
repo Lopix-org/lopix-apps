@@ -17,6 +17,7 @@ import lopix.files.kinds as kinds
 import lopix.files.pictures as pictures
 import lopix.theme.metrics
 import lopix.ui.commands as strip
+import lopix.ui.collection
 import lopix.ui.layout
 import lopix.ui.long_rows
 import lopix.ui.menu as menus
@@ -29,7 +30,7 @@ fn welcome(w: *kit.Window, room: Box) {
     let line = kit.line(w)
     let size = 2*line-gap
     let title = "Open or create an archive"
-    let note = "Drop a ZIP to look inside or files to pack."
+    let note = "Drop an archive to open or files to pack."
     var r = room
     kit.pane(w)
     layouts.ground(w,room,layouts.Ground { tone:layouts.Tone.Deep })
@@ -127,7 +128,7 @@ fn ask(data: *void, row: i64, r: *LongRow) {
     words.size_cell(&a,n.size)
     r.cells[0] = &m.cells[0]
     var at = 1
-    if m.mode == Mode.Archive {
+    if packed_column(m) {
         var b = txt.Text { at:&m.cells[1],room:128 }
         words.size_cell(&b,n.packed)
         r.cells[1] = &m.cells[1]
@@ -146,10 +147,10 @@ fn files(m: *Model, w: *kit.Window, room: Box) {
     var sorted = m.rows.column-1
     var n = 4
     var empty = "This folder is empty"
-    if m.mode == Mode.Draft {
+    if !packed_column(m) {
         columns[2] = columns[3]; n = 3
         if sorted == 3 { sorted = 2 }
-        if m.book.count == 0 { empty = "Drop files here or add them with +" }
+        if m.mode == Mode.Draft && m.book.count == 0 { empty = "Drop files here or add them with +" }
     }
     if m.searching { empty = "No matching items" }
     if sorted >= 0 && sorted < n {
@@ -168,7 +169,11 @@ fn status(m: *Model, w: *kit.Window, room: *Box) {
     if picked > 0 { words.count(&s,picked); txt.add(&s," selected") }
     else { words.many(&s,m.rows.count,"item","items") }
     words.size(&size,m.book.size)
-    if m.mode == Mode.Archive { txt.add(&size,"   ·   "); words.size(&size,m.book.packed); txt.add(&size," packed") }
+    if packed_column(m) { txt.add(&size,"   ·   "); words.size(&size,m.book.packed); txt.add(&size," packed") }
+    else if m.mode == Mode.Archive {
+        txt.add(&size,"   ·   "); words.size(&size,m.book.original.size)
+        if m.book.format == cat.Format.Gzip { txt.add(&size," TAR.GZ") } else { txt.add(&size," TAR") }
+    }
     let ends = [kit.text(w,b[..size.len])]
     layouts.status(w,Id.Status,room,kit.text(w,a[..s.len]),ends[..])
 }
@@ -200,6 +205,7 @@ fn panel(m: *Model, w: *kit.Window) {
     let saving = m.panel == Panel.Create || m.panel == Panel.Extract
     var tall = line*3+gap*6
     if saving { tall += line+gap }
+    if m.panel == Panel.Create { tall += line+gap }
     if m.wrong != null { tall += line }
     let box = Box { x:(w.area.w-wide)/2,y:max_i64(0,(w.area.h-tall)/2),w:wide,h:tall }
     if !kit.question_panel(w,Id.Panel,box) { return }
@@ -231,6 +237,15 @@ fn panel(m: *Model, w: *kit.Window) {
         kit.field(w,Id.Location,line2,"Save in",&m.location)
         kit.button(w,Id.Browse,pick,browse,null)
     } else { kit.field(w,Id.Location,line2,"Path",&m.location) }
+    if m.panel == Panel.Create {
+        let _ = kit.cut_top(w,&room,gap)
+        var line3 = kit.cut_top(w,&room,line)
+        kit.label(w,Id.FormatLabel,kit.cut_start(w,&line3,76),"Format")
+        let formats = [CollectionItem { name:"ZIP",checked:m.format == cat.Format.Zip },
+            CollectionItem { name:"TAR",checked:m.format == cat.Format.Tar },
+            CollectionItem { name:"TAR.GZ",checked:m.format == cat.Format.Gzip }]
+        kit.dropdown(w,Id.Format,line3,"Format",formats[..])
+    }
     if m.wrong != null { kit.label(w,Id.Problem,kit.cut_top(w,&room,line),m.wrong) }
     let _ = kit.cut_top(w,&room,gap*2)
     var last = kit.cut_top(w,&room,line)

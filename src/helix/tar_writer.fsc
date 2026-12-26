@@ -1,0 +1,190 @@
+// A single block producer feeds both plain TAR and the kit's raw compressor.
+// PAX records carry names and sizes too long for the base ustar header.
+import std.math
+import std.mem
+import helix.catalog as cat
+import helix.pack as pack
+import helix.tar as tar
+import helix.tar_input as input
+import helix.zip as zip
+import shared.disk as disk
+import shared.text as txt
+import lopix.compression.stream as codec
+
+const OCTAL_MAX = 8589934591
+const ROOM = 6144
+struct Source {
+    c: *const cat.Catalog, next: i64, current: *const cat.Node,
+    fd: i64, offset: i64, pad: i64,
+    data: [6144]u8, at: i64, len: i64, ended: bool,
+    writer: pack.Writer, error: i64,
+}
+fn octal(b: *u8, digits: i64, n: i64) {
+    var value = n
+    for i in 0..digits rev { b[i] = ('0'+value%8) as u8; value /= 8 }
+    b[digits] = 0
+}
+fn header(b: *u8, name: []const u8, kind: u8, size: i64, changed: i64) {
+    mem_copy_bytes(b,name.ptr,name.len)
+    var mode = 0x180
+    if kind == '5' { mode = 0x1c0 }
+    octal(b+100,7,mode)
+    octal(b+108,7,0); octal(b+116,7,0)
+    octal(b+124,11,size); octal(b+136,11,changed)
+    b[156] = kind
+    mem_copy_bytes(b+257,"ustar",5)
+    b[263] = '0'; b[264] = '0'
+    octal(b+148,6,tar.checksum(b))
+    b[155] = ' '
+}
+fn digits(n: i64) -> i64 {
+    var k = 1
+    var v = n
+    while v >= 10 { v /= 10; k += 1 }
+    return k
+}
+fn line(len: i64) -> i64 {
+    // Both " path=" and " size=" take six bytes, plus the newline.
+    let rest = len+7
+    var n = rest+digits(rest)
+    if n < rest+digits(n) { n += 1 }
+    return n
+}
+fn extra(path: i64, size: i64) -> i64 {
+    var n = 0
+    if path > 100 { n += line(path) }
+    if size > OCTAL_MAX { n += line(digits(size)) }
+    return n
+}
+fn skip(len: i64) -> i64 { return (512-len%512)%512 }
+fn measure(c: *const cat.Catalog, p: *cat.Progress) -> i64 {
+    var total = 1024
+    for i in 0..c.count {
+        if cat.stopped(p) { return -cat.STOPPED }
+        let n = c.list[i]
+        var size = n.size
+        if n.folder { size = 0 }
+        let more = extra(str_len(n.path),size)
+        var overhead = 512+skip(size)
+        if more > 0 { overhead += 512+more+skip(more) }
+        if overhead > cat.MAX-total || size > cat.MAX-total-overhead { return -disk.TOO_LARGE }
+        total += overhead+size
+    }
+    return total
+}
+fn prepare(s: *Source) -> i64 {
+    if s.ended { return cat.TAR_BAD }
+    mem_set_bytes(&s.data,0,ROOM)
+    s.at = 0
+    if s.next == s.c.count { s.ended = true; s.len = 1024; return 0 }
+    let n = s.c.list[s.next]
+    s.next += 1
+    s.current = n
+    let name = n.path[..str_len(n.path)]
+    var size = n.size
+    var kind: u8 = '0'
+    if n.folder { size = 0; kind = '5' }
+    let stamp = min_i64(OCTAL_MAX,max_i64(0,n.changed/1000000000))
+    var len = extra(name.len,size)
+    var start = 0
+    var path = name
+    if len > 0 {
+        start = 512+len+skip(len)
+        if start+512 > ROOM { return disk.NAME_TOO_LONG }
+        header(&s.data,"PaxHeader"[..],'x',len,stamp)
+        var text = txt.Text { at:&s.data[512],room:ROOM-512 }
+        if name.len > 100 {
+            txt.add_number(&text,line(name.len)); txt.add(&text," path=")
+            txt.add_bytes(&text,name); txt.add(&text,"\n")
+            path = "PaxMember"[..]
+        }
+        if size > OCTAL_MAX {
+            txt.add_number(&text,line(digits(size))); txt.add(&text," size=")
+            txt.add_number(&text,size); txt.add(&text,"\n")
+            size = 0
+        }
+        if text.cut || text.len != len { return disk.NAME_TOO_LONG }
+    }
+    header(&s.data[start],path,kind,size,stamp)
+    s.len = start+512
+    if n.folder { return 0 }
+    s.fd = cat.open_source(n.source,false)
+    if s.fd < 0 { return -s.fd }
+    if !cat.unchanged(s.fd,&n.original,n.source) { return disk.CHANGED }
+    s.offset = 0
+    s.pad = skip(n.size)
+    return 0
+}
+fn read(data: *void, out: *u8, room: i64) -> i64 {
+    let s = data as *Source
+    let p = s.writer.progress
+    loop {
+        if cat.stopped(p) { s.error = cat.STOPPED; return 0 }
+        if s.at < s.len {
+            let n = min_i64(room,s.len-s.at)
+            mem_copy_bytes(out,&s.data[s.at],n)
+            s.at += n
+            return n
+        }
+        if s.fd >= 0 {
+            let file = s.current
+            let n = min_i64(room,file.size-s.offset)
+            if n > 0 {
+                if !zip.read(s.fd,s.offset,out,n) { s.error = disk.CHANGED; return 0 }
+                s.offset += n
+                cat.advance(p,n)
+                return n
+            }
+            if !cat.unchanged(s.fd,&file.original,file.source) { s.error = disk.CHANGED; return 0 }
+            disk.shut(s.fd); s.fd = -1
+        }
+        if s.pad > 0 {
+            let n = min_i64(s.pad,room)
+            mem_set_bytes(out,0,n); s.pad -= n
+            return n
+        }
+        s.error = prepare(s)
+        if s.error != 0 { return 0 }
+    }
+}
+fn write(data: *void, from: *const u8, len: i64) -> bool {
+    let s = data as *Source
+    return pack.output(&s.writer as *void,from,len)
+}
+fn plain(s: *Source, size: i64) -> i64 {
+    let block = heap_alloc(65536)
+    if block == null { return disk.NO_MEMORY }
+    defer heap_free(block)
+    while s.writer.at < size {
+        let n = read(s as *void,block,min_i64(65536,size-s.writer.at))
+        if n <= 0 { return s.error }
+        if !pack.put(&s.writer,block,n) { return s.writer.error }
+    }
+    return 0
+}
+fn archive(fd: i64, c: *const cat.Catalog, gzip: bool, p: *cat.Progress) -> i64 {
+    @atomic_store(&p.total,c.size,relaxed)
+    let size = measure(c,p)
+    if size < 0 { return -size }
+    var s = Source { c:c,fd:-1,writer:pack.Writer { fd:fd,progress:p } }
+    defer { if s.fd >= 0 { disk.shut(s.fd) } }
+    if !gzip {
+        let free = disk.free_bytes(fd)
+        if free >= 0 && free < size { return disk.FULL }
+        return plain(&s,size)
+    }
+    if size > input.GZIP_LIMIT { return disk.TOO_LARGE }
+    let head: [10]u8 = [31,139,8,0,0,0,0,0,0,3]
+    if !pack.put(&s.writer,&head,10) { return s.writer.error }
+    var stream = codec.Stream { data:&s as *void,read:read,write:write,input:size,limit:cat.MAX-18 }
+    if !codec.deflate(&stream) || stream.consumed != size {
+        if s.error != 0 { return s.error }
+        if s.writer.error != 0 { return s.writer.error }
+        return disk.NO_MEMORY
+    }
+    var tail: [8]u8
+    pack.word(&tail,stream.crc as i64)
+    pack.word(&tail[4],size&0xffffffff)
+    let _ = pack.put(&s.writer,&tail,8)
+    return s.writer.error
+}

@@ -10,20 +10,30 @@ import helix.catalog as cat
 import helix.zip as zip
 import helix.pack as pack
 import helix.inflate as helper
+import helix.tar_input as input
+import helix.format as fmt
+import helix.tar_writer as tar
 
-fn unpack(source: i64, fd: i64, n: *const cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress) -> i64 {
+fn unpack(source: i64, fd: i64, n: *const cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress, r: *input.Reader) -> i64 {
+    if r != null {
+        let skipped = input.take(r,null,n.data-r.at)
+        if skipped != 0 { return skipped }
+    }
     if n.method == 8 && !helper.begin(h,source,n) { return cat.BROKEN }
     var done = 0
     var crc: u32
     while done < n.size {
         if cat.stopped(p) { return cat.STOPPED }
         var count = min_i64(helper.CHUNK,n.size-done)
-        if n.method == 8 {
+        if r != null {
+            let bad = input.take(r,b,count)
+            if bad != 0 { return bad }
+        } else if n.method == 8 {
             count = helper.receive(h,b,p)
             if count < 0 { return -count }
             if count > n.size-done { return cat.BROKEN }
         } else if !zip.read(source,n.data+done,b,count) { return cat.BROKEN }
-        crc = codec.crc32(crc,b,count)
+        if r == null { crc = codec.crc32(crc,b,count) }
         let err = pack.write(fd,b,count,done)
         if err != 0 { return err }
         done += count
@@ -34,7 +44,7 @@ fn unpack(source: i64, fd: i64, n: *const cat.Node, h: *helper.Child, b: *u8, p:
         if final < 0 { return -final }
         if final != 1 || b[0] != '!' { return cat.BROKEN }
     }
-    if crc != n.crc { return cat.BROKEN }
+    if r == null && crc != n.crc { return cat.BROKEN }
     return 0
 }
 // openat2: all ancestors beneath the staging root, no links or mount points.
@@ -43,7 +53,7 @@ fn inside(root: i64, n: *const cat.Node) -> i64 {
     let how: [3]u64 = [0x90000,0,0x0d]
     return @syscall(437,root,n.parent.path,&how,24)
 }
-fn one(root: i64, source: i64, n: *cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress) -> i64 {
+fn one(root: i64, source: i64, n: *cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress, r: *input.Reader) -> i64 {
     if !cat.plain(n.name[..str_len(n.name)]) { return cat.UNSAFE }
     let dir = inside(root,n)
     if dir < 0 { return -dir }
@@ -53,7 +63,7 @@ fn one(root: i64, source: i64, n: *cat.Node, h: *helper.Child, b: *u8, p: *cat.P
             // Some writers encode even the empty stream on a directory.
             var empty = *n
             empty.packed = n.folder_bytes; empty.size = 0
-            let bad = unpack(source,-1,&empty,h,b,p)
+            let bad = unpack(source,-1,&empty,h,b,p,null)
             if bad != 0 { return bad }
         }
         let made = disk.new_folder(dir,n.name,0x1c0)
@@ -65,7 +75,7 @@ fn one(root: i64, source: i64, n: *cat.Node, h: *helper.Child, b: *u8, p: *cat.P
     if fd < 0 { return -fd }
     n.made = true
     defer disk.shut(fd)
-    let bad = unpack(source,fd,n,h,b,p)
+    let bad = unpack(source,fd,n,h,b,p,r)
     if bad != 0 { return bad }
     if n.changed > 0 { disk.set_times(fd,null,n.changed,n.changed) }
     return -disk.settle_file(fd)
@@ -100,14 +110,26 @@ fn extract(c: *cat.Catalog, root: i64, length: i64, p: *cat.Progress) -> i64 {
     defer heap_free(b)
     var child: helper.Child
     defer helper.close(&child)
+    var tar_stream: input.Reader
+    defer input.close(&tar_stream)
+    var r: *input.Reader
+    if c.format != cat.Format.Zip {
+        r = &tar_stream
+        let bad = input.begin(r,source,c.original.size,c.format == cat.Format.Gzip,c.stream_size,p)
+        if bad != 0 { return bad }
+    }
     for i in 0..c.count {
         if cat.stopped(p) { return cat.STOPPED }
         let n = c.list[i]
         if n.include {
             if length+1+str_len(n.path) >= names.PATH_MAX { return disk.NAME_TOO_LONG }
-            let bad = one(root,source,n,&child,b,p)
+            let bad = one(root,source,n,&child,b,p,r)
             if bad != 0 { return bad }
         }
+    }
+    if r != null {
+        let bad = input.finish(r,c.stream_size)
+        if bad != 0 { return bad }
     }
     // The timestamps of folders are final only after the last child.
     for i in 0..c.count rev {
@@ -141,7 +163,7 @@ fn suggestion(dir: i64, leaf: []const u8, folder: bool, next: *u8, p: *cat.Progr
     var number = 2
     loop {
         if cat.stopped(p) { return cat.STOPPED }
-        names.numbered(leaf,number,folder,next)
+        fmt.numbered(leaf,number,folder,next)
         let seen = disk.look(dir,next,false,&info)
         if seen == -disk.NOT_THERE { return disk.THERE }
         if seen < 0 { return -seen }
@@ -165,7 +187,10 @@ fn save(c: *cat.Catalog, dest: *const u8, folder: bool, next: *u8, p: *cat.Progr
     if fd < 0 { return -fd }
     defer disk.shut(fd)
     var bad = 0
-    if folder { bad = extract(c,fd,str_len(dest),p) } else { bad = pack.archive(fd,c,p) }
+    let kind = fmt.choose(leaf[..str_len(&leaf)])
+    if folder { bad = extract(c,fd,str_len(dest),p) }
+    else if kind == cat.Format.Zip { bad = pack.archive(fd,c,p) }
+    else { bad = tar.archive(fd,c,kind == cat.Format.Gzip,p) }
     return publish(c,dir,&tmp,fd,&leaf,folder,next,p,bad)
 }
 fn publish(c: *cat.Catalog, dir: i64, tmp: *const u8, fd: i64, leaf: *const u8, folder: bool,

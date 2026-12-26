@@ -1,0 +1,44 @@
+// Extensions choose a default for saving and dropping. Opening an archive
+// examines its contents instead, including files whose names have changed.
+import std.mem
+import helix.catalog as cat
+import shared.names as names
+
+fn ends(name: []const u8, text: *const u8) -> bool {
+    let n = str_len(text)
+    if name.len < n { return false }
+    for i in 0..n {
+        var ch = name[name.len-n+i]
+        if ch >= 'A' && ch <= 'Z' { ch += 32 }
+        if ch != text[i] { return false }
+    }
+    return true
+}
+fn ending(name: []const u8) -> i64 {
+    if ends(name,".tar.gz") { return 7 }
+    if ends(name,".tar") || ends(name,".tgz") || ends(name,".zip") { return 4 }
+    return 0
+}
+fn suffix(kind: cat.Format) -> *const u8 {
+    if kind == cat.Format.Tar { return ".tar" }
+    if kind == cat.Format.Gzip { return ".tar.gz" }
+    return ".zip"
+}
+fn choose(name: []const u8) -> cat.Format {
+    if ends(name,".tar.gz") || ends(name,".tgz") { return cat.Format.Gzip }
+    if ends(name,".tar") { return cat.Format.Tar }
+    return cat.Format.Zip
+}
+// Explorer preserves a compound .tar.gz extension. Handle mixed case too,
+// so the numbered destination cannot switch formats on a conflict retry.
+fn numbered(name: []const u8, number: i64, folder: bool, out: *u8) {
+    if folder || !ends(name,".tar.gz") || name.len <= 7 || name.len > 255 {
+        names.numbered(name,number,folder,out)
+        return
+    }
+    var lower: [256]u8
+    mem_copy_bytes(&lower,name.ptr,name.len-7)
+    mem_copy_bytes(&lower[name.len-7],".tar.gz",7)
+    names.numbered(lower[..name.len],number,false,out)
+    mem_copy_bytes(out+str_len(out)-7,name.ptr+name.len-7,7)
+}

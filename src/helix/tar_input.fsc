@@ -1,0 +1,142 @@
+// A forward-only TAR stream. Plain TAR skips file data with a positional
+// read. Gzip follows the same offsets through one restricted DEFLATE child.
+// No decompressed temporary archive or member names from gzip are used.
+import std.math
+import std.mem
+import helix.catalog as cat
+import helix.inflate as helper
+import helix.zip as zip
+import lopix.compression.stream as codec
+import shared.disk as disk
+
+const GZIP_LIMIT = 64*1024*1024*1024
+const HEADER_LIMIT = 1024*1024
+struct Reader {
+    fd: i64, length: i64, at: i64, progress: *cat.Progress,
+    gzip: bool, child: helper.Child, block: *u8, start: i64, available: i64,
+    crc: u32, expected: u32, low: i64, end: bool,
+}
+fn close(r: *Reader) {
+    helper.close(&r.child)
+    if r.block != null { heap_free(r.block) }
+    *r = Reader {}
+}
+fn gzip_header(fd: i64, length: i64) -> i64 {
+    if length < 20 { return -cat.GZIP_BAD }
+    let room = min_i64(HEADER_LIMIT,length-8)
+    if room < 12 || room > HEADER_LIMIT { return -cat.GZIP_BAD }
+    let b = heap_alloc(room)
+    if b == null { return -disk.NO_MEMORY }
+    defer heap_free(b)
+    if !zip.read(fd,0,b,room) || zip.short(b) != 0x8b1f || b[2] != 8 || (b[3]&0xe0) != 0 { return -cat.GZIP_BAD }
+    let flags = b[3]
+    var at = 10
+    if (flags&4) != 0 {
+        at += 2+zip.short(b+at)
+        if at > room { return -cat.GZIP_BAD }
+    }
+    for bit in [8,16] {
+        if (flags as i64&bit) == 0 { continue }
+        while at < room && b[at] != 0 { at += 1 }
+        if at == room { return -cat.GZIP_BAD }
+        at += 1
+    }
+    if (flags&2) != 0 {
+        if room-at < 2 || (codec.crc32(0,b,at) as i64&65535) != zip.short(b+at) { return -cat.GZIP_BAD }
+        at += 2
+    }
+    if at >= length-8 { return -cat.GZIP_BAD }
+    return at
+}
+fn begin(r: *Reader, fd: i64, size: i64, gzip: bool, limit: i64, p: *cat.Progress) -> i64 {
+    *r = Reader { fd:fd,length:size,gzip:gzip,progress:p }
+    if !gzip { return 0 }
+    let at = gzip_header(fd,size)
+    if at < 0 { return -at }
+    var trailer: [8]u8
+    if !zip.read(fd,size-8,&trailer,8) { return cat.GZIP_BAD }
+    r.expected = zip.word(&trailer) as u32
+    r.low = zip.word(&trailer[4])
+    r.length = min_i64(limit,GZIP_LIMIT)
+    r.block = heap_alloc(helper.CHUNK+1)
+    if r.block == null { return disk.NO_MEMORY }
+    let request = helper.Request { at:at,packed:size-at-8,size:r.length,streaming:true }
+    if !helper.request(&r.child,fd,&request) { return cat.GZIP_BAD }
+    return 0
+}
+fn more(r: *Reader) -> i64 {
+    if r.end { return 0 }
+    let n = helper.packet(&r.child,r.block,helper.CHUNK+1,r.progress)
+    if n == -cat.STOPPED { return cat.STOPPED }
+    if n == 1 && r.block[0] == '!' {
+        if r.crc != r.expected || (r.at&0xffffffff) != r.low { return cat.GZIP_BAD }
+        r.end = true
+        return 0
+    }
+    if n < 2 || r.block[0] != '+' || n-1 > r.length-r.at { return cat.GZIP_BAD }
+    r.start = 1
+    r.available = n-1
+    r.crc = codec.crc32(r.crc,r.block+1,n-1)
+    return 0
+}
+// A null destination skips bytes. No operation can consume a partial record.
+fn take(r: *Reader, out: *u8, length: i64) -> i64 {
+    if length < 0 || length > r.length-r.at { return cat.TAR_BAD }
+    if cat.stopped(r.progress) { return cat.STOPPED }
+    if !r.gzip {
+        if out != null && !zip.read(r.fd,r.at,out,length) { return cat.TAR_BAD }
+        r.at += length
+        return 0
+    }
+    var done = 0
+    while done < length {
+        if r.available == 0 {
+            let bad = more(r)
+            if bad != 0 { return bad }
+            if r.end { return cat.TAR_BAD }
+        }
+        let n = min_i64(r.available,length-done)
+        if out != null { mem_copy_bytes(out+done,r.block+r.start,n) }
+        r.start += n
+        r.available -= n
+        r.at += n
+        done += n
+    }
+    return 0
+}
+fn zeros(b: *const u8, size: i64) -> bool {
+    for i in 0..size { if b[i] != 0 { return false } }
+    return true
+}
+// After both zero records only a final block of zero padding is legal.
+fn padding(r: *Reader) -> i64 {
+    let start = r.at
+    var b: [8192]u8
+    loop {
+        if cat.stopped(r.progress) { return cat.STOPPED }
+        if r.at-start > 16*1024*1024 { return cat.TAR_BAD }
+        var n = min_i64(8192,r.length-r.at)
+        if r.gzip {
+            if r.available == 0 {
+                let bad = more(r)
+                if bad != 0 { return bad }
+                if r.end { break }
+            }
+            n = min_i64(8192,r.available)
+        } else if n == 0 { break }
+        let bad = take(r,&b,n)
+        if bad != 0 { return bad }
+        if !zeros(&b,n) { return cat.TAR_BAD }
+    }
+    if r.at%512 != 0 { return cat.TAR_BAD }
+    return 0
+}
+fn finish(r: *Reader, total: i64) -> i64 {
+    let bad = take(r,null,total-r.at)
+    if bad != 0 { return bad }
+    if !r.gzip { return 0 }
+    let tail = more(r)
+    if tail != 0 { return tail }
+    if !r.end { return cat.GZIP_BAD }
+    return 0
+}

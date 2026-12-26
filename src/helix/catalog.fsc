@@ -1,4 +1,4 @@
-// A ZIP directory or a list of inputs. Nodes never move, parents precede children.
+// An archive directory or a list of inputs. Nodes never move, parents precede children.
 // Names are bytes throughout. Only labels go through names.shown.
 import std.mem
 import std.math
@@ -17,6 +17,9 @@ const STOPPED = 2006
 const NOT_ZIP = 2007
 const CLEANUP = 2008
 const OVER = 2009
+const TAR_BAD = 2010
+const GZIP_BAD = 2011
+const TAR_KIND = 2012
 const BROKEN = disk.DAMAGED
 const MAX = 9223372036854775807
 
@@ -27,7 +30,10 @@ fn reason(code: i64) -> *const u8 {
         ENCRYPTED => { return "Helix can’t open encrypted archives yet" }
         SPLIT => { return "This ZIP is split across several files" }
         METHOD => { return "This ZIP uses an unsupported compression method" }
-        NOT_ZIP => { return "This isn’t a complete ZIP archive" }
+        NOT_ZIP => { return "Choose a ZIP, TAR or TAR.GZ archive" }
+        TAR_BAD => { return "This TAR archive is damaged or incomplete" }
+        GZIP_BAD => { return "This gzip stream is incomplete or its checksum is wrong" }
+        TAR_KIND => { return "This TAR contains an unsupported record" }
         BROKEN => { return "This ZIP is damaged or incomplete" }
         STOPPED => { return "Stopped. No files were saved" }
         CLEANUP => { return "Couldn’t remove all the temporary files" }
@@ -54,7 +60,9 @@ struct Node {
     // Selection belongs to the user. Include is computed once per extract job.
     selected: bool, include: bool, made: bool,
 }
+enum Format { Zip, Tar, Gzip }
 struct Catalog {
+    format: Format, stream_size: i64,
     memory: Bag, list: **Node, slots: **Node, room: i64, count: i64,
     cost: i64, size: i64, packed: i64, archive: names.Path, original: disk.Info,
 }

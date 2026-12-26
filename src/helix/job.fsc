@@ -8,7 +8,7 @@ import shared.names as names
 import helix.catalog as cat
 import helix.draft as draft
 import helix.output as output
-import helix.zip as zip
+import helix.tar as tar
 
 enum Kind { Idle, Open, Scan, Create, Extract }
 struct Job {
@@ -18,7 +18,7 @@ struct Job {
 }
 fn work(j: *Job) {
     match j.kind {
-        Kind.Open => { j.error = zip.load(&j.fresh,&j.path.text,&j.progress) }
+        Kind.Open => { j.error = tar.load(&j.fresh,&j.path.text,&j.progress) }
         Kind.Scan => { j.error = draft.scan(&j.fresh,&j.inputs,&j.progress) }
         Kind.Create,Kind.Extract => {
             j.error = output.save(j.book,&j.path.text,j.kind == Kind.Extract,&j.next,&j.progress)

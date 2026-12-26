@@ -8,6 +8,7 @@ import shared.text as txt
 import shared.words as words
 import helix.about as about
 import helix.catalog as cat
+import helix.format as fmt
 import helix.job as job
 import helix.rows as rows
 import helix.screen as screen
@@ -20,14 +21,14 @@ import lopix.ui.long_rows
 enum Id {
     Files = 1, Prompt, Open, New, More, Path, Up, Search, Query, Create, Extract, Add, AddFolder, Remove, Status,
     News, Dismiss, Show, Progress, Stop, Exit, Leaving, Panel, Heading, Info, Location, Browse, Name, Commit, Cancel,
-    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel,
+    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel,
 }
 enum Mode { Empty, Archive, Draft }
 enum Panel { Open, Add, Create, Extract }
 struct Model {
     mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
-    searching: bool, query: fields.FieldState, error: i64,
+    searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
     prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
     saved: names.Path, suggested: names.Path, done: *const u8,
     cells: [3][128]u8, shown: [1024]u8, icon_size: i64,
@@ -134,10 +135,7 @@ fn add(m: *Model, w: *kit.Window, files: []const *const u8, append: bool, remove
     if !ok { job.clear(&m.task); m.error = disk.NO_MEMORY; return }
     launch(m,w,job.Kind.Scan)
 }
-fn zip_name(file: []const u8) -> bool {
-    let at = file.len-4
-    return at >= 0 && file[at] == '.' && rows.lower(file[at+1]) == 'z' && rows.lower(file[at+2]) == 'i' && rows.lower(file[at+3]) == 'p'
-}
+fn packed_column(m: *const Model) -> bool { return m.mode == Mode.Archive && m.book.format == cat.Format.Zip }
 fn tick(m: *Model, w: *kit.Window) {
     let j = &m.task
     if j.kind == job.Kind.Idle { return }
@@ -204,12 +202,13 @@ fn destination(m: *Model, w: *kit.Window) {
             if !first.folder { len = names.ending(name[..len]) }
             txt.add_bytes(&s,name[..len])
         }
-        txt.add(&s,".zip")
+        txt.add(&s,fmt.suffix(m.format))
     } else if m.mode == Mode.Archive {
         m.panel = Panel.Extract
         if !names.split(m.book.archive.text[..m.book.archive.len],&folder,&name) { m.error = disk.BAD_NAME; return }
         let len = str_len(&name)
-        if len > 4 && zip_name(name[..len]) { txt.add_bytes(&s,name[..len-4]) }
+        let n = fmt.ending(name[..len])
+        if n > 0 && len > n { txt.add_bytes(&s,name[..len-n]) }
         else { txt.add(&s,&name); txt.add(&s," files") }
     } else { return }
     var visible: [820]u8
@@ -239,6 +238,20 @@ fn typed(s: *const fields.FieldState) -> []const u8 {
     let line = &s.edit.line.text
     return line.bytes[..line.len]
 }
+fn change_format(m: *Model, value: i64) {
+    if value < 0 || value > 2 || m.panel != Panel.Create { return }
+    let options = [cat.Format.Zip,cat.Format.Tar,cat.Format.Gzip]
+    let next = options[value]
+    let leaf = typed(&m.leaf)
+    var name: [1024]u8
+    var t = txt.Text { at:&name,room:1024 }
+    txt.add_bytes(&t,leaf[..leaf.len-fmt.ending(leaf)])
+    txt.add(&t,fmt.suffix(next))
+    if t.cut { m.wrong = "The name is too long"; return }
+    m.format = next
+    layouts.put_text(&m.leaf,&name)
+    m.wrong = null
+}
 fn commit(m: *Model, w: *kit.Window) {
     if m.task.kind != job.Kind.Idle { return }
     let where = typed(&m.location)
@@ -250,9 +263,10 @@ fn commit(m: *Model, w: *kit.Window) {
         let leaf = typed(&m.leaf)
         if !names.good_name(leaf) { m.wrong = "Enter a single name without a slash"; return }
         names.path_down(&path,leaf)
-        if m.panel == Panel.Create && !zip_name(leaf) {
-            if leaf.len > 251 { m.wrong = "The name is too long"; return }
-            names.path_put(&path,".zip"[..])
+        if m.panel == Panel.Create && fmt.ending(leaf) == 0 {
+            let suffix = fmt.suffix(m.format)
+            if leaf.len+str_len(suffix) > 255 { m.wrong = "The name is too long"; return }
+            names.path_put(&path,suffix[..str_len(suffix)])
         }
     }
     if path.cut { m.wrong = "The path is too long"; return }
@@ -329,7 +343,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
     match a.id {
         Id.Open,Id.Add,Id.AddFolder,Id.Browse => { pick(m,w,a.id) }
         Id.New => {
-            m.mode = Mode.Draft; m.done = null; m.error = 0
+            m.mode = Mode.Draft; m.done = null; m.error = 0; m.format = cat.Format.Zip
             cat.close(&m.book); retitle(m,w); enter(m,w,null)
             pick(m,w,Id.Add)
         }
@@ -378,7 +392,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Drop => {
             if m.task.kind != job.Kind.Idle || a.files.len == 0 { kit.refuse_drop(w); return }
             let first = a.files[0]
-            if m.mode != Mode.Draft && a.files.len == 1 && zip_name(first[..str_len(first)]) { open(m,w,first) }
+            if m.mode != Mode.Draft && a.files.len == 1 && fmt.ending(first[..str_len(first)]) > 0 { open(m,w,first) }
             else { add(m,w,a.files,true,false) }
         }
         kit.ActionKind.Press => { press(m,w,a) }
@@ -389,13 +403,18 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         }
         kit.ActionKind.Change => {
             if a.id == Id.Name || a.id == Id.Location { m.wrong = null }
+            if a.id == Id.Format { change_format(m,a.value) }
+            if a.id == Id.Name && m.panel == Panel.Create {
+                let leaf = typed(&m.leaf)
+                if fmt.ending(leaf) != 0 { m.format = fmt.choose(leaf) }
+            }
             if a.id == Id.Query { list(m,false) }
         }
         kit.ActionKind.Escape => { if m.searching { search(m,w) } }
         kit.ActionKind.Sort => {
             if m.task.kind != job.Kind.Idle { return }
             m.rows.column = a.row
-            if m.mode == Mode.Draft && a.row == 3 { m.rows.column = 4 }
+            if !packed_column(m) && a.row == 3 { m.rows.column = 4 }
             m.rows.descending = a.value == 1
             list(m,true)
         }

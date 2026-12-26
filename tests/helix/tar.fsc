@@ -1,0 +1,206 @@
+// Ustar, long paths, gzip framing and isolated expansion, in the test sandbox.
+import std.mem
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import helix.catalog as cat
+import helix.format as fmt
+import helix.draft as draft
+import helix.tar as tar
+import helix.output as output
+import helix.inflate as helper
+import explorer.world as world
+import help.check as t
+import lopix.compression.stream as codec
+
+const FILE = "/tmp/source"
+const LONG = "/tmp/source/this file has a particularly long name and will take more than one hundred bytes to describe in the archive.txt"
+const NOTE = "Take the train at eight."
+fn save(c: *cat.Catalog, path: *const u8, folder: bool) -> i64 {
+    var next: [256]u8
+    var p: cat.Progress
+    return output.save(c,path,folder,&next,&p)
+}
+fn open(c: *cat.Catalog, path: *const u8) -> i64 {
+    var p: cat.Progress
+    return tar.load(c,path,&p)
+}
+fn roundtrip(path: *const u8, dest: *const u8, kind: cat.Format) {
+    var b: Bag
+    defer bag_close(&b)
+    t.check(bag_add(&b,FILE[..]),"add folder")
+    var c: cat.Catalog
+    var p: cat.Progress
+    t.check(draft.scan(&c,&b,&p) == 0 && c.count == 5,"scan")
+    t.check(save(&c,path,false) == 0,"create")
+    cat.close(&c)
+    let bad = open(&c,path)
+    defer cat.close(&c)
+    t.check(bad == 0 && c.count == 5 && c.format == kind,"catalog")
+    if bad != 0 || c.count != 5 { return }
+    if kind == cat.Format.Gzip { t.check(c.original.size < c.size/5,"tar stream compressed") }
+    t.check(save(&c,dest,true) == 0,"extract")
+    var file: names.Path
+    names.path_set(&file,dest[..str_len(dest)])
+    names.path_down(&file,LONG[5..str_len(LONG)])
+    t.check(world.has(&file.text,NOTE),"PAX long path")
+    names.path_set(&file,dest[..str_len(dest)])
+    names.path_down(&file,"source/data"[..])
+    let data = t.whole_file(&file.text)
+    if data.ptr != null {
+        var good = data.len == 400913
+        for i in 0..data.len { if data[i] != (i%67) as u8 { good = false; break } }
+        t.check(good,"multi-block contents")
+        heap_free(data.ptr)
+    } else { t.check(false,"missing data") }
+    if kind == cat.Format.Gzip {
+        for i in 0..c.count {
+            let n = c.list[i]
+            n.selected = str_len(n.name) > 100
+        }
+        t.check(save(&c,"/tmp/selected",true) == 0,"selected file from gzip")
+        names.path_set(&file,"/tmp/selected"[..])
+        names.path_down(&file,LONG[5..str_len(LONG)])
+        t.check(world.has(&file.text,NOTE) && !world.there("/tmp/selected/source/data"),"selected contents only")
+        t.check(save(&c,"/tmp/selected",true) == disk.THERE,"existing directory kept")
+        world.file(path,"changed")
+        t.check(save(&c,"/tmp/out/change",true) == disk.CHANGED && world.tree("/tmp/out") == 0,"changed source is not extracted")
+    }
+}
+// Handwritten ustar fields and a single stored DEFLATE block. Neither
+// fixture calls the archive writers, even for checksums of TAR records.
+fn stamp(b: *u8) {
+    mem_set_bytes(b+148,32,8)
+    var sum = 0
+    for i in 0..512 { sum += b[i] as i64 }
+    for i in 148..154 rev { b[i] = ('0'+sum%8) as u8; sum /= 8 }
+    b[154] = 0
+}
+fn block(b: *u8, name: *const u8, kind: u8, length: *const u8) {
+    mem_set_bytes(b,0,512)
+    mem_copy_bytes(b,name,str_len(name))
+    mem_copy_bytes(b+100,"0000644",7)
+    mem_copy_bytes(b+108,"0000000",7)
+    mem_copy_bytes(b+116,"0000000",7)
+    mem_copy_bytes(b+124,length,11)
+    mem_copy_bytes(b+136,"15000000000",11)
+    b[156] = kind
+    mem_copy_bytes(b+257,"ustar",5)
+    mem_copy_bytes(b+263,"00",2)
+    stamp(b)
+}
+fn broken(raw: []const u8, code: i64, test: *const u8) {
+    world.bytes("/tmp/broken.tar",raw)
+    var c: cat.Catalog
+    t.check(open(&c,"/tmp/broken.tar") == code,test)
+    cat.close(&c)
+}
+fn gzip(raw: []const u8) {
+    var packet: [2120]u8
+    // Optional extra, original filename, comment and header checksum. The
+    // filename field must never become a destination or a tree member.
+    packet[0] = 31; packet[1] = 139; packet[2] = 8; packet[3] = 30
+    packet[10] = 2; packet[12] = 9; packet[13] = 8
+    mem_copy_bytes(&packet[14],"../../other",11)
+    mem_copy_bytes(&packet[26],"hello",5)
+    let crc = codec.crc32(0,&packet,32)
+    packet[32] = crc as u8; packet[33] = (crc>>8) as u8
+    packet[34] = 1; packet[36] = 8; packet[37] = 255; packet[38] = 247
+    mem_copy_bytes(&packet[39],raw.ptr,2048)
+    let check = codec.crc32(0,raw.ptr,2048)
+    for i in 0..4 { packet[2087+i] = (check>>(i*8)) as u8 }
+    packet[2092] = 8
+    let all = packet[..2095]
+    world.bytes("/tmp/read.tgz",all)
+    var c: cat.Catalog
+    let result = open(&c,"/tmp/read.tgz")
+    t.check(result == 0 && c.format == cat.Format.Gzip && c.count == 2,"gzip optional fields")
+    if result == 0 {
+        t.check(save(&c,"/tmp/wrapped",true) == 0 && world.has("/tmp/wrapped/Docs/hello","hello"),"independent gzip member")
+    }
+    cat.close(&c)
+    packet[2092] = 9
+    broken(all,cat.GZIP_BAD,"wrong uncompressed byte count")
+    packet[2092] = 8; packet[2087] ^= 1
+    broken(all,cat.GZIP_BAD,"corrupt gzip payload CRC")
+    packet[2087] ^= 1; packet[32] ^= 1
+    broken(all,cat.GZIP_BAD,"corrupt header CRC")
+    packet[32] ^= 1; packet[34] = 7
+    broken(all,cat.GZIP_BAD,"invalid raw DEFLATE")
+    packet[34] = 1; packet[3] = 128
+    broken(all,cat.GZIP_BAD,"reserved gzip flag")
+    packet[3] = 30; packet[11] = 255
+    broken(all,cat.GZIP_BAD,"oversized gzip extra field")
+    broken(all[..17],cat.GZIP_BAD,"truncated gzip")
+}
+fn fixtures() {
+    var raw: [3072]u8
+    block(&raw,"hello",'0',"00000000005")
+    mem_copy_bytes(&raw[345],"./Docs",6); stamp(&raw)
+    mem_copy_bytes(&raw[512],"hello",5)
+    let two = raw[..2048]
+    world.bytes("/tmp/prefix",two)
+    var c: cat.Catalog
+    let result = open(&c,"/tmp/prefix")
+    t.check(result == 0 && c.format == cat.Format.Tar && c.count == 2,"ustar prefix and leading dot")
+    if result == 0 {
+        t.check(save(&c,"/tmp/prefix-out",true) == 0 && world.has("/tmp/prefix-out/Docs/hello","hello"),"prefix extraction")
+    }
+    cat.close(&c)
+    gzip(two)
+    raw[0] = 'a'
+    broken(two,cat.TAR_BAD,"header checksum")
+    raw[0] = 'h'
+    broken(raw[..1536],cat.TAR_BAD,"missing second zero record")
+    broken(raw[..514],cat.TAR_BAD,"short file data")
+    raw[2048] = 1
+    broken(raw[..],cat.TAR_BAD,"nonzero trailing record")
+    raw[2048] = 0
+    block(&raw[1024],"Docs/hello",'0',"00000000000")
+    broken(raw[..],cat.DUPLICATE,"duplicate member")
+    mem_set_bytes(&raw[1024],0,512)
+    for path in ["../outside","/absolute","a//b","a\\b","./../escape","D:/drive"] {
+        block(&raw,path,'0',"00000000000")
+        broken(two,cat.UNSAFE,"unsafe TAR member")
+    }
+    for k in ['1','2','3','4','6'] {
+        block(&raw,"bad",k as u8,"00000000000")
+        broken(two,disk.SPECIAL,"link, device or pipe")
+    }
+    block(&raw,"bad",'0',"77777777777")
+    broken(two,cat.TAR_BAD,"declared bytes exceed file")
+    block(&raw,"bad",'0',"00000000008")
+    broken(two,cat.TAR_BAD,"non-octal digit")
+    block(&raw,"extended",'x',"00000000015")
+    mem_copy_bytes(&raw[512],"13 path=../x\n",13)
+    block(&raw[1024],"ordinary",'0',"00000000000")
+    broken(raw[..],cat.UNSAFE,"PAX path also validated")
+    raw[512] = '9'
+    broken(raw[..],cat.TAR_BAD,"PAX record exceeds extension")
+    block(&raw,"././@LongLink",'L',"00000000006")
+    mem_copy_bytes(&raw[512],"named",5); raw[517] = 0
+    world.bytes("/tmp/gnu.tar",raw[..])
+    t.check(open(&c,"/tmp/gnu.tar") == 0 && c.count == 1 && str_equal(c.list[0].name,"named"),"GNU long name")
+    cat.close(&c)
+    t.check(fmt.ending("TRIP.TAR.GZ"[..]) == 7 && fmt.choose("a.TGZ"[..]) == cat.Format.Gzip && fmt.ending("book.gz"[..]) == 0,"supported extensions")
+    var numbered: [256]u8
+    fmt.numbered("TRIP.TAR.GZ"[..],2,false,&numbered)
+    t.check(str_equal(&numbered,"TRIP (2).TAR.GZ"),"numbered archive preserves the format")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
+    world.safe()
+    world.folder("/tmp/out")
+    fixtures()
+    world.folder("/tmp/source/empty")
+    world.file(LONG,NOTE)
+    world.file("/tmp/source/東京","")
+    let data = heap_alloc(400913)
+    if data == null { return 1 }
+    for i in 0..400913 { data[i] = (i%67) as u8 }
+    world.bytes("/tmp/source/data",data[..400913])
+    heap_free(data)
+    roundtrip("/tmp/one.tar","/tmp/plain",cat.Format.Tar)
+    roundtrip("/tmp/two.tar.gz","/tmp/gzip",cat.Format.Gzip)
+    return t.result()
+}

@@ -1,0 +1,215 @@
+// TAR records are 512-byte blocks. File and directory records enter the
+// same tree as ZIP members. Metadata records only affect the next member.
+import std.mem
+import std.math
+import helix.catalog as cat
+import helix.tar_input as input
+import helix.format as fmt
+import helix.zip as zip
+import shared.names as names
+import shared.disk as disk
+
+const BAD = cat.TAR_BAD
+const EXTRA_LIMIT = 1024*1024
+const MAX_SEC = 9223372036
+struct Extra {
+    pending: bool, path: names.Path, size: i64, has_size: bool, stamp: i64, has_stamp: bool,
+}
+fn number(b: *const u8, len: i64) -> i64 {
+    var n = 0
+    var i = 0
+    // GNU binary integers have the high bit set. Only nonnegative values
+    // that fit in a signed 64-bit offset may reach the file reader.
+    if (b[0]&128) != 0 {
+        if b[0] != 128 { return -1 }
+        for j in 1..len {
+            if n > cat.MAX/256 { return -1 }
+            n = n*256+b[j] as i64
+        }
+        return n
+    }
+    while i < len && b[i] == ' ' { i += 1 }
+    while i < len && b[i] >= '0' && b[i] <= '7' {
+        n = n*8+(b[i]-'0') as i64
+        i += 1
+    }
+    while i < len && (b[i] == 0 || b[i] == ' ') { i += 1 }
+    if i != len { return -1 }
+    return n
+}
+fn checksum(b: *const u8) -> i64 {
+    var sum = 0
+    for i in 0..512 {
+        if i >= 148 && i < 156 { sum += 32 } else { sum += b[i] as i64 }
+    }
+    return sum
+}
+fn decimal(s: []const u8) -> i64 {
+    if s.len == 0 { return -1 }
+    var n = 0
+    for b in s {
+        if b < '0' || b > '9' { return -1 }
+        let digit = (b-'0') as i64
+        if n > (cat.MAX-digit)/10 { return -1 }
+        n = n*10+digit
+    }
+    return n
+}
+fn is(s: []const u8, text: *const u8) -> bool {
+    return s.len == str_len(text) && mem_cmp_bytes(s.ptr,text,s.len) == 0
+}
+fn pax(e: *Extra, b: []const u8, global: bool) -> i64 {
+    var at = 0
+    while at < b.len {
+        var i = at
+        while i < b.len && b[i] != ' ' { i += 1 }
+        let length = decimal(b[at..i])
+        if length <= i-at+3 || length > b.len-at { return BAD }
+        let end = at+length
+        if b[end-1] != '\n' { return BAD }
+        let key = i+1
+        i = key
+        while i < end-1 && b[i] != '=' { i += 1 }
+        if i == key || i >= end-1 { return BAD }
+        let k = b[key..i]
+        let v = b[i+1..end-1]
+        if is(k,"path") {
+            if global || e.path.len > 0 || v.len == 0 { return BAD }
+            names.path_set(&e.path,v)
+            if e.path.cut { return cat.UNSAFE }
+        } else if is(k,"size") {
+            if global || e.has_size { return BAD }
+            e.size = decimal(v); e.has_size = true
+            if e.size < 0 { return BAD }
+        } else if is(k,"mtime") && !global {
+            var stop = 0
+            while stop < v.len && v[stop] != '.' { stop += 1 }
+            let stamp = decimal(v[..stop])
+            if stamp >= 0 && stamp <= MAX_SEC { e.stamp = stamp; e.has_stamp = true }
+        } else if is(k,"linkpath") || is(k,"SCHILY.realsize") || is(k,"SCHILY.filetype") ||
+            (k.len >= 10 && mem_cmp_bytes(k.ptr,"GNU.sparse",10) == 0) { return cat.TAR_KIND }
+        at = end
+    }
+    return 0
+}
+fn extension(r: *input.Reader, e: *Extra, kind: u8, size: i64) -> i64 {
+    if size <= 0 || size > EXTRA_LIMIT || e.pending { return BAD }
+    let b = heap_alloc(size)
+    if b == null { return disk.NO_MEMORY }
+    defer heap_free(b)
+    let bad = input.take(r,b,size)
+    if bad != 0 { return bad }
+    e.pending = kind != 'g'
+    if kind == 'L' {
+        var n = size
+        if b[n-1] == 0 { n -= 1 }
+        if n == 0 || n >= names.PATH_MAX { return cat.UNSAFE }
+        names.path_set(&e.path,b[..n])
+        return 0
+    }
+    return pax(e,b[..size],kind == 'g')
+}
+fn field(b: *const u8, len: i64) -> i64 {
+    var i = 0
+    while i < len && b[i] != 0 { i += 1 }
+    return i
+}
+fn path_of(b: *const u8, e: *Extra) {
+    if e.path.len > 0 { return }
+    if mem_cmp_bytes(b+257,"ustar",5) == 0 && b[262] == 0 {
+        let prefix = field(b+345,155)
+        if prefix > 0 {
+            names.path_put(&e.path,(b+345)[..prefix])
+            names.path_put(&e.path,"/"[..])
+        }
+    }
+    names.path_put(&e.path,b[..field(b,100)])
+}
+fn member(c: *cat.Catalog, b: *const u8, e: *Extra, at: i64, size: i64) -> i64 {
+    let kind = b[156]
+    if kind != 0 && kind != '0' && kind != '5' {
+        if kind >= '1' && kind <= '6' || kind == 'K' { return disk.SPECIAL }
+        return cat.TAR_KIND
+    }
+    path_of(b,e)
+    var raw = e.path.text[..e.path.len]
+    if e.path.cut || raw.len == 0 || raw[0] == '/' { return cat.UNSAFE }
+    // A conventional tar -C folder . starts with one record for ./ itself.
+    while raw.len >= 2 && raw[0] == '.' && raw[1] == '/' { raw = raw[2..] }
+    let folder = kind == '5' || (kind == 0 && raw.len > 0 && raw[raw.len-1] == '/')
+    if folder && size != 0 { return BAD }
+    if folder && (raw.len == 0 || is(raw,".")) { return 0 }
+    if folder && raw.len > 0 && raw[raw.len-1] == '/' { raw = raw[..raw.len-1] }
+    var n: *cat.Node
+    let err = cat.add(c,raw,folder,&n)
+    if err != 0 { return err }
+    n.data = at; n.size = size; n.packed = size
+    var stamp = number(b+136,12)
+    if e.has_stamp { stamp = e.stamp }
+    if stamp >= 0 && stamp <= MAX_SEC { n.changed = stamp*1000000000 }
+    return 0
+}
+fn records(c: *cat.Catalog, r: *input.Reader) -> i64 {
+    var e: Extra
+    var b: [512]u8
+    var count = 0
+    loop {
+        let head = input.take(r,&b,512)
+        if head != 0 { return head }
+        if input.zeros(&b,512) {
+            let last = input.take(r,&b,512)
+            if last != 0 { return last }
+            if e.pending || !input.zeros(&b,512) { return BAD }
+            let end = input.padding(r)
+            if end != 0 { return end }
+            c.stream_size = r.at
+            return cat.totals(c)
+        }
+        count += 1
+        if count > 1000000 { return cat.OVER }
+        if checksum(&b) != number(&b[148],8) { return BAD }
+        let kind = b[156]
+        var size = number(&b[124],12)
+        if size < 0 { return BAD }
+        if kind == 'x' || kind == 'g' || kind == 'L' {
+            let extra = extension(r,&e,kind,size)
+            if extra != 0 { return extra }
+        } else {
+            if e.has_size { size = e.size }
+            let add = member(c,&b,&e,r.at,size)
+            if add != 0 { return add }
+            e = Extra {}
+            let contents = input.take(r,null,size)
+            if contents != 0 { return contents }
+        }
+        let pad = input.take(r,null,(512-size%512)%512)
+        if pad != 0 { return pad }
+    }
+}
+fn load(c: *cat.Catalog, path: *const u8, p: *cat.Progress) -> i64 {
+    names.path_set(&c.archive,path[..str_len(path)])
+    if c.archive.cut { return disk.NAME_TOO_LONG }
+    let fd = cat.open_source(path,false)
+    if fd < 0 { return -fd }
+    defer disk.shut(fd)
+    if disk.look_at(fd,&c.original) != 0 || c.original.kind != disk.Kind.File { return disk.SPECIAL }
+    let size = c.original.size
+    var b: [512]u8
+    let len = min_i64(size,512)
+    if !zip.read(fd,0,&b,len) { return cat.NOT_ZIP }
+    let gzip = len >= 2 && zip.short(&b) == 0x8b1f
+    let zip_mark = len >= 4 && (zip.word(&b) == zip.LOCAL || zip.word(&b) == zip.END)
+    if !gzip && (len < 512 || zip_mark || (!input.zeros(&b,512) && mem_cmp_bytes(&b[257],"ustar",5) != 0 &&
+        checksum(&b) != number(&b[148],8) && !fmt.ends(c.archive.text[..c.archive.len],".tar"))) {
+        return zip.load(c,path,p)
+    }
+    c.format = cat.Format.Tar
+    if gzip { c.format = cat.Format.Gzip }
+    var r: input.Reader
+    defer input.close(&r)
+    let begin = input.begin(&r,fd,size,gzip,input.GZIP_LIMIT,p)
+    if begin != 0 { return begin }
+    let bad = records(c,&r)
+    if !cat.unchanged(fd,&c.original,path) { return disk.CHANGED }
+    return bad
+}

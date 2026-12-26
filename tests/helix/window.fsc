@@ -3,6 +3,7 @@ import std.mem
 import std.os
 import explorer.world as world
 import help.check as t
+import helix.catalog as cat
 import helix.inflate as helper
 import helix.job as job
 import helix.window as ui
@@ -43,6 +44,40 @@ fn picture(name: *const u8) {
     txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
     again()
     t.check(trial.picture(w,&path),name)
+}
+fn formats() {
+    trial.key(w,'s',COMMAND_CTRL)
+    t.check(kit.panel_open(w,ui.Id.Panel),"review an alternative format")
+    trial.click(w,ui.Id.Format,1)
+    picture("helix-formats")
+    trial.key(w,0xff54,0)
+    trial.key(w,0xff0d,0)
+    t.check(m.format == cat.Format.Tar,"choose plain TAR")
+    t.same(ui.typed(&m.leaf),"Trip.tar","format replaces suffix")
+    trial.click(w,ui.Id.Format,1)
+    trial.key(w,0xff54,0)
+    trial.key(w,0xff0d,0)
+    t.check(m.format == cat.Format.Gzip,"choose gzip")
+    t.same(ui.typed(&m.leaf),"Trip.tar.gz","combined suffix")
+    trial.click(w,ui.Id.Commit,1)
+    if !idle() { return }
+    t.check(world.there("/tmp/home/Trip.tar.gz") && m.mode == ui.Mode.Archive && m.book.format == cat.Format.Gzip,"open new TAR.GZ")
+    if m.mode != ui.Mode.Archive { return }
+    t.same(m.title[..str_len(&m.title)],"Trip.tar.gz – Helix","gzip title")
+    trial.key(w,'e',COMMAND_CTRL)
+    t.same(ui.typed(&m.leaf),"Trip","both suffixes removed")
+    layouts.put_text(&m.leaf,"Unpacked")
+    again()
+    trial.submit(w,false)
+    if !idle() { return }
+    t.check(world.has("/tmp/home/Unpacked/Trip/Notes.txt",NOTE),"gzip extraction from the panel")
+    let dropped = ["/tmp/home/Trip.tar.gz"]
+    t.check(trial.drop(w,0,0,dropped[..],""[..],kit.DropKind.Copy),"drop a TAR.GZ")
+    if !idle() { return }
+    t.check(m.book.format == cat.Format.Gzip && m.mode == ui.Mode.Archive,"drop did not create a draft")
+    let files = [FOLDER]
+    ui.add(m,w,files[..],false,false)
+    idle()
 }
 fn exercise() {
     picture("helix-empty")
@@ -135,6 +170,7 @@ fn exercise() {
         if !idle() { return }
         t.check(m.rows.count == 1 && world.has(files[0],NOTE),"remove from draft leaves original untouched")
     }
+    formats()
     // Closing a write asks for a decision before teardown, even if the worker
     // completes in the same event round.
     names.path_set(&m.task.path,"/other/Closing.zip"[..])
