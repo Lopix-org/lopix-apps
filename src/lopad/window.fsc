@@ -157,16 +157,12 @@ fn find_bar(m: *Model, w: *kit.Window, t: *Tab) -> layouts.Find {
     f.note = kit.text(w,line[..out.len])
     return f
 }
-// Which match is selected, from 1. Counted again only when the place or the text is another.
+// Which match is selected, from 1. Asked again only when the place or the text is another.
 fn match_number(m: *Model, s: *TextState) -> i64 {
     let to = selection_start(s)
     if !text_found(s) { return 0 }
     if m.match_text == s.revision && m.match_at == to { return m.match_no }
-    var r: TextRange
-    var from = 0
-    var n = 0
-    if m.match_text == s.revision && m.match_no > 0 && m.match_at < to { from = m.match_at; n = m.match_no-1 }
-    while find_forward(s,from,to+1,&r) { n += 1; from = r.hi }
+    let n = text_find_number(s)
     m.match_text = s.revision
     m.match_at = to
     m.match_no = n
