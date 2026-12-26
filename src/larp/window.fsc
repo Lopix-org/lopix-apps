@@ -2,6 +2,7 @@
 // larp.tab.
 import std.math
 import std.mem
+import std.os
 import larp.about as about
 import larp.keys as keys
 import larp.names as names
@@ -40,6 +41,8 @@ enum What { Tab, Rest, Window }
 const TABS = 64
 struct Model {
     tabs: [TABS]*tb.Tab, count: i64, now: i64, poll: i64,
+    // The row of the tab that reads first, see read_ready.
+    turn: i64,
     // For the first tab.
     folder: [4096]u8, argv: [tb.WORDS]*const u8, argc: i64, guest: *tb.Tab,
     finding: bool, find: fields.FieldState, exact: bool,
@@ -538,28 +541,64 @@ fn dropped(m: *Model, w: *kit.Window, a: *const kit.Action) {
 
 // ---- What happens ----
 
+// How long all tabs together read in one round, so that keys get their turn. Tests change it.
+var slice_ns: i64 = 4000000
+// Reads from the tabs that have something, each for its part of the time. Who gets no
+// turn is not ready any more here, but still for the kernel, and is the first next time.
+fn read_ready(m: *Model, ready: []bool, count: i64) {
+    let end = os_clock_ns()+slice_ns
+    let first = max_i64(0,at(m,m.turn))
+    var left_ = count
+    for i in 0..m.count {
+        let k = (first+i)%m.count
+        if !ready[k] { continue }
+        let t = m.tabs[k]
+        let rest = end-os_clock_ns()
+        if rest <= 0 && left_ < count {
+            m.turn = t.row
+            for j in i..m.count { ready[(first+j)%m.count] = false }
+            return
+        }
+        let _ = tb.read_for(t,m.poll,max_i64(0,rest)/left_)
+        left_ -= 1
+    }
+}
 // Output and ends of programs. False when only cells changed.
 fn heard(m: *Model, w: *kit.Window) -> bool {
-    var events: [192]u32
-    let n = @syscall(232,m.poll,&events,64,0)
-    var other = false
+    var events: [6*TABS]u32
+    var ready: [TABS]bool
+    var rows: [2*TABS]i64
+    var count = 0
+    var ends = 0
+    let n = @syscall(232,m.poll,&events,2*TABS,0)
     for i in 0..max_i64(0,n) {
         let data = events[i*3+1] as i64 | (events[i*3+2] as i64) << 32
+        if data%2 != 0 { rows[ends] = data/2; ends += 1; continue }
         let k = at(m,data/2)
+        if k >= 0 { ready[k] = true; count += 1 }
+    }
+    read_ready(m,ready[..],count)
+    for i in 0..m.count { if ready[i] { came(m,w,m.tabs[i]) } }
+    // An end takes the last output itself, so it waits for no turn.
+    var other = false
+    for row in rows[..ends] {
+        let k = at(m,row)
         // It went away in this round.
         if k < 0 { continue }
         let t = m.tabs[k]
-        if data%2 == 0 { let _ = tb.read(t,m.poll) }
-        else if tb.over(t,m.poll) {
+        if tb.over(t,m.poll) {
             other = true
             if t.code == 0 && t.signal == 0 { drop_tab(m,w,t.row); if m.count == 0 { return true }; continue }
             tb.look(t)
         }
-        if t.fresh && !m.looking { m.looking = kit.after(w,Id.Look,200) }
-        if k != m.now { continue }
-        if term.holding(&t.term) { kit.after(w,Id.Hold,150) } else { grid.show(w,&t.grid) }
+        came(m,w,t)
     }
     return other
+}
+fn came(m: *Model, w: *kit.Window, t: *tb.Tab) {
+    if t.fresh && !m.looking { m.looking = kit.after(w,Id.Look,200) }
+    if t != current(m) { return }
+    if term.holding(&t.term) { kit.after(w,Id.Hold,150) } else { grid.show(w,&t.grid) }
 }
 fn look(m: *Model) -> bool {
     var other = false

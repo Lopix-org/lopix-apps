@@ -111,10 +111,8 @@ fn explain(t: *Tab) {
 
 // ---- Output ----
 
-const SLICE_NS = 4000000
 var room: [65536]u8
-// Reads for a moment, so that keys and the other tabs get their turn. True when something came.
-fn read(t: *Tab, poll: i64) -> bool { return read_for(t,poll,SLICE_NS) }
+// Reads for a moment, at least once. True when something came.
 fn read_for(t: *Tab, poll: i64, ns: i64) -> bool {
     let end = os_clock_ns()+ns
     var some = false

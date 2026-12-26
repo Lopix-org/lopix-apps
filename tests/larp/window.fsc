@@ -291,6 +291,42 @@ fn full_screen() {
     typed(":q!")
     named("trail-map")
 }
+// Programs that never stop writing share the time of a round, and each gets its turn.
+fn busy() {
+    let from = m.count
+    let words = ["yes","all the time"]
+    for i in 0..3 { window.add_tab(m,w,PLACE,words[..]); kit.refresh(w); begun() }
+    t.check(m.count == from+3,"three busy tabs")
+    let usual = window.slice_ns
+    for all in [false,true] {
+        // With no time at all, one of them reads in each round.
+        window.slice_ns = 0
+        if all { window.slice_ns = 300000000 }
+        var turns: [3]i64
+        var rounds_ = 9
+        if all { rounds_ = 2 }
+        for round in 0..rounds_ {
+            // Each has more than it can say.
+            for i in 0..3 { shell.wait_shell(&m.tabs[from+i].shell,2000); m.tabs[from+i].fresh = false }
+            window.heard(m,w)
+            var n = 0
+            for i in 0..3 { if m.tabs[from+i].fresh { n += 1; turns[i] += 1 } }
+            if all { t.check(n == 3,"with time, all of them in one round") } else { t.check(n == 1,"one round has one budget") }
+        }
+        if !all { t.check(turns[0] == 3 && turns[1] == 3 && turns[2] == 3,"one after the other") }
+    }
+    // The end of a program is heard while the others write, with its last words.
+    window.slice_ns = 0
+    let last = ["sh","-c","echo last-words; exit 3"]
+    window.add_tab(m,w,PLACE,last[..]); kit.refresh(w)
+    let end = os_clock_ns()+4000000000
+    while window.current(m).state != tb.State.Ended && os_clock_ns() < end { turn() }
+    t.check(window.current(m).code == 3 && sees("last-words"),"an end between busy tabs")
+    window.slice_ns = usual
+    while m.count > from { window.drop_tab(m,w,m.tabs[from].row) }
+    kit.refresh(w)
+    trial.settle(w)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     var style = kit.Style {}
     var scale = 100
@@ -311,7 +347,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     pasting()
     closing()
     ends()
-    if out == null { full_screen() }
+    if out == null { full_screen(); busy() }
     typed("exit")
     let end = os_clock_ns()+5000000000
     while !w.done && os_clock_ns() < end { turn() }
