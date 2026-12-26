@@ -383,7 +383,7 @@ fn results(p: *pn.Pane, t: *const tasks.Task) {
     bag_close(&p.want)
     var s = t.job.steps
     while s != null {
-        if (s.did == work.Did.Made || s.did == work.Did.Moved) && s.to != null && p.want.count < 2000 {
+        if (s.did == work.Did.Made || s.did == work.Did.Moved) && s.to != null && p.want.count < pn.WANTED {
             var up: names.Path
             var name: [256]u8
             if names.split(s.to[..str_len(s.to)],&up,&name) && str_equal(&up.text,&p.path) { let _ = bag_add(&p.want,(&name)[..str_len(&name)]) }

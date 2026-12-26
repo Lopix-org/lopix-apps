@@ -333,13 +333,14 @@ fn arrange(p: *Pane) {
     p.l = new
     tally(p)
 }
+const WANTED = 2000
 fn select_wanted(p: *Pane) {
     if p.want.count == 0 { return }
     var first = true
-    // Every row once for a few names, else it would take long.
-    let most = min_i64(p.want.count,2000)
-    for i in 0..most {
-        let row = listing.row_of(&p.l,p.want.at[i])
+    var found: [WANTED]i64
+    let most = min_i64(p.want.count,WANTED)
+    listing.rows_of(&p.l,(p.want.at as **const u8)[..most],&found)
+    for row in found[..most] {
         if row < 0 { continue }
         if first { let _ = long_go(&p.rows,row) } else { let _ = long_add(&p.rows,row) }
         first = false

@@ -61,6 +61,27 @@ fn listing() {
     w.chmod("/tmp/w/b",0x1ed)
     list.read_folder(&l,"/proc/self",&never); t.check(l.count > 20 && l.error == 0,"odd folders"); list.close_listing(&l)
 }
+// Many pasted names are found in one walk, in the order they were asked for.
+fn finding() {
+    w.fresh()
+    var b: [64]u8
+    for i in 0..400 { var p = txt.Text { at:&b,room:64 }; txt.add(&p,"/tmp/w/a/n"); txt.add_number(&p,i); w.file(&b,"") }
+    list.read_folder(&l,"/tmp/w/a",&never); list.arrange(&l,list.Order.Name,false,false)
+    var wanted: [300]*const u8
+    var found: [300]i64
+    for i in 0..300 { wanted[i] = list.row(&l,399-i).name }
+    wanted[7] = "not there"
+    wanted[9] = wanted[8]
+    list.looked = 0
+    list.rows_of(&l,wanted[..],&found)
+    t.check(list.looked == 400,"every row once")
+    var right = found[7] == -1 && found[9] == found[8]
+    for i in 0..300 { if i != 7 && i != 9 && found[i] != 399-i { right = false } }
+    t.check(right,"in the order of the names")
+    list.rows_of(&l,wanted[6..9],&found)
+    t.check(found[0] == 393 && found[1] == -1 && found[2] == 391,"a few names")
+    list.close_listing(&l)
+}
 fn naming() {
     var b: [256]u8
     let cases: [16]*const u8 = ["a.txt","a (2).txt","a","a (2)","a (2).txt","a (2).txt","x.tar.gz","x (2).tar.gz",".profile",".profile (2)","Mr. Smith","Mr. Smith (2)","(1)","(1) (2)","a.b","a (2).b"]
@@ -171,6 +192,7 @@ fn foreign_trash() {
 fn main() -> i64 {
     setlocale(6,"C.UTF-8")
     listing()
+    finding()
     naming()
     watching()
     searching()
