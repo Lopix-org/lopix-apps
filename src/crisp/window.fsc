@@ -14,7 +14,6 @@ import lopix.app.menu as menus
 import lopix.draw.canvas
 import lopix.draw.icons as icons
 import lopix.files.handlers as handlers
-import lopix.files.pictures as art
 import lopix.pictures.kinds
 import lopix.service.file_types
 import lopix.theme.metrics
@@ -24,6 +23,7 @@ import lopix.ui.menu
 import lopix.ui.push_button as push
 import shared.apps as apps
 import shared.bag
+import shared.brand as brand
 import shared.disk as disk
 import shared.names as names
 import shared.text as txt
@@ -174,15 +174,8 @@ fn toolbar(m: *Model, w: *kit.Window, room: *Box, info: images.ImageInfo) {
     layouts.place_tools(w,middle,steps[..],0,false)
     kit.opens(w,Id.Zoom)
 }
-// Render only our embedded application mark here. Uploaded pictures always
-// go through the kit's isolated reader and get its transparency grid.
 fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
-    let mark = art.rsvg_handle_new_from_data(LOGO.ptr,LOGO.len,null)
-    if mark == null { return }
-    defer art.g_object_unref(mark)
-    let b = a.box
-    let room = [b.x as f64,b.y as f64,b.w as f64,b.h as f64]
-    let _ = art.rsvg_handle_render_document(mark,c.cr,&room,null)
+    brand.paint(c,a,LOGO)
 }
 fn empty(w: *kit.Window) {
     let g = kit.gap(w)

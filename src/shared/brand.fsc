@@ -1,0 +1,14 @@
+// Trusted app marks embedded at build time. User pictures belong in the
+// kit's isolated image reader.
+import lopix.app.kit as kit
+import lopix.draw.canvas
+import lopix.files.pictures as art
+
+fn paint(c: *const Canvas, a: *const kit.AreaView, svg: []const u8) {
+    let mark = art.rsvg_handle_new_from_data(svg.ptr,svg.len,null)
+    if mark == null { return }
+    defer art.g_object_unref(mark)
+    let b = a.box
+    let room = [b.x as f64,b.y as f64,b.w as f64,b.h as f64]
+    let _ = art.rsvg_handle_render_document(mark,c.cr,&room,null)
+}
