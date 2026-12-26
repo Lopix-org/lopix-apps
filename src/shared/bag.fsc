@@ -3,6 +3,8 @@
 import std.math
 import std.mem
 
+// The first block is small, as most bags are. Each next one is twice as large.
+const FIRST = 4096
 const BLOCK = 65536
 const BAG_LIMIT = 16777216
 struct Block { next: *Block }
@@ -26,7 +28,7 @@ fn bag_close(b: *Bag) {
 fn bag_room(b: *Bag, n: i64) -> *u8 {
     let need = (n+7) & ~7
     if b.blocks == null || b.used+need > b.size {
-        let size = max_i64(BLOCK,need)
+        let size = max_i64(need,max_i64(FIRST,min_i64(BLOCK,b.size*2)))
         let q = new_block(size)
         if q == null { return null }
         q.next = b.blocks

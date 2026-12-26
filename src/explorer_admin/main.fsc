@@ -20,7 +20,10 @@ const ITEMS = 1000000
 const TOLD = 2000
 var sending: Mutex
 struct Reading { next: *Reading, id: i64, thread: Thread, path: [4096]u8, look: bool, follow: bool, stop: bool, done: bool }
-struct Task { next: *Task, id: i64, job: *work.Job, of: *Task, started: bool, dropped: bool }
+struct Task { next: *Task, id: i64, job: *work.Job, of: *Task, started: bool, dropped: bool,
+    // Told: its thread said the last word. Rested: the thread is gone too.
+    told: bool, rested: bool,
+}
 var readings: *Reading
 var reading_count: i64
 var tasks: *Task
@@ -252,6 +255,7 @@ fn told(data: *void) {
     wire.put(&o,&s as *const u8,sizeof(work.Seen))
     send(&o)
     wire.close_out(&o)
+    if s.phase == work.Phase.Done { @atomic_store(&t.told,true,release) }
 }
 // The oldest first, so that the other side can put each one in front.
 fn tell_steps(t: *Task, o: *wire.Out) {
@@ -305,6 +309,7 @@ fn tidy(all: bool) {
     while *to != null {
         let t = *to
         let over = !t.started || work.phase_of(t.job) == work.Phase.Done
+        if !t.rested && @atomic_load(&t.told,acquire) { t.rested = true; work.rest(t.job) }
         if !t.dropped || (!all && (!over || is_needed(t))) { to = &t.next; continue }
         *to = t.next
         work.close_job(t.job)
