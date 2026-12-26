@@ -533,6 +533,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     administrator()
     trial.close(w)
     window.sweep()
+    drives.wait_for_all()
     let end = soon()
     while @atomic_load(&admin.living,acquire) != 0 { if late(end,"the helper ends with the window") { break }; os_sleep_ms(1) }
     return t.result()

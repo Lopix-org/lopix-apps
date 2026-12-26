@@ -47,29 +47,53 @@ type Tell = fn(*void)
 struct Watcher {
     tell: Tell, data: *void, lock: Mutex, thread: Thread, wake: i64, stop: bool,
     list: [DRIVES]Drive, count: i64, ready: bool, wish: Wish, want: Drive, result: Result,
+    // Left: the window is gone, and the thread frees this when it ends.
+    left: bool,
     // Of the thread.
-    bus: *void, stirred: bool, next: i64, has_service: bool,
+    bus: *void, mounts: i64, stirred: bool, next: i64, has_service: bool,
 }
+// The program waits for the threads before it ends, as a drive that is let go still
+// has to write. No window is there then.
+var living_lock: Mutex
+var living_turn: CondVar
+var living: i64
+fn count_living(by: i64) { mutex_lock(&living_lock); living += by; cond_notify_all(&living_turn); mutex_unlock(&living_lock) }
+fn wait_for_all() {
+    mutex_lock(&living_lock)
+    while living > 0 { cond_wait(&living_turn,&living_lock) }
+    mutex_unlock(&living_lock)
+}
+// How often UDisks2 was asked for everything. For the tests.
+var inventories: i64
 fn start_watcher(tell: Tell, data: *void) -> *Watcher {
     let w = heap_alloc_zeroed(sizeof(Watcher)) as *Watcher
     if w == null { return null }
     w.tell = tell
     w.data = data
     w.next = 1
+    w.mounts = -1
     w.wake = @syscall(290,0,0x80800)
+    count_living(1)
     w.thread = thread_spawn(run,w)
-    if !thread_valid(w.thread) { @syscall(3,w.wake); heap_free(w as *u8); return null }
+    if !thread_valid(w.thread) { count_living(-1); @syscall(3,w.wake); heap_free(w as *u8); return null }
     return w
 }
 fn stir(w: *Watcher) { var one = 1u64; @syscall(1,w.wake,&one,8) }
-// Waits, but not for a drive: a call that hangs is given up by its own limit.
+// Waits for no drive. Tell is not called any more, and the thread ends what it does now.
 fn close_watcher(w: *Watcher) {
+    mutex_lock(&w.lock)
+    w.left = true
     @atomic_store(&w.stop,true,seq_cst)
     stir(w)
-    let _ = thread_join(&w.thread)
-    @syscall(3,w.wake)
-    heap_free(w as *u8)
+    let _ = thread_detach(&w.thread)
+    mutex_unlock(&w.lock)
 }
+fn say(w: *Watcher) {
+    mutex_lock(&w.lock)
+    if !w.left { w.tell(w.data) }
+    mutex_unlock(&w.lock)
+}
+fn is_over(w: *Watcher) -> bool { return @atomic_load(&w.stop,seq_cst) }
 // Copies the list. False when nothing is known yet.
 fn read_list(w: *Watcher, out: []Drive, count: *i64) -> bool {
     mutex_lock(&w.lock)
@@ -84,8 +108,8 @@ fn wish(w: *Watcher, what: Wish, d: *const Drive) -> bool {
     mutex_lock(&w.lock)
     let free = w.wish == Wish.None
     if free { w.wish = what; w.want = *d; w.result = Result {} }
-    mutex_unlock(&w.lock)
     if free { stir(w) }
+    mutex_unlock(&w.lock)
     return free
 }
 // Once for every wish.
@@ -110,10 +134,11 @@ fn open_bus(w: *Watcher) {
 fn close_bus(w: *Watcher) { if w.bus != null { sd_bus_close_unref(w.bus) }; w.bus = null }
 fn run(w: *Watcher) {
     open_bus(w)
-    let mounts = open_mounts()
+    w.mounts = open_mounts()
     look(w)
-    while !@atomic_load(&w.stop,seq_cst) {
-        var p = [PollFd { fd:w.wake as i32,events:1 },PollFd { fd:mounts as i32,events:2 },PollFd { fd:-1 }]
+    // A wish that was accepted is still done when the window closes.
+    loop {
+        var p = [PollFd { fd:w.wake as i32,events:1 },PollFd { fd:w.mounts as i32,events:2 },PollFd { fd:-1 }]
         if w.bus != null { p[2] = PollFd { fd:sd_bus_get_fd(w.bus),events:sd_bus_get_events(w.bus) as i16 } }
         // What came in during a call waits in the bus already: nothing would wake
         // this thread for it.
@@ -130,20 +155,34 @@ fn run(w: *Watcher) {
             if r < 0 { close_bus(w); again = true }
             if r <= 0 { break }
         }
-        if @atomic_load(&w.stop,seq_cst) { break }
         mutex_lock(&w.lock)
         let what = w.wish
         mutex_unlock(&w.lock)
-        if what != Wish.None { fulfil(w); again = true }
+        // It looks at the drives itself.
+        if what != Wish.None { fulfil(w); continue }
+        if is_over(w) { break }
         if !again && !w.stirred { continue }
         // Many things are said at once when a drive comes.
-        if !w.stirred || what != Wish.None { look(w); continue }
+        if !w.stirred { look(w); continue }
         os_sleep_ms(80)
         while w.bus != null && sd_bus_process(w.bus,null) > 0 {}
         look(w)
     }
-    if mounts >= 0 { @syscall(3,mounts) }
+    if w.mounts >= 0 { @syscall(3,w.mounts) }
     close_bus(w)
+    // Only close_watcher ends it, and it is done with this when the lock is free.
+    mutex_lock(&w.lock)
+    mutex_unlock(&w.lock)
+    @syscall(3,w.wake)
+    heap_free(w as *u8)
+    count_living(-1)
+}
+// What a wish itself changed is known from the look after it.
+fn catch_up(w: *Watcher) {
+    while w.bus != null && sd_bus_process(w.bus,null) > 0 {}
+    var p = PollFd { fd:w.mounts as i32,events:2 }
+    @syscall(7,&p,1,0)
+    w.stirred = false
 }
 fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options: bool, us: u64, e: *BusError) -> *void {
     var m: *void
@@ -234,6 +273,7 @@ fn mounts_of(m: *void, b: *Block) {
 }
 fn read_objects(w: *Watcher, f: *Found) -> bool {
     var e: BusError
+    let _ = @atomic_fetch_add(&inventories,1,relaxed)
     let m = call(w,"/org/freedesktop/UDisks2","org.freedesktop.DBus.ObjectManager","GetManagedObjects",false,5000000,&e)
     sd_bus_error_free(&e)
     if m == null { return false }
@@ -340,11 +380,13 @@ fn fill(d: *Drive) {
     d.size = s.blocks as i64*s.bsize
 }
 fn look(w: *Watcher) {
+    if is_over(w) { return }
     let f = heap_alloc_zeroed(sizeof(Found)) as *Found
     let list = heap_alloc_zeroed(DRIVES*sizeof(Drive)) as *Drive
     if f == null || list == null { if f != null { heap_free(f as *u8) }; if list != null { heap_free(list as *u8) }; return }
     if w.bus == null { open_bus(w) }
     w.has_service = read_objects(w,f)
+    if is_over(w) { heap_free(f as *u8); heap_free(list as *u8); return }
     var n = 1
     list[0] = Drive { system:true }
     keep(list[0].name[..],"System")
@@ -393,7 +435,7 @@ fn look(w: *Watcher) {
     mutex_unlock(&w.lock)
     heap_free(f as *u8)
     heap_free(list as *u8)
-    if !same { w.tell(w.data) }
+    if !same { say(w) }
 }
 fn str_cmp(a: *const u8, b: *const u8) -> i64 {
     var i = 0
@@ -493,13 +535,15 @@ fn fulfil(w: *Watcher) {
         }
     } else { eject(w,&r,&e) }
     sd_bus_error_free(&e)
-    if r.end == End.Busy { user_of(&r.drive.path,r.user[..]) }
+    if r.end == End.Busy && !is_over(w) { user_of(&r.drive.path,r.user[..]) }
     mutex_lock(&w.lock)
     w.wish = Wish.None
     w.result = r
     mutex_unlock(&w.lock)
+    if is_over(w) { return }
+    catch_up(w)
     look(w)
-    w.tell(w.data)
+    say(w)
 }
 // Every part of the drive, as pulling it out takes all of them. The first one
 // that is busy ends it.

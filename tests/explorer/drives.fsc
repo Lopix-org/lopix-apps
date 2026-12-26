@@ -37,6 +37,7 @@ var mounted: bool
 var busy: bool
 var refused: bool
 var poke: bool
+var writes: i64
 var ending: bool
 var ready: i64
 var off: i64
@@ -146,7 +147,7 @@ fn asked(m: *void, data: *void, e: *void) -> i32 {
         @atomic_store(&mounted,true,seq_cst)
         sd_bus_message_append_basic(out,'s',HERE as *const void)
     }
-    if str_equal(what,"Unmount") { t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst) }
+    if str_equal(what,"Unmount") { os_sleep_ms(@atomic_load(&writes,seq_cst)); t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst) }
     if str_equal(what,"PowerOff") {
         t.check(str_equal(path,WHOLE) && !@atomic_load(&mounted,seq_cst),"power goes off last")
         @atomic_store(&off,1,seq_cst)
@@ -209,11 +210,14 @@ fn stick() {
     t.check(r.end == drives.End.Refused && r.wish == drives.Wish.Mount,"not allowed")
     for c in r.words[..str_len(&r.words)] { t.check(c >= 32,"the reason cannot do harm") }
     @atomic_store(&refused,false,seq_cst)
+    let asked_before = @atomic_load(&drives.inventories,seq_cst)
     t.check(drives.wish(w,drives.Wish.Mount,&list[1]),"asks again")
     result(&r)
     t.check(r.end == drives.End.Done && str_equal(&r.path,HERE),"where it is")
     until(2,true,"it is open")
     t.check(list[1].key == first && str_equal(&list[1].path,HERE) && list[1].size > 0,"the same drive as before")
+    // One look for each wish, and one more when the drive tells of a change.
+    t.check(@atomic_load(&drives.inventories,seq_cst)-asked_before <= 2,"not looked at again and again")
     // Somebody stands in it.
     let args = ["/usr/bin/sleep","60"]
     let how = ProcOpts { cwd:HERE }
@@ -235,6 +239,24 @@ fn stick() {
     t.check(r.end == drives.End.Done && @atomic_load(&off,seq_cst) == 1,"it may be taken out")
     until(1,false,"it is gone")
     t.check(@atomic_load(&told,seq_cst) >= 5,"the window hears of all this")
+}
+// The window closes while the drive still writes. It does not wait, but the program does.
+fn closing() {
+    @atomic_store(&there,true,seq_cst); @atomic_store(&mounted,true,seq_cst); @atomic_store(&off,0,seq_cst)
+    @atomic_store(&inside,false,seq_cst)
+    @atomic_store(&poke,true,seq_cst)
+    until(2,true,"the stick again")
+    @atomic_store(&writes,400,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&list[1]),"let go")
+    os_sleep_ms(50)
+    let heard = @atomic_load(&told,seq_cst)
+    let from = os_clock_ns()
+    drives.close_watcher(w)
+    t.check(os_clock_ns()-from < 200000000 && @atomic_load(&off,seq_cst) == 0,"the window closes at once")
+    let asked_then = @atomic_load(&drives.inventories,seq_cst)
+    drives.wait_for_all()
+    t.check(@atomic_load(&off,seq_cst) == 1,"and the drive is let go all the same")
+    t.check(@atomic_load(&told,seq_cst) == heard && @atomic_load(&drives.inventories,seq_cst) == asked_then,"nobody looks or tells after that")
 }
 fn has(name: *const u8, path: *const u8) -> bool {
     for &d in list[..n] { if str_equal(&d.name,name) && str_equal(&d.path,path) && !d.can_eject && !d.system { return true } }
@@ -260,6 +282,7 @@ fn without_service() {
     for i in 0..1000 { if drives.read_list(w,list[..],&n) { break }; os_sleep_ms(5) }
     t.check(n == 3 && has("HD","/home/sam/HD") && has("My NVME","/home/sam/My NVME"),"drives without UDisks2")
     drives.close_watcher(w)
+    drives.wait_for_all()
 }
 fn drive_kinds() {
     var q = drives.Whole { optical:true }
@@ -297,7 +320,7 @@ fn main() -> i64 {
     if w != null {
         stick()
         built_in()
-        drives.close_watcher(w)
+        closing()
     } else { t.check(false,"the watcher") }
     @atomic_store(&ending,true,seq_cst)
     let _ = thread_join(&mock)

@@ -2,6 +2,7 @@
 // watched, no change is missed, and nothing keeps the window awake.
 import std.mem
 import std.os
+import explorer.drives as drives
 import explorer.pane as pn
 import explorer.painter as painter
 import explorer.views as views
@@ -134,5 +135,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     t.check(!bell.hear(&never,1),"a bell that does not ring")
     trial.close(w)
     window.sweep()
+    drives.wait_for_all()
     return t.result()
 }
