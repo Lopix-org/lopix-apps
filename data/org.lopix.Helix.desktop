@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Helix
+GenericName=Archive Manager
+Comment=Create, browse and extract ZIP archives
+Exec=helix -- %F
+Icon=org.lopix.Helix
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=archive;zip;compress;extract;unpack;
+MimeType=application/zip;
+StartupWMClass=org.lopix.Helix

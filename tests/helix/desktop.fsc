@@ -1,0 +1,82 @@
+// Two real Explorer menu actions and an ordinary Open with on a private desktop.
+import std.io
+import std.os
+import std.process
+import explorer.world as world
+import helix.about as about
+import help.desk as desk
+import help.check as t
+import lopix.files.handlers as handlers
+
+const FOLDER = "/tmp/home/Trips"
+const FILE = "/tmp/home/Trips/Trip notes.txt"
+const ARCHIVE = "/tmp/home/Trips/Trip notes.zip"
+const RESTORED = "/tmp/home/Trips/Trip notes/Trip notes.txt"
+const NOTE = "Train at eight, return at four."
+const TITLE = "Trip notes.zip – Helix"
+
+fn choose(id: u32, tile: i64, name: *const u8) {
+    // In a 1060 × 680 Explorer window, just as in tests/explorer/desktop.
+    var left: i64
+    var top: i64
+    desk.origin(id,&left,&top)
+    desk.click(left+280+tile*120,top+95,3)
+    os_sleep_ms(200)
+    // Open, Open with, then the first of the archive actions.
+    desk.key(0xff50)
+    desk.key(desk.DOWN)
+    desk.key(desk.DOWN)
+    desk.shot(name)
+    desk.key(desk.ENTER)
+}
+fn use_it() -> bool {
+    let args = ["/apps/explorer",FOLDER]
+    let p = desk.run(args[..])
+    if p == null { return desk.fail("start Explorer") }
+    defer proc_close(p)
+    let id = desk.window("org.lopix.Explorer",0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,"Trips – Explorer") ||
+        !desk.place(id,430,150,1060,680) { return desk.fail("open Trips") }
+
+    choose(id,0,"compress-menu")
+    let first = desk.window(about.ID,0)
+    if first == 0 || !desk.active(first) || !desk.titled(first,"New archive – Helix") ||
+        world.there(ARCHIVE) { return desk.fail("review before compressing") }
+    desk.shot("create")
+    desk.key(desk.ENTER)
+    if !desk.titled(first,TITLE) || !world.there(ARCHIVE) { return desk.fail("create ZIP") }
+    desk.shot("browse")
+    desk.ask_to_close(first)
+    if !desk.active(id) { return desk.fail("back to Trips") }
+
+    // Explorer's folder watch now shows the ZIP next to the original.
+    choose(id,1,"extract-menu")
+    let second = desk.window(about.ID,0)
+    if second == 0 || !desk.active(second) || !desk.titled(second,TITLE) ||
+        world.there(RESTORED) { return desk.fail("review before extracting") }
+    desk.shot("extract")
+    desk.key(desk.ENTER)
+    if !desk.has(RESTORED,NOTE) || !world.has(FILE,NOTE) { return desk.fail("round trip") }
+    desk.shot("restored")
+    desk.ask_to_close(second)
+    if !desk.active(id) { return desk.fail("back after extraction") }
+
+    if handlers.open_local(ARCHIVE,about.DESKTOP) != handlers.Result.Ok { return desk.fail("Open with Helix") }
+    let third = desk.window(about.ID,0)
+    if third == 0 || !desk.active(third) || !desk.titled(third,TITLE) { return desk.fail("open ZIP by MIME type") }
+    desk.ask_to_close(third)
+    if !desk.active(id) { return desk.fail("return from Helix") }
+    desk.ask_to_close(id)
+    return desk.ended(p) || desk.fail("close Explorer")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 2 }
+    world.safe()
+    world.folder(FOLDER)
+    world.file(FILE,NOTE)
+    if !desk.open(argv[1]) { return 2 }
+    defer desk.close()
+    if !use_it() || t.result() != 0 { desk.shot("failed"); return 1 }
+    io_print("Explorer and Helix work under "); io_println(argv[1])
+    return 0
+}

@@ -1,0 +1,44 @@
+import explorer.archives as archives
+import explorer.listing as listing
+import explorer.pane as pn
+import shared.disk as disk
+import help.check as test
+import lopix.ui.long_rows
+
+var pane: pn.Pane
+var entries: [2]listing.Entry
+var order: [2]i32
+fn check(create: bool, extract: bool, why: *const u8) {
+    let now = archives.offer(&pane,false)
+    test.check(now.create == create && now.extract == extract,why)
+}
+fn main() -> i64 {
+    test.check(archives.zip("Trip.ZiP") && !archives.zip("Trip.zip.txt") && !archives.zip("zip"),"Only ZIP endings")
+    entries[0] = listing.Entry { name:"Trip.ZiP",kind:disk.Kind.File }
+    entries[1] = listing.Entry { name:"Folder.zip",folder:true,kind:disk.Kind.Folder }
+    order[1] = 1
+    pane.l.at = &entries[0]
+    pane.l.rows = &order[0]
+    pane.l.row_count = 2
+    let _ = long_reset(&pane.rows,2)
+    defer long_close(&pane.rows)
+    check(false,false,"No selection")
+    long_add(&pane.rows,0)
+    pn.tally(&pane)
+    check(true,true,"One local ZIP")
+    test.check(!archives.offer(&pane,true).create,"No archive handoff as administrator")
+    pane.show = pn.Show.Trash
+    check(false,false,"No handoff from trash")
+    pane.show = pn.Show.Search
+    check(true,true,"Local search result")
+    long_add(&pane.rows,1)
+    pn.tally(&pane)
+    check(true,false,"Several entries can only be compressed")
+    entries[0].kind = disk.Kind.Link
+    check(false,false,"A link invalidates the whole selection")
+    let _ = long_reset(&pane.rows,2)
+    long_add(&pane.rows,1)
+    pn.tally(&pane)
+    check(true,false,"A folder called Folder.zip")
+    return test.result()
+}

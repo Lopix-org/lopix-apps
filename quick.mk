@@ -39,8 +39,8 @@ speed/larp speed/explorer: speed/%: $(BUILD)/tests/%/speed
 		--ro-bind $(abspath tests) /tests /usr/bin/timeout 120 /suite/tests/$*/speed
 
 # The windows without a display, in both themes and at two sizes. WINDOWS=larp for one.
-LOOKS := 100-dark 100-light 200-dark
-WINDOWS ?= larp explorer lopad
+LOOKS := 100-dark 100-light 200-dark 200-light
+WINDOWS ?= $(APPS)
 PICTURES := $(foreach w,$(WINDOWS),$(LOOKS:%=pictures/$(w)/%))
 .PHONY: pictures $(PICTURES)
 pictures: $(PICTURES)

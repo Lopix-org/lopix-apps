@@ -1,4 +1,4 @@
-# Lopix apps: Larp, Explorer and Lopad. Quick tests: make -f quick.mk quick
+# Lopix apps. Quick tests: make -f quick.mk quick
 include dependencies.lock
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
@@ -19,18 +19,21 @@ ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr -
 PREFIX ?= /usr/local
 SHARE := $(DESTDIR)$(PREFIX)/share
 
-.PHONY: all clean larp explorer lopad run run-larp run-explorer run-lopad install install-larp install-explorer install-lopad
-all: larp explorer lopad
-larp explorer lopad: %: $(BUILD)/src/%/main
+APPS := larp explorer lopad crisp helix
+.PHONY: all clean $(APPS) run $(APPS:%=run-%) install $(APPS:%=install-%)
+all: $(APPS)
+$(APPS): %: $(BUILD)/src/%/main
 # Opens it on your desktop: make run-explorer
 run: run-larp
-run-larp run-explorer run-lopad: run-%: %
+$(APPS:%=run-%): run-%: %
 	$(BUILD)/src/$*/main
-install: install-larp install-explorer install-lopad
+install: $(APPS:%=install-%)
 NAME_larp := Larp
 NAME_explorer := Explorer
 NAME_lopad := Lopad
-install-larp install-explorer install-lopad: install-%: %
+NAME_crisp := Crisp
+NAME_helix := Helix
+$(APPS:%=install-%): install-%: %
 	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
 	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg
@@ -61,6 +64,10 @@ $(LIBS)/.ready: dependencies.lock
 	tar -xf $(LIBS).tar -C $(LIBS)
 	rm $(LIBS).tar
 	touch $@
+$(BUILD)/src/crisp/main $(BUILD)/tests/crisp/window $(BUILD)/tests/crisp/desktop: data/org.lopix.Crisp.svg
+$(BUILD)/src/helix/main $(BUILD)/tests/helix/window $(BUILD)/tests/helix/desktop: data/org.lopix.Helix.svg
+$(BUILD)/tests/crisp/window $(BUILD)/tests/crisp/desktop: tests/crisp/fixtures.fsc tests/crisp/shore.svg
+$(APPS:%=$(BUILD)/tests/%/desktop): tests/help/desk.fsc
 $(BUILD)/%: %.fsc $(SOURCES) $(LIBS)/.ready Makefile
 	mkdir -p $(@D)
 	$(COMPILE) $< -o $@.tmp

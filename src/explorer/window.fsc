@@ -5,6 +5,7 @@ import std.math
 import std.mem
 import explorer.about as about
 import explorer.admin as admin
+import explorer.archives as archives
 import shared.apps as apps
 import explorer.commands as commands
 import explorer.drives as drives
@@ -58,6 +59,8 @@ enum Id {
     Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, WatchOne, WatchTwo,
     // Administrator mode.
     Mode, Leave, Admin, ModeTold,
+    // Commands supplied by Helix.
+    Compress, Extract,
     Undone = 1000,
 }
 const TABS = 32
@@ -1516,6 +1519,12 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         n += 1
     }
     if p.show == pn.Show.Search { rows[n] = item(Id.Show,icons.Icon.Files,"Show in its folder",null); n += 1 }
+    let offer = archives.offer(p,m.office != null || m.called != null)
+    if offer.create && archives.installed() {
+        rows[n] = line(3); n += 1
+        if offer.extract { rows[n] = item(Id.Extract,icons.Icon.Download,"Extract to…",null); n += 1 }
+        rows[n] = item(Id.Compress,icons.Icon.Layers,"Compress…",null); n += 1
+    }
     rows[n] = line(1)
     rows[n+1] = item(Id.Cut,icons.Icon.Cut,"Cut","Ctrl+X")
     rows[n+2] = item(Id.Copy,icons.Icon.Copy,"Copy","Ctrl+C")

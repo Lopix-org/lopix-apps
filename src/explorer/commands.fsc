@@ -4,6 +4,7 @@ import std.math
 import std.mem
 import explorer.about as about
 import explorer.admin as admin
+import explorer.archives as archives
 import shared.apps as apps
 import explorer.drives as drives
 import explorer.listing as listing
@@ -463,6 +464,17 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.OpenWindow => { for path in pn.chosen(p,w) { window.open_window(m,w,path); break } }
         window.Id.With => { if a.row >= 1 && a.row <= m.fit_count { start_app(w,&m.fits[a.row-1].id,pn.chosen(p,w)) } }
         window.Id.Choose => { sheets.open_chooser(m,w,p) }
+        window.Id.Compress,window.Id.Extract => {
+            let offer = archives.offer(p,m.office != null || m.called != null)
+            let extract = a.id == window.Id.Extract
+            if !offer.create || (extract && !offer.extract) { return }
+            let paths = pn.chosen(p,w)
+            if paths.len != p.chosen {
+                kit.notice(w,a.id,"The whole selection could not be read",null)
+            } else if archives.launch(paths,extract) != handlers.Result.Ok {
+                kit.notice(w,a.id,"Helix could not be started with this selection",null)
+            }
+        }
         window.Id.Show => {
             var path: names.Path
             var folder: names.Path

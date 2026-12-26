@@ -1,0 +1,68 @@
+// Test the container reader on a fresh software capture of the private desktop.
+import help.desk as desk
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.media.mp4 as mp4
+
+fn virtual_audio() -> bool {
+    if fs_mkdir_p("/tmp/home/.config/pipewire/pipewire.conf.d",448) != 0 { return false }
+    let settings = "context.objects = [ { factory = adapter args = { factory.name = support.null-audio-sink node.name = test-sink media.class = Audio/Sink object.linger = true audio.position = [ FL FR ] } } ]\n"
+    if !desk.file("/tmp/home/.config/pipewire/pipewire.conf.d/virtual.conf",settings[..str_len(settings)]) { return false }
+    if !desk.helper(["/usr/bin/pipewire"][..]) { return false }
+    for i in 0..300 {
+        if fs_exists("/tmp/runtime/pipewire-0") { return desk.helper(["/usr/bin/wireplumber"][..]) }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn capture() -> bool {
+    let args = ["/recorder","--region","0,0,480,270","--out-dir","/tmp/home","--filename","recording.mp4","--quiet","--sound"]
+    let p = desk.run(args[..])
+    if p == null { return false }
+    defer proc_close(p)
+    for i in 0..95 { desk.go(i*4+5,40+i*2); os_sleep_ms(22) }
+    let stop = desk.run(["/recorder","--stop"][..])
+    if stop == null { return false }
+    defer proc_close(stop)
+    return desk.ended(stop) && desk.ended(p)
+}
+fn inspect() -> bool {
+    let fd = os_open("/tmp/home/recording.mp4",0,0)
+    if fd < 0 { return desk.fail("recorded file") }
+    defer os_close(fd)
+    var movie: mp4.Movie
+    var video: [1024]mp4.Sample
+    var audio: [2048]mp4.Sample
+    let status = mp4.scan_file(fd,video[..],audio[..],&movie)
+    if status != mp4.Status.Ready || movie.fragments < 2 || movie.video.width != 480 ||
+        movie.video.height != 270 || movie.video.count <= 0 || movie.audio.count <= 0 {
+        return desk.fail("Recorder video and audio tracks")
+    }
+    // Seek into the last second, then read from the preceding keyframe.
+    let at = movie.video.end-movie.video.scale/2
+    let target = mp4.seek(&movie.video,video[..],at)
+    let sound = mp4.seek(&movie.audio,audio[..],at*movie.audio.scale/movie.video.scale)
+    var buf: [65536]u8
+    if target < 0 || sound < 0 || !mp4.read_sample(fd,&audio[sound],buf[..]) { return desk.fail("seek audio") }
+    let start = video[target].sync
+    if start < 0 || start > target || video[target].time > at { return desk.fail("seek video") }
+    for i in start..target+1 {
+        if !mp4.read_sample(fd,&video[i],buf[..]) ||
+            !mp4.avc_sample(&movie.video,buf[..video[i].size],i == start) { return desk.fail("read video") }
+    }
+    io_print("Recorder MP4 indexed and sought, video samples "); io_print_i64(movie.video.count)
+    io_print(", audio packets "); io_print_i64(movie.audio.count); io_println("")
+    return true
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !desk.open("lopix") { return 1 }
+    defer desk.close()
+    if !virtual_audio() { desk.fail("virtual sound device"); return 1 }
+    if !capture() { desk.fail("private Recorder session"); return 1 }
+    if !inspect() { return 1 }
+    return 0
+}

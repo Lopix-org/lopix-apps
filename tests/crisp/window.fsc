@@ -1,4 +1,5 @@
 // An actual kit window, including the separate picture helper. No display.
+import std.io
 import std.mem
 import std.os
 import std.sync
@@ -143,6 +144,12 @@ fn drop_and_recover() {
     t.check(opened(chosen[1]) && kit.image_info(&m.image).wide == 600,"progressive JPEG")
     trial.key(w,'o',COMMAND_CTRL)
     t.check(trial.answer_file(w,kit.FileEnd.Cancelled,chosen[..0]) && opened(chosen[1]),"cancel preserves selection")
+    // The kit's transparent four-color WebP fixture, through the actual viewer.
+    let web = ["/tests/crisp/clear.webp",files.LAKE]
+    t.check(trial.drop(w,0,0,web[..],""[..],kit.DropKind.Copy) && opened(web[0]),"drop WebP")
+    let info = kit.image_info(&m.image)
+    if info.why == Why.NoWebp { io_println("WebP unavailable on this system") }
+    else { t.check(info.there && info.format == Format.Webp && info.wide == 96 && info.high == 64,"WebP dimensions") }
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     kit.picture_helper()

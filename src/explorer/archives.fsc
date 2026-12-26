@@ -1,0 +1,42 @@
+// Explorer offers operations on this selection. Only Helix reads the archive.
+import std.mem
+import explorer.listing as listing
+import explorer.pane as pn
+import lopix.files.handlers as handlers
+import lopix.ui.long_rows
+import shared.disk as disk
+
+const ENTRY = "org.lopix.Helix.desktop"
+const PROGRAM = "helix"
+struct Offer { create: bool, extract: bool }
+
+fn zip(name: *const u8) -> bool {
+    let n = str_len(name)
+    return n >= 4 && name[n-4] == '.' && (name[n-3] | 32) == 'z' &&
+        (name[n-2] | 32) == 'i' && (name[n-1] | 32) == 'p'
+}
+fn offer(p: *pn.Pane, administrator: bool) -> Offer {
+    if administrator || p.show == pn.Show.Trash || p.state != pn.State.Ready || p.chosen < 1 { return Offer {} }
+    var at = long_next_selected(&p.rows,0)
+    var n = 0
+    var extract = false
+    while at >= 0 {
+        if at >= p.l.row_count { return Offer {} }
+        let e = listing.row(&p.l,at)
+        if e.kind != disk.Kind.File && e.kind != disk.Kind.Folder { return Offer {} }
+        if p.chosen == 1 && e.kind == disk.Kind.File { extract = zip(e.name) }
+        n += 1
+        at = long_next_selected(&p.rows,at+1)
+    }
+    if n != p.chosen { return Offer {} }
+    return Offer { create:true,extract:extract }
+}
+fn installed() -> bool { return handlers.direct(ENTRY,PROGRAM) }
+fn launch(paths: []const *const u8, extract: bool) -> handlers.Result {
+    var mode = "--create"
+    if extract {
+        if paths.len != 1 || !zip(paths[0]) { return handlers.Result.Invalid }
+        mode = "--extract"
+    }
+    return handlers.launch_mode(ENTRY,PROGRAM,mode,paths)
+}

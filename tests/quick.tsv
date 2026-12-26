@@ -10,8 +10,13 @@ explorer/pictures
 explorer/drives
 explorer/admin
 explorer/window
+explorer/archives
 larp/window
 lopad/codec
 lopad/document
 lopad/window
 lopad/keeper
+crisp/sequence
+crisp/window
+helix/archive
+helix/window

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Crisp
+GenericName=Image Viewer
+Comment=View pictures and browse the rest of the folder
+Exec=crisp -- %F
+Icon=org.lopix.Crisp
+Terminal=false
+Categories=Graphics;Viewer;
+Keywords=photo;picture;image;zoom;animation;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/svg+xml;
+StartupWMClass=org.lopix.Crisp
