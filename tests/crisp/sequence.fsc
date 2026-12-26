@@ -1,8 +1,10 @@
 // Selection and folder order without a window, using only a private tmpfs.
 import std.mem
+import crisp.rotate as rotate
 import crisp.sequence as seq
 import explorer.world as world
 import help.check as t
+import lopix.pictures.decoder as decoder
 import shared.names as names
 
 const DIR = "/tmp/home/roll"
@@ -10,8 +12,26 @@ const TEN = "/tmp/home/roll/frame10.jpg"
 const TWO = "/tmp/home/roll/Frame2.JPG"
 const ONE = "/tmp/home/roll/Frame1.png"
 
+fn rotation() {
+    var dots: [3*19]u32
+    for i in 0..dots[..].len { dots[i] = i as u32 }
+    var p = decoder.Picture { memory:&dots as *u8,bytes:dots[..].len*4,wide:3,high:19,whole_wide:3,whole_high:19 }
+    let turned = rotate.pixels(&p,true)
+    if turned == null { t.check(false,"right turn"); return }
+    defer heap_free(turned as *u8)
+    t.check(turned[0] == 54 && turned[18] == 0 && turned[56] == 2,"turns across bands")
+    p.memory = turned as *u8
+    p.wide = 19; p.whole_wide = 19; p.high = 3; p.whole_high = 3
+    let back = rotate.pixels(&p,false)
+    if back == null { t.check(false,"left turn"); return }
+    defer heap_free(back as *u8)
+    t.check(mem_cmp_bytes(back as *const u8,&dots as *const u8,dots[..].len*4) == 0,"left reverses right")
+    p.bytes -= 1
+    t.check(!rotate.possible(&p),"only complete rows")
+}
 fn main() -> i64 {
     world.safe()
+    rotation()
     world.folder(DIR)
     world.file(TEN,"")
     world.file(TWO,"")
@@ -50,5 +70,11 @@ fn main() -> i64 {
     stop = true
     t.check(!seq.read_folder(&next,&folder,&leaf,&stop),"cancelled scan")
     t.check(seq.candidate("a.WEBP"[..]) && !seq.candidate("a.jpg.bak"[..]),"only known picture suffixes")
+    for name in ["a.mp4","b.M4V","c.MKV","d.webm","e.mov"] {
+        let s = name[..str_len(name)]
+        t.check(seq.candidate(s) && seq.video(s),"known video suffix")
+    }
+    t.check(!seq.candidate("f.avi"[..]) && !seq.candidate(".movie.mp4"[..]) && !seq.video("/films.mp4/trip"[..]) &&
+        !seq.video("/films/trip.mp4.svg"[..]),"only the last suffix of the file")
     return t.result()
 }

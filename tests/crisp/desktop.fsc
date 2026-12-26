@@ -1,4 +1,5 @@
 // Keyboard and window-manager behavior in the private desktop of desktop.mk.
+import std.fs
 import std.io
 import std.mem
 import std.os
@@ -26,6 +27,30 @@ fn fullscreen(id: u32, want: bool) -> bool {
         os_sleep_ms(10)
     }
     return false
+}
+fn video() -> bool {
+    if !fs_exists(files.SILENT) { return true }
+    let files_in_order = ["/apps/crisp","--",files.LAKE,files.SILENT,files.SOUTH]
+    let p = desk.run(files_in_order[..])
+    if p == null { return desk.fail("start Crisp with a mixed selection") }
+    defer proc_close(p)
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,NORTH) { return desk.fail("first picture before a movie") }
+    if !desk.place(id,480,150,960,620) { return desk.fail("movie window size") }
+    desk.key(0xff56)
+    if !desk.titled(id,"silent.mp4 — Crisp") { return desk.fail("movie after picture") }
+    desk.shot("crisp-video")
+    desk.key(' ')
+    desk.key(0xff51)
+    desk.key(0xffc8)
+    if !fullscreen(id,true) || !desk.titled(id,"silent.mp4 — Crisp") { return desk.fail("Left seeks within the movie") }
+    desk.shot("crisp-video-fullscreen")
+    desk.key(desk.ESCAPE)
+    if !fullscreen(id,false) { return desk.fail("Escape leaves fullscreen video") }
+    desk.key(0xff56)
+    if !desk.titled(id,SOUTH) { return desk.fail("picture after movie") }
+    desk.ctrl('w')
+    return desk.ended(p) || desk.fail("close mixed selection")
 }
 fn use_it() -> bool {
     // One relative path. Right goes to the picture discovered in its folder.
@@ -72,7 +97,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     files.pictures()
     if !desk.open(argv[1]) { return 2 }
     defer desk.close()
-    if !use_it() || t.result() != 0 { desk.shot("failed"); return 1 }
+    if !use_it() || !video() || t.result() != 0 { desk.shot("failed"); return 1 }
     io_print("Crisp works under "); io_println(argv[1])
     return 0
 }

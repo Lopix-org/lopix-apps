@@ -1,9 +1,12 @@
 // An actual kit window, including the separate picture helper. No display.
+import std.fs
 import std.io
 import std.mem
 import std.os
 import std.sync
+import crisp.controls as controls
 import crisp.fixtures as files
+import crisp.player as player
 import crisp.sequence as seq
 import crisp.window as window
 import explorer.world as world
@@ -142,6 +145,11 @@ fn drop_and_recover() {
     t.check(trial.wait_images(w) && kit.image_info(&m.image).format == Format.Png,"clipboard holds a PNG")
     trial.key(w,0xff56,0)
     t.check(opened(chosen[1]) && kit.image_info(&m.image).wide == 600,"progressive JPEG")
+    trial.key(w,'r',COMMAND_CTRL)
+    let rotated = window.picture_info(&m)
+    t.check(rotated.wide == 400 && rotated.high == 600 && rotated.format == Format.Jpeg,"rotate the view right")
+    trial.key(w,'r',COMMAND_CTRL|COMMAND_SHIFT)
+    t.check(window.picture_info(&m).wide == 600 && window.picture_info(&m).high == 400,"rotate back")
     trial.key(w,'o',COMMAND_CTRL)
     t.check(trial.answer_file(w,kit.FileEnd.Cancelled,chosen[..0]) && opened(chosen[1]),"cancel preserves selection")
     // The kit's transparent four-color WebP fixture, through the actual viewer.
@@ -151,7 +159,81 @@ fn drop_and_recover() {
     if info.why == Why.NoWebp { io_println("WebP unavailable on this system") }
     else { t.check(info.there && info.format == Format.Webp && info.wide == 96 && info.high == 64,"WebP dimensions") }
 }
+// Wait for the worker and the kit, including a change in device size while paused.
+fn frame() -> bool {
+    let v = &m.video
+    let end = kit.now()+5000
+    while v.active && kit.now() < end {
+        trial.ring(w,controls.Id.Poll)
+        trial.settle(w)
+        let problem = controls.error(v)
+        if problem != null { io_eprintln(problem); return false }
+        if controls.ready(v) && !v.player.seeking && v.screen.shown == v.player.frame { return true }
+        os_sleep_ms(2)
+    }
+    return false
+}
+// The recordings contain three colored regions. Inspect the actual shared
+// frame, not the player's source memory or the pixels behind the stage.
+fn colors() -> bool {
+    var small: [576]u32
+    if !kit.stage_small(&m.video.screen.stage,small[..],32,18) { return false }
+    let red = small[32*6+4]
+    let green = small[32*6+16]
+    let blue = small[32*6+27]
+    return ((red >> 16) & 255) > 140 && (red & 255) < 100 &&
+        ((green >> 8) & 255) > 140 && (green & 255) < 100 &&
+        (blue & 255) > 140 && ((blue >> 16) & 255) < 100
+}
+fn videos() {
+    world.file(files.BROKEN,"not a movie")
+    let bad = [files.BROKEN,files.LAKE]
+    t.check(trial.drop(w,0,0,bad[..],""[..],kit.DropKind.Copy),"drop a damaged movie")
+    let v = &m.video
+    let end = kit.now()+5000
+    while controls.error(v) == null && kit.now() < end && trial.ring(w,controls.Id.Poll) { os_sleep_ms(2) }
+    t.check(v.active && controls.error(v) != null && trial.spot(w,window.Id.Retry,1).w > 0,"playback issue with a way out")
+    picture("crisp-video-error")
+    trial.key(w,0xff56,0)
+    t.check(!v.active && opened(files.LAKE),"picture after video error")
+    if !fs_exists(files.SILENT) || !fs_exists(files.SOUND) { return }
+    let movies = [files.SILENT,files.SOUND,files.LAKE]
+    t.check(trial.drop(w,0,0,movies[..],""[..],kit.DropKind.Copy),"drop a mixed selection")
+    if !frame() { t.check(false,"first decoded frame"); return }
+    let p = &v.player
+    t.check(colors() && p.duration > 0 && !p.has_audio && !p.audio,"silent capture through the stage")
+    t.check(trial.spot(w,controls.Id.Play,1).w > 0 && trial.spot(w,controls.Id.Seek,1).w > 0 &&
+        trial.spot(w,controls.Id.Mute,1).w == 0 && trial.spot(w,window.Id.Zoom,1).w == 0,"silent transport")
+    trial.key(w,' ',0)
+    t.check(!p.playing,"pause with Space")
+    trial.key(w,'i',COMMAND_CTRL)
+    let title = trial.question(w)
+    t.check(title != null && str_equal(title,"silent.mp4"),"movie information")
+    trial.answer(w,0)
+    let when_paused = p.position
+    trial.resize(w,420*scale/100,320*scale/100)
+    t.check(frame() && colors() && p.position == when_paused,"refit the same frame when paused")
+    trial.resize(w,1100*scale/100,710*scale/100)
+    t.check(frame() && colors() && p.position == when_paused,"grow the buffers without resuming")
+    trial.click(w,controls.Id.Seek,1)
+    t.check(frame() && !p.playing && p.position > p.duration/4 && p.position < p.duration*3/4,"seek in the middle without playing")
+    kit.focus(w,controls.Id.Movie)
+    trial.settle(w)
+    trial.key(w,0xff51,0)
+    t.check(frame() && p.position == 0 && m.viewer.list.index == 0,"seek back to the beginning")
+    trial.click(w,controls.Id.Play,1)
+    t.check(p.playing,"resume with the play button")
+    trial.key(w,0xff56,0)
+    t.check(frame() && p.has_audio && !p.audio && p.warning != null && colors(),"no audio service leaves the video usable")
+    t.check(trial.spot(w,controls.Id.Volume,1).w == 0,"hide an unavailable volume control")
+    trial.key(w,0xff56,0)
+    t.check(!v.active && opened(files.LAKE) && !trial.ring(w,controls.Id.Poll),"leave video and stop its clock")
+    trial.key(w,0xff55,0)
+    trial.key(w,0xff56,0)
+    t.check(!v.active && opened(files.LAKE) && kit.image_info(&m.image).there,"leaving during video startup")
+}
 fn main(argc: i64, argv: **u8) -> i64 {
+    player.helper()
     kit.picture_helper()
     mem_enable_mt()
     world.safe()
@@ -169,5 +251,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     defer trial.close(w)
     files_and_controls()
     drop_and_recover()
+    videos()
     return t.result()
 }

@@ -1,5 +1,5 @@
 // Names stay as bytes. A selection is in the order in which it came. Only
-// a file opened on its own gets the other pictures of its folder.
+// a file opened on its own gets the other pictures and videos of its folder.
 import std.mem
 import lopix.files.kinds as kinds
 import shared.bag
@@ -32,13 +32,27 @@ fn select(s: *Sequence, files: []const *const u8) -> bool {
     *s = q
     return true
 }
-// Only a hint for neighbors. Files opened explicitly always reach the decoder.
+fn ending(path: []const u8) -> []const u8 {
+    for i in 0..path.len rev {
+        if path[i] == '/' { break }
+        if path[i] == '.' { return path[i+1..] }
+    }
+    return path[..0]
+}
+fn movie_type(ext: []const u8) -> *const u8 {
+    if kinds.is_one_of("mp4",ext) { return "MP4" }
+    if kinds.is_one_of("m4v",ext) { return "M4V" }
+    if kinds.is_one_of("mkv",ext) { return "Matroska" }
+    if kinds.is_one_of("webm",ext) { return "WebM" }
+    if kinds.is_one_of("mov",ext) { return "MOV" }
+    return null
+}
+fn video(path: []const u8) -> bool { return movie_type(ending(path)) != null }
+// Only a hint for neighbors. Files opened explicitly always reach a decoder.
 fn candidate(name: []const u8) -> bool {
     if name.len < 3 || name[0] == '.' { return false }
-    for i in 1..name.len rev {
-        if name[i] == '.' { return kinds.is_one_of("png jpeg jpg jpe jfif gif webp svg",name[i+1..]) }
-    }
-    return false
+    let ext = ending(name)
+    return kinds.is_one_of("png jpeg jpg jpe jfif gif webp svg",ext) || movie_type(ext) != null
 }
 fn digit(b: u8) -> bool { return b >= '0' && b <= '9' }
 fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }

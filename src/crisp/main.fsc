@@ -2,17 +2,19 @@
 import std.io
 import std.mem
 import crisp.about as about
+import crisp.player as player
 import crisp.window as window
 import lopix.app.kit as kit
 
 var model: window.Model
 fn main(argc: i64, argv: **u8) -> i64 {
+    player.helper()
     kit.picture_helper()
     let n = kit.arguments(argc,argv)
     var first = 1
     if n > 1 {
         if str_equal(argv[1],"--help") || str_equal(argv[1],"-h") {
-            io_println("crisp [--] [FILE...]\nOpen one picture to browse its folder, or several to browse just those files.")
+            io_println("crisp [--] [FILE...]\nOpen one picture or video to browse its folder, or several to browse just those files.")
             return 0
         }
         if str_equal(argv[1],"--version") { io_print("crisp "); io_println(about.VERSION); return 0 }

@@ -1,0 +1,197 @@
+// Video transport, driven by the player's clock. The sliders belong to the
+// kit. A drag previews the requested time and only its release seeks.
+import std.math
+import crisp.frames as frames
+import crisp.player as player
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.stage
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.metrics
+import lopix.ui.commands
+import lopix.ui.image_view as view
+import lopix.ui.slider
+import shared.text as txt
+
+enum Id { Movie = 100, Play, Mute, Seek, Volume, Before, Ahead, Lower, Raise, Elapsed, Duration, Poll }
+struct Video {
+    active: bool, player: player.Player, screen: frames.Screen,
+    warned: bool, next_update: i64, target: i64,
+}
+fn close(v: *Video, w: *kit.Window) {
+    if !v.active { return }
+    kit.cancel(w,Id.Poll)
+    frames.close(&v.screen)
+    player.close(&v.player)
+    v.active = false
+}
+fn error(v: *const Video) -> *const u8 {
+    if v.screen.failed { return "Crisp could not display the video on this screen." }
+    return v.player.error
+}
+fn ready(v: *const Video) -> bool { return v.active && error(v) == null && v.player.frame > 0 }
+fn poll(v: *Video, w: *kit.Window, command: bool) {
+    if !v.active { return }
+    let p = &v.player
+    let first = p.frame == 0
+    let now = kit.now()
+    if p.error == null && !v.screen.failed {
+        player.turn(p,now)
+        frames.present(&v.screen,p)
+    }
+    if v.screen.failed {
+        player.close(p)
+        frames.close(&v.screen)
+        v.screen.failed = true
+    }
+    if error(v) != null { kit.cancel(w,Id.Poll); return }
+    if p.warning != null && !v.warned {
+        v.warned = true
+        kit.notice(w,0,p.warning,null)
+    }
+    if first && p.frame > 0 { kit.focus(w,Id.Movie) }
+    let busy = p.frame == 0 || p.playing || p.seeking
+    if busy { kit.after(w,Id.Poll,10) } else { kit.cancel(w,Id.Poll) }
+    // The stage presents independently. Only the time labels and slider
+    // need a new layout as the movie runs.
+    if !command && busy && (!first || p.frame == 0) && now < v.next_update { kit.still(w) }
+    else { v.next_update = now+100 }
+}
+fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
+    v.active = true
+    v.warned = false
+    v.target = -1
+    let spec = StageSpec { name:"Video",background:w.theme.deep,hear:hear,data:data }
+    if !kit.open_stage(w,&v.screen.stage,&spec) { v.screen.failed = true; return }
+    player.open(&v.player,path)
+    poll(v,w,true)
+}
+fn press(v: *Video, w: *kit.Window, id: i64) -> bool {
+    if !ready(v) { return false }
+    let p = &v.player
+    match id {
+        Id.Play => { player.toggle(p) }
+        Id.Before => { player.seek(p,max_i64(0,p.position-5000)) }
+        Id.Ahead => { player.seek(p,min_i64(p.duration,p.position+5000)) }
+        Id.Mute => { if p.audio { player.mute(p,!p.muted) } }
+        Id.Lower => { if p.audio { player.volume(p,max_i64(p.volume-5,0)) } }
+        Id.Raise => { if p.audio { player.volume(p,min_i64(p.volume+5,100)) } }
+        _ => { return false }
+    }
+    poll(v,w,true)
+    return true
+}
+fn change(v: *Video, w: *kit.Window, a: *const kit.Action) {
+    if !ready(v) { return }
+    let p = &v.player
+    if a.id == Id.Volume && p.audio && a.kind == kit.ActionKind.Change {
+        player.volume(p,a.value)
+        poll(v,w,true)
+    }
+    if a.id == Id.Seek {
+        v.target = -1
+        if w.state.capture.name == Id.Seek { v.target = a.value }
+        if a.kind == kit.ActionKind.Submit { player.seek(p,a.value); poll(v,w,true) }
+    }
+}
+fn hear(v: *Video, w: *kit.Window, e: *const StageEvent) -> bool {
+    match e.kind {
+        StageKind.Size,StageKind.Released,StageKind.Failed => {
+            frames.event(&v.screen,&v.player,e)
+            if v.screen.failed { kit.after(w,Id.Poll,0) }
+        }
+        StageKind.KeyDown => {
+            // A stage accepts text, so handle the two printable shortcuts here.
+            if e.mods != 0 || (e.sym != ' ' && e.sym != 'm') { return false }
+            if !e.repeat {
+                if e.sym == ' ' { press(v,w,Id.Play) } else { press(v,w,Id.Mute) }
+                kit.refresh(w)
+            }
+        }
+        _ => { return false }
+    }
+    return true
+}
+fn shortcut(v: *const Video, w: *kit.Window) {
+    if !ready(v) { return }
+    kit.shortcut(w,Id.Play,' ',0)
+    kit.shortcut(w,Id.Before,0xff51,0)
+    kit.shortcut(w,Id.Ahead,0xff53,0)
+    if v.player.audio {
+        kit.shortcut(w,Id.Mute,'m',0)
+        kit.shortcut(w,Id.Raise,0xff52,0)
+        kit.shortcut(w,Id.Lower,0xff54,0)
+    }
+}
+
+fn pair(t: *txt.Text, n: i64) {
+    if n < 10 { txt.add_byte(t,'0') }
+    txt.add_number(t,n)
+}
+fn time(t: *txt.Text, ms: i64) {
+    let s = max_i64(ms,0)/1000
+    if s >= 3600 { txt.add_number(t,s/3600); txt.add_byte(t,':'); pair(t,s/60%60) }
+    else { txt.add_number(t,s/60) }
+    txt.add_byte(t,':')
+    pair(t,s%60)
+}
+fn stamp(w: *kit.Window, ms: i64) -> *const u8 {
+    var buf: [32]u8
+    var t = txt.Text { at:&buf,room:32 }
+    time(&t,ms)
+    return kit.text(w,buf[..t.len])
+}
+fn clock(w: *kit.Window, id: Id, b: Box, s: *const u8) {
+    layouts.mark(w,b,layouts.Mark { name:s,style:TypeRole.Numeric,center:true })
+    layouts.speak(w,id,1,at.NativeRole.Label,s,b)
+}
+fn button(w: *kit.Window, b: Box, id: Id, name: *const u8, key: *const u8, icon: i64) {
+    let cmd = [Command { key:kit.key(id,1),part:CommandPart.Navigation,name:name,icon:icon,shortcut:key }]
+    layouts.place_tools(w,b,cmd[..],0,false)
+}
+fn bar(v: *const Video, w: *kit.Window, room: *Box) {
+    let p = &v.player
+    let g = kit.gap(w)
+    let h = kit.line(w)
+    let base = kit.cut_bottom(w,room,h+14)
+    layouts.ground(w,base,layouts.Ground { top:true })
+    kit.pane(w)
+    var row = Box { x:base.x+g,y:base.y+(base.h-h)/2,w:base.w-2*g,h:h }
+    let start = kit.cut_start(w,&row,h)
+    if p.playing { button(w,start,Id.Play,"Pause","Space",icons.Icon.Pause) }
+    else { button(w,start,Id.Play,"Play","Space",icons.Icon.Play) }
+    if p.audio {
+        if row.w >= 14*h {
+            let volume = SliderSpec { name:"Volume",unit:"%",value:p.volume,maximum:100,step:1,page:10 }
+            kit.slider(w,Id.Volume,kit.cut_end(w,&row,3*h),volume)
+        }
+        let sound = kit.cut_end(w,&row,h)
+        var label = "Mute"
+        if p.muted { label = "Unmute" }
+        button(w,sound,Id.Mute,label,"M",icons.volume_icon(p.volume,p.muted))
+        kit.cut_end(w,&row,g)
+    }
+    var at = p.position
+    if w.state.capture.name == Id.Seek && v.target >= 0 { at = v.target }
+    let end = stamp(w,p.duration)
+    let wide = layouts.measure(w,end,TypeRole.Numeric,0).w+2*g
+    clock(w,Id.Elapsed,kit.cut_start(w,&row,wide),stamp(w,at))
+    clock(w,Id.Duration,kit.cut_end(w,&row,wide),end)
+    let slider = SliderSpec { name:"Position",unit:" ms",minimum:0,maximum:p.duration,step:100,page:5000,value:at }
+    kit.slider(w,Id.Seek,row,slider)
+}
+fn show(v: *Video, w: *kit.Window, room: *Box) {
+    if !ready(v) {
+        let opening = layouts.Screen { id:Id.Movie,icon:icons.Icon.Video,title:"Opening video…" }
+        layouts.screen(w,*room,&opening)
+        return
+    }
+    bar(v,w,room)
+    let p = &v.player
+    let picture = view.image_draw_rect(*room,p.width,p.height,view.ImageFit.Contain)
+    layouts.ground(w,*room,layouts.Ground { tone:layouts.Tone.Deep })
+    kit.stage_background(&v.screen.stage,w.theme.deep)
+    kit.stage(w,Id.Movie,picture,&v.screen.stage)
+}

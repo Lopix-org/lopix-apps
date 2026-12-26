@@ -1,0 +1,31 @@
+// Rotate a complete still in memory, leaving the file alone. Reuse the
+// decoder's quarter-turn transform on the rows that it has already validated.
+import std.math
+import std.mem
+import lopix.pictures.decoder as decoder
+import lopix.pictures.kinds
+import lopix.pictures.sheet as sheets
+
+fn possible(p: *const decoder.Picture) -> bool {
+    return p.memory != null && p.format != Format.Svg && p.wide > 0 && p.high > 0 &&
+        p.wide == p.whole_wide && p.high == p.whole_high && !p.cut_off &&
+        p.wide <= min_i64(p.bytes,HEAP_MAX_ALLOC)/4/p.high
+}
+// Caller frees the result. Only one temporary buffer beyond the current view.
+fn pixels(p: *const decoder.Picture, right: bool) -> *u32 {
+    if !possible(p) { return null }
+    let size = p.wide*p.high*4
+    if size < 4 || size > HEAP_MAX_ALLOC || size > decoder.memory_free()/3 { return null }
+    let out = heap_alloc(size) as *u32
+    if out == null { return null }
+    var s = sheets.Sheet { small_wide:p.wide,small_high:p.high,out_wide:p.high,out_high:p.wide,out:out,turn:6 }
+    if !right { s.turn = 8 }
+    var row = 0
+    while row < p.high {
+        let end = min_i64(p.high,row+sheets.BAND)
+        s.band = (p.memory as *u32)+row*p.wide
+        sheets.turn_band(&s,row,end)
+        row = end
+    }
+    return out
+}

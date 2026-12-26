@@ -1,0 +1,91 @@
+// A stage holds a displayed frame until a newer one replaces it. Its three
+// slots are independent of the decoder. Only write into a released slot.
+import std.math
+import std.mem
+import crisp.player as player
+import lopix.app.kit as kit
+import lopix.app.stage
+import lopix.draw.canvas
+import lopix.ui.picture_view as views
+
+const BUFFERS = 3
+struct Slot {
+    memory: *u8, width: i64, height: i64, held: bool, dropping: bool,
+}
+struct Screen {
+    stage: Stage, slots: [BUFFERS]Slot, width: i64, height: i64,
+    shown: i64, failed: bool,
+}
+fn free(b: *Slot) {
+    if b.memory != null { @syscall(11,b.memory,b.width*b.height*4) }
+    *b = Slot {}
+}
+fn close(s: *Screen) {
+    kit.close_stage(&s.stage)
+    for &b in s.slots { free(b) }
+    *s = Screen {}
+}
+fn add(s: *Screen, i: i64) -> bool {
+    // Leave some room to grow when the window is being resized.
+    let w = (s.width+63) & ~63
+    let h = (s.height+63) & ~63
+    if w < 1 || h < 1 || w > 32767 || h > 32767 || w*h > 33554432 { return false }
+    let file = @syscall(319,"crisp-frame",1)
+    if file < 0 { return false }
+    defer @syscall(3,file)
+    let size = w*h*4
+    if @syscall(77,file,size) != 0 { return false }
+    let map = @syscall(9,0,size,3,1,file,0)
+    if map < 0 { return false }
+    let buffer = StageBuffer { number:i,file:file,width:w,height:h,stride:w*4 }
+    if !kit.stage_buffer(&s.stage,&buffer) { @syscall(11,map,size); return false }
+    s.slots[i] = Slot { memory:map as *u8,width:w,height:h }
+    return true
+}
+fn paint(b: *Slot, p: *const player.Player, w: i64, h: i64) -> bool {
+    if p.width < 1 || p.height < 1 || p.width > 32767 || p.height > 32767 { return false }
+    if p.width == w && p.height == h && b.width == w {
+        mem_copy_bytes(b.memory,p.pixels as *const u8,w*h*4)
+        return true
+    }
+    let surface = views.cairo_image_surface_create_for_data(b.memory,1,w as i32,h as i32,(b.width*4) as i32)
+    var c: Canvas
+    if !begin(surface,1.0,&c) { return false }
+    defer finish(&c)
+    // The stage fits the movie. Accounting for rounded device edges keeps
+    // the final row and column covered at fractional scales.
+    let scale = views.less(p.width as f64/w as f64,p.height as f64/h as f64)
+    views.lay(c.cr,Box { w:w,h:h },p.pixels,p.width,p.height,scale,0.0,0.0,false)
+    return flush(&c)
+}
+fn present(s: *Screen, p: *const player.Player) {
+    if s.failed || s.width < 1 || s.height < 1 || s.shown == p.frame || p.pixels == null { return }
+    for i, &b in s.slots {
+        if b.held || b.dropping { continue }
+        if b.memory != null && (b.width < s.width || b.height < s.height) {
+            b.dropping = kit.stage_drop_buffer(&s.stage,i)
+            if !b.dropping { s.failed = true; return }
+            continue
+        }
+        if b.memory == null && !add(s,i) { s.failed = true; return }
+        if !paint(b,p,s.width,s.height) ||
+            !kit.stage_present(&s.stage,i,s.width,s.height,(null as *const Box)[..0]) { s.failed = true; return }
+        b.held = true
+        s.shown = p.frame
+        return
+    }
+    // Wait for Released. If another frame arrives before it, take the latest.
+}
+fn event(s: *Screen, p: *const player.Player, e: *const StageEvent) {
+    match e.kind {
+        StageKind.Size => { s.width = e.width; s.height = e.height; s.shown = 0 }
+        StageKind.Released => {
+            if e.number < 0 || e.number >= BUFFERS { return }
+            let b = &s.slots[e.number]
+            if b.dropping { free(b) } else { b.held = false }
+        }
+        StageKind.Failed => { s.failed = true; return }
+        _ => { return }
+    }
+    present(s,p)
+}

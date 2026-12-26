@@ -8,6 +8,9 @@ const BEACON = "/tmp/home/Pictures/Beacon.gif"
 const CABIN = "/tmp/home/Pictures/Cabin.png"
 const BAD = "/tmp/home/Pictures/Unreadable.jpg"
 const MISSING = "/tmp/home/Pictures/Invisible.png"
+const BROKEN = "/tmp/home/Pictures/Broken.mp4"
+const SILENT = "/suite/silent.mp4"
+const SOUND = "/suite/colors.mp4"
 const DRAWING = @embed_bytes("shore.svg")
 
 fn pictures() {

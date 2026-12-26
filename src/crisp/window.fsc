@@ -3,6 +3,8 @@
 import std.math
 import std.mem
 import crisp.about as about
+import crisp.controls as controls
+import crisp.rotate as rotate
 import crisp.sequence as seq
 import crisp.viewer as viewer
 import lopix.access.bridge as at
@@ -11,6 +13,7 @@ import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.app.menu as menus
+import lopix.app.stage
 import lopix.draw.canvas
 import lopix.draw.icons as icons
 import lopix.files.handlers as handlers
@@ -33,12 +36,12 @@ import shared.words as words
 enum Id {
     Picture = 1, Open, Previous, Next, Position, Smaller, Zoom, Larger, Information, Full, More,
     Status, Empty, Copy, Reveal, Animation, Actual, Fit, Close, Retry, Opening, Details,
-    Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick,
+    Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick, Right, Left,
 }
 struct Model {
-    viewer: viewer.Viewer, image: images.ImageState,
+    viewer: viewer.Viewer, image: images.ImageState, video: controls.Video,
     name: [1024]u8, title: [1100]u8, size: [64]u8, field: fields.FieldState, wrong: *const u8,
-    others: [12]apps.App, count: i64, slideshow: bool,
+    others: [12]apps.App, count: i64, slideshow: bool, original: Format,
 }
 const LOGO = @embed_bytes("../../data/org.lopix.Crisp.svg")
 fn program() -> kit.Program {
@@ -53,7 +56,7 @@ fn loaded(data: *void) {
     let _ = kit.post_to(data as *kit.Window,&msg)
 }
 fn discover(m: *Model, w: *kit.Window) {
-    if !viewer.start(&m.viewer,loaded,w as *void) { kit.notice(w,0,"Could not list the other pictures.",null) }
+    if !viewer.start(&m.viewer,loaded,w as *void) { kit.notice(w,0,"Could not list the other files.",null) }
 }
 fn finish(m: *Model, w: *kit.Window) {
     let v = &m.viewer
@@ -63,8 +66,17 @@ fn finish(m: *Model, w: *kit.Window) {
     if v.again { v.again = false; discover(m,w) }
 }
 fn slide(m: *Model, w: *kit.Window, on: bool) {
-    m.slideshow = on && m.viewer.list.paths.count > 1
+    m.slideshow = on && !m.video.active && m.viewer.list.paths.count > 1
     if m.slideshow { kit.after(w,Id.Tick,5000) } else { kit.cancel(w,Id.Tick) }
+}
+fn stage_event(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let m = data as *Model
+    if e.kind == StageKind.Down && e.button == 3 { more(m,w,true); return true }
+    if e.kind == StageKind.Down && e.button == 1 && e.count == 2 {
+        kit.full_screen(w,!kit.is_full_screen(w))
+        return true
+    }
+    return controls.hear(&m.video,w,e)
 }
 fn display(m: *Model, w: *kit.Window) {
     let path = seq.current(&m.viewer.list)
@@ -73,14 +85,23 @@ fn display(m: *Model, w: *kit.Window) {
     var title = txt.Text { at:&m.title,room:1100 }
     txt.add(&title,&m.name); txt.add(&title," — Crisp")
     kit.title(w,&m.title)
-    kit.show_image(&m.image,path)
+    kit.close_notice(w)
+    m.original = Format.Unknown
+    controls.close(&m.video,w)
+    if seq.video(path[..str_len(path)]) {
+        slide(m,w,false)
+        kit.close_image(&m.image)
+        controls.open(&m.video,w,path,stage_event,m as *void)
+    } else {
+        kit.show_image(&m.image,path)
+        kit.focus(w,Id.Picture)
+    }
     m.size[0] = 0
     var info: disk.Info
     if disk.look(disk.HERE,path,true,&info) == 0 && info.kind == disk.Kind.File {
         var label = txt.Text { at:&m.size,room:64 }
         words.size(&label,info.size)
     }
-    kit.focus(w,Id.Picture)
     if m.slideshow { slide(m,w,true) }
 }
 fn step(m: *Model, w: *kit.Window, delta: i64) {
@@ -112,6 +133,27 @@ fn from_command(m: *Model, w: *kit.Window, path: []const u8) {
 
 // ---- Contents ----
 
+fn picture_info(m: *const Model) -> images.ImageInfo {
+    var info = kit.image_info(&m.image)
+    if info.format == Format.Dots { info.format = m.original }
+    return info
+}
+fn can_turn(m: *const Model) -> bool {
+    let i = kit.image_info(&m.image)
+    return i.there && !i.moving && !i.loading && rotate.possible(&m.image.whole)
+}
+fn turn(m: *Model, w: *kit.Window, right: bool) {
+    if !can_turn(m) { return }
+    let info = picture_info(m)
+    let dots = rotate.pixels(&m.image.whole,right)
+    if dots == null || !kit.show_pixels(&m.image,dots,info.high,info.wide) {
+        kit.notice(w,0,"There isn’t enough memory to rotate this picture.",null)
+    } else {
+        m.original = info.format
+        kit.focus(w,Id.Picture)
+    }
+    if dots != null { heap_free(dots as *u8) }
+}
 fn kind(f: Format) -> *const u8 {
     match f {
         Format.Png => { return "PNG" }
@@ -136,16 +178,16 @@ fn toolbar(m: *Model, w: *kit.Window, room: *Box, info: images.ImageInfo) {
     let list = &m.viewer.list
     let place = layouts.join(w,layouts.join(w,layouts.count_text(w,list.index+1)," of "),layouts.count_text(w,list.paths.count))
     var actions = [
-        command(Id.Previous,CommandPart.Navigation,"Previous picture",icons.Icon.Back,0),
-        command(Id.Next,CommandPart.Navigation,"Next picture",icons.Icon.Forward,0),
+        command(Id.Previous,CommandPart.Navigation,"Previous file",icons.Icon.Back,0),
+        command(Id.Next,CommandPart.Navigation,"Next file",icons.Icon.Forward,0),
         command(Id.Open,CommandPart.Context,"Open…",icons.Icon.OpenFolder,1),
         command(Id.Information,CommandPart.Context,"Information",icons.Icon.Info,2),
         command(Id.Full,CommandPart.Context,"Full screen",icons.Icon.Expand,3),
         command(Id.More,CommandPart.More,"More",icons.Icon.Dots,0)]
-    if list.index == 0 { actions[0].reason = "This is the first picture" }
-    if list.index+1 >= list.paths.count { actions[1].reason = "This is the last picture" }
-    actions[0].shortcut = "Left"
-    actions[1].shortcut = "Right"
+    if list.index == 0 { actions[0].reason = "This is the first file" }
+    if list.index+1 >= list.paths.count { actions[1].reason = "This is the last file" }
+    actions[0].shortcut = "Page Up"
+    actions[1].shortcut = "Page Down"
     actions[2].shortcut = "Ctrl+O"
     actions[3].shortcut = "Ctrl+I"
     actions[4].shortcut = "F11"
@@ -180,7 +222,7 @@ fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
 fn empty(w: *kit.Window) {
     let g = kit.gap(w)
     let h = kit.line(w)
-    let title = "Open a picture"
+    let title = "Open a picture or video"
     let note = "You can also drop files here."
     let size = 2*h-g
     var r = w.area
@@ -210,26 +252,43 @@ fn view(data: *void, w: *kit.Window) {
     let m = data as *Model
     let drops = kit.Drops { files:true,over:allow_copy }
     kit.takes(w,0,&drops)
-    kit.shortcut(w,Id.Open,'o',COMMAND_CTRL)
+    let asking = kit.panel_open(w,Id.Path)
+    if !asking { kit.shortcut(w,Id.Open,'o',COMMAND_CTRL) }
     kit.shortcut(w,Id.Close,'w',COMMAND_CTRL)
     if m.viewer.list.paths.count == 0 { empty(w); path_panel(m,w); return }
-    let info = kit.image_info(&m.image)
+    let info = picture_info(m)
     let full = kit.is_full_screen(w)
-    kit.shortcut(w,Id.Previous,0xff51,0)
-    kit.shortcut(w,Id.Next,0xff53,0)
-    kit.shortcut(w,Id.Previous,0xff55,0)
-    kit.shortcut(w,Id.Next,0xff56,0)
-    kit.shortcut(w,Id.Full,0xffc8,0)
-    kit.shortcut(w,Id.Information,'i',COMMAND_CTRL)
-    kit.shortcut(w,Id.Copy,'c',COMMAND_CTRL)
-    kit.shortcut(w,Id.Slide,0xffc2,0)
+    if !asking {
+        if m.video.active && controls.error(&m.video) == null { controls.shortcut(&m.video,w) }
+        else {
+            kit.shortcut(w,Id.Previous,0xff51,0)
+            kit.shortcut(w,Id.Next,0xff53,0)
+        }
+        kit.shortcut(w,Id.Previous,0xff55,0)
+        kit.shortcut(w,Id.Next,0xff56,0)
+        kit.shortcut(w,Id.Full,0xffc8,0)
+        kit.shortcut(w,Id.Information,'i',COMMAND_CTRL)
+        if !m.video.active {
+            kit.shortcut(w,Id.Copy,'c',COMMAND_CTRL)
+            kit.shortcut(w,Id.Slide,0xffc2,0)
+            if can_turn(m) {
+                kit.shortcut(w,Id.Right,'r',COMMAND_CTRL)
+                kit.shortcut(w,Id.Left,'r',COMMAND_CTRL|COMMAND_SHIFT)
+            }
+        }
+    }
     var room = w.area
     if !full { toolbar(m,w,&room,info) }
-    if info.why != Why.None && !info.there && !info.loading {
+    var problem: *const u8
+    var title = "Crisp can’t open this picture"
+    if m.video.active { problem = controls.error(&m.video); title = "Crisp can’t play this video" }
+    else if info.why != Why.None && !info.there && !info.loading { problem = why(info.why) }
+    if problem != null {
         let buttons = [layouts.Button { id:Id.Retry,name:"Open another file…",primary:true }]
-        let screen = layouts.Screen { id:Id.Empty,icon:icons.Icon.Warning,title:"Crisp can’t open this picture",
-            text:why(info.why),bad:true,buttons:buttons[..] }
+        let screen = layouts.Screen { id:Id.Empty,icon:icons.Icon.Warning,title:title,text:problem,bad:true,buttons:buttons[..] }
         layouts.screen(w,room,&screen)
+    } else if m.video.active {
+        controls.show(&m.video,w,&room)
     } else {
         if !full && info.there && !info.loading {
             let ends = [&m.size as *const u8]
@@ -244,9 +303,11 @@ fn view(data: *void, w: *kit.Window) {
 // ---- Opening, including a session without a file portal ----
 
 fn ask(w: *kit.Window) {
-    let accepted = ["image/png","image/jpeg","image/gif","image/webp","image/svg+xml"]
-    let types = [FileType { name:"Pictures",mimes:accepted[..] }]
-    let spec = kit.FileAsk { title:"Open pictures",many:true,types:types[..] }
+    let accepted = ["image/png","image/jpeg","image/gif","image/webp","image/svg+xml",
+        "video/mp4","video/x-m4v","video/x-matroska","video/webm","video/quicktime"]
+    let types = [FileType { name:"Pictures and videos",mimes:accepted[..] },
+        FileType { name:"Pictures",mimes:accepted[..5] },FileType { name:"Videos",mimes:accepted[5..] }]
+    let spec = kit.FileAsk { title:"Open pictures or videos",many:true,types:types[..] }
     kit.open_file(w,Id.Opening,&spec)
 }
 fn path_panel(m: *Model, w: *kit.Window) {
@@ -259,7 +320,7 @@ fn path_panel(m: *Model, w: *kit.Window) {
     let panel = Box { x:(w.area.w-wide)/2,y:(w.area.h-high)/2,w:wide,h:high }
     if !kit.question_panel(w,Id.Path,panel) { return }
     var room = Box { x:panel.x+2*g,y:panel.y+g,w:wide-4*g,h:high-3*g }
-    kit.heading(w,Id.Head,kit.cut_top(w,&room,h),"Open a picture")
+    kit.heading(w,Id.Head,kit.cut_top(w,&room,h),"Open a picture or video")
     let spec = fields.FieldSpec { key:kit.key(Id.Field,1),name:"Path of the file",placeholder:"/path/to/picture.jpg",error:m.wrong }
     kit.field_as(w,kit.cut_top(w,&room,h),spec,&m.field)
     var buttons = kit.cut_bottom(w,&room,h)
@@ -282,16 +343,32 @@ fn typed(m: *Model, w: *kit.Window) {
     var path: names.Path
     names.path_set(&path,s)
     let one = [&path.text as *const u8]
-    if open_files(m,w,one[..]) { kit.close_panel(w); kit.focus(w,Id.Picture) }
+    if open_files(m,w,one[..]) {
+        kit.close_panel(w)
+        if !m.video.active { kit.focus(w,Id.Picture) }
+    }
 }
 fn information(m: *Model, w: *kit.Window) {
     let path = seq.current(&m.viewer.list)
     if path == null { return }
     var safe: [names.PATH_MAX]u8
     names.shown(path[..str_len(path)],safe[..])
-    let info = kit.image_info(&m.image)
+    let info = picture_info(m)
     var body = &safe as *const u8
-    if info.there && !info.loading {
+    if controls.ready(&m.video) {
+        let p = &m.video.player
+        var label: [192]u8
+        var t = txt.Text { at:&label,room:192 }
+        words.count(&t,p.width); txt.add(&t," × "); words.count(&t,p.height)
+        let format = seq.movie_type(seq.ending(path[..str_len(path)]))
+        if format != null { txt.add(&t,"     "); txt.add(&t,format) }
+        txt.add(&t,"     "); controls.time(&t,p.duration)
+        txt.add(&t,"     "); txt.add(&t,&m.size)
+        if p.has_audio { txt.add(&t,"\nVideo and audio") } else { txt.add(&t,"\nVideo only") }
+        if p.warning != null { txt.add(&t,"\n"); txt.add(&t,p.warning) }
+        txt.add(&t,"\n")
+        body = layouts.join(w,&label,&safe)
+    } else if info.there && !info.loading {
         body = layouts.join(w,layouts.join(w,dimensions(w,info),"     "),&m.size)
         body = layouts.join(w,layouts.join(w,body,"\n"),&safe)
     }
@@ -299,7 +376,7 @@ fn information(m: *Model, w: *kit.Window) {
     let q = kit.Question { title:&m.name,body:body,buttons:done[..] }
     kit.ask(w,Id.Details,&q)
 }
-fn menu_item(id: Id, name: *const u8, shortcut: *const u8, icon: icons.Icon) -> MenuItem {
+fn menu_item(id: i64, name: *const u8, shortcut: *const u8, icon: icons.Icon) -> MenuItem {
     return MenuItem { target:kit.key(id,1),name:name,shortcut:shortcut,icon:icon }
 }
 fn zoom_menu(w: *kit.Window) {
@@ -320,9 +397,27 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
         rows[n] = menu_item(Id.Information,"Information","Ctrl+I",icons.Icon.Info); n += 1
         rows[n] = menu_item(Id.Full,"Full screen","F11",icons.Icon.Expand); n += 1
     }
+    if controls.ready(&m.video) {
+        let p = &m.video.player
+        rows[n] = menu_item(controls.Id.Play,"Play","Space",icons.Icon.Play)
+        if p.playing { rows[n] = menu_item(controls.Id.Play,"Pause","Space",icons.Icon.Pause) }
+        n += 1
+        rows[n] = menu_item(controls.Id.Before,"Back 5 seconds","Left",icons.Icon.Back); n += 1
+        rows[n] = menu_item(controls.Id.Ahead,"Forward 5 seconds","Right",icons.Icon.Forward); n += 1
+        if p.audio {
+            rows[n] = menu_item(controls.Id.Mute,"Mute","M",icons.Icon.VolumeMuted)
+            if p.muted { rows[n] = menu_item(controls.Id.Mute,"Unmute","M",icons.Icon.Volume) }
+            n += 1
+        }
+        rows[n] = MenuItem { role:MenuRole.Separator }; n += 1
+    }
     if info.there && !info.loading {
         rows[n] = menu_item(Id.Fit,"Fit the window","0",icons.Icon.Maximize); n += 1
         rows[n] = menu_item(Id.Actual,"Actual size","1",icons.Icon.Zoom); n += 1
+        if can_turn(m) {
+            rows[n] = menu_item(Id.Right,"Rotate right","Ctrl+R",icons.Icon.Redo); n += 1
+            rows[n] = menu_item(Id.Left,"Rotate left","Ctrl+Shift+R",icons.Icon.Undo); n += 1
+        }
         rows[n] = menu_item(Id.Copy,"Copy picture","Ctrl+C",icons.Icon.Copy); n += 1
         if info.moving {
             rows[n] = menu_item(Id.Animation,"Play animation","Space",icons.Icon.Play)
@@ -331,7 +426,7 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
         }
         rows[n] = MenuItem { role:MenuRole.Separator }; n += 1
     }
-    if m.viewer.list.paths.count > 1 {
+    if !m.video.active && m.viewer.list.paths.count > 1 {
         rows[n] = menu_item(Id.Slide,"Start slideshow","F5",icons.Icon.Play)
         if m.slideshow { rows[n] = menu_item(Id.Slide,"Stop slideshow","F5",icons.Icon.Stop) }
         n += 1
@@ -359,12 +454,14 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
     if m.count > 0 { kit.submenu(w,Id.Other,1,with[..m.count]) }
 }
 fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if controls.press(&m.video,w,a.id) { return }
     match a.id {
         Id.Open,Id.Retry => { slide(m,w,false); ask(w) }
         Id.Cancel => { kit.close_panel(w) }
         Id.Confirm => { typed(m,w) }
         Id.Previous => { step(m,w,-1) }
         Id.Next => { step(m,w,1) }
+        Id.Right,Id.Left => { turn(m,w,a.id == Id.Right) }
         Id.Smaller => { kit.image_zoom(&m.image,kit.ImageZoom.Out); kit.focus(w,Id.Picture) }
         Id.Larger => { kit.image_zoom(&m.image,kit.ImageZoom.In); kit.focus(w,Id.Picture) }
         Id.Zoom => { zoom_menu(w) }
@@ -398,6 +495,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Stop => {
             kit.unwatch(w,Id.Folder)
             viewer.close(&m.viewer)
+            controls.close(&m.video,w)
             kit.close_image(&m.image)
         }
         kit.ActionKind.Open => { from_command(m,w,a.text) }
@@ -417,8 +515,11 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             }
         }
         kit.ActionKind.Press => { press(m,w,a) }
-        kit.ActionKind.Submit => { if a.id == Id.Field { typed(m,w) } }
-        kit.ActionKind.Change => { if a.id == Id.Field { m.wrong = null } }
+        kit.ActionKind.Submit,kit.ActionKind.Change => {
+            if a.id != Id.Field { controls.change(&m.video,w,a) }
+            else if a.kind == kit.ActionKind.Submit { typed(m,w) }
+            else { m.wrong = null }
+        }
         kit.ActionKind.Context => { more(m,w,true) }
         kit.ActionKind.Message => { if a.id == Id.Loaded { finish(m,w) } }
         kit.ActionKind.Ready => {
@@ -430,6 +531,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             }
         }
         kit.ActionKind.Timer => {
+            if a.id == controls.Id.Poll { controls.poll(&m.video,w,false) }
             if a.id == Id.Refresh { discover(m,w) }
             if a.id == Id.Tick && m.slideshow {
                 if !kit.image_info(&m.image).loading && !kit.panel_open(w,Id.Path) &&
