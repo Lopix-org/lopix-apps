@@ -54,6 +54,15 @@ fn keep(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState, now: 
     if direct || !start(k) { return settle(k,p) }
     return 0
 }
+// Whether the copy on the drive already is the text as it is now, so that saving needs no
+// other one. Waits for a copy that is being written. When in doubt it is not.
+fn holds(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState) -> bool {
+    mutex_lock(&k.lock)
+    while p.running { cond_wait(&k.idle,&k.lock) }
+    let waits = p.queued
+    mutex_unlock(&k.lock)
+    return !waits && rescue.holds(&p.copy,d,t)
+}
 // After saving, or when the person does not want it any more.
 fn drop(k: *Keeper, p: *Seat) {
     mutex_lock(&k.lock)

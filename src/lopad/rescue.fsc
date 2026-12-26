@@ -13,7 +13,9 @@ import shared.disk as disk
 import shared.text as txt
 
 // Lock is the open lock file, 0 when there is no copy.
-struct Copy { lock: i64, name: [32]u8 }
+// Of the text in it: its revision, 0 when that is not known, and the head and the file
+// as they were written.
+struct Copy { lock: i64, name: [32]u8, revision: i64, head: Head, file: disk.Info }
 struct Head {
     magic: [8]u8, size: i64, len: i64, sum: u64,
     // Seconds since 1970 of the copy.
@@ -21,7 +23,7 @@ struct Head {
     known: disk.Info, mark: u64, form: codec.Form, path: [doc.PATH]u8,
 }
 // A text as it was at one moment, for put. Without one, text.at is null.
-struct Snap { head: Head, text: codec.Bytes }
+struct Snap { head: Head, text: codec.Bytes, revision: i64 }
 struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8 }
 
 // Tests stop here, or end the program. Called on the thread that writes, before each step.
@@ -75,6 +77,7 @@ fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
     if no_room > 0 { no_room -= 1; return disk.NO_MEMORY }
     if text_size(t) > STORE_LIMIT { return disk.TOO_LARGE }
     s.text = doc.whole(t)
+    s.revision = t.revision
     if s.text.at == null { return disk.NO_MEMORY }
     s.head = Head { size:sizeof(Head),len:s.text.len,at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
     mem_copy_bytes(&s.head.magic,"lopad 1\n",8)
@@ -83,6 +86,7 @@ fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
 // Writes it, and waits for the drive. Replaces the copy of before only when it is complete.
 fn put(c: *Copy, s: *Snap) -> i64 {
     at_step(Step.Write)
+    c.revision = 0
     let dir = folder()
     if dir < 0 { return -dir }
     defer { let _ = disk.shut(dir) }
@@ -108,12 +112,29 @@ fn put(c: *Copy, s: *Snap) -> i64 {
     if e == 0 { e = whole_write(fd,text) }
     at_step(Step.Settle)
     if e == 0 { e = -disk.settle_file(fd) }
-    disk.shut(fd)
     at_step(Step.Rename)
     if e == 0 { e = -disk.rename_over(dir,&part,dir,&name) }
+    if e == 0 && disk.look_at(fd,&c.file) == 0 { c.revision = s.revision; c.head = s.head }
+    disk.shut(fd)
     if e != 0 { disk.remove(dir,&part,false) }
     at_step(Step.Done)
     return e
+}
+// Whether put wrote this text for this document, and nobody touched the file since.
+fn holds(c: *const Copy, d: *const doc.Document, t: *const TextState) -> bool {
+    let h = &c.head
+    if c.lock == 0 || c.revision == 0 || c.revision != t.revision || h.len != text_size(t) { return false }
+    if h.mark != d.mark || h.form.encoding != d.form.encoding || h.form.mark != d.form.mark || !str_equal(&h.path,&d.path) { return false }
+    if !disk.same_file(&h.known,&d.known) || h.known.size != d.known.size || h.known.changed != d.known.changed { return false }
+    let dir = folder()
+    if dir < 0 { return false }
+    defer { let _ = disk.shut(dir) }
+    var name: [48]u8
+    file_name(&c.name,".copy",&name)
+    var now: disk.Info
+    let f = &c.file
+    return disk.look(dir,&name,false,&now) == 0 && now.kind == disk.Kind.File && disk.same_file(&now,f) &&
+        now.size == f.size && now.changed == f.changed && now.touched == f.touched
 }
 // Both at once.
 fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {

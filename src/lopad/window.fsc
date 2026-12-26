@@ -397,7 +397,7 @@ fn save(m: *Model, w: *kit.Window, t: *Tab, over: bool) -> bool {
     if t.state != State.Text { return false }
     if !doc.has_file(&t.d) { ask_save_as(m,w,t); return false }
     // For a power cut while the old file itself is written.
-    let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true)
+    if !keeper.holds(&m.keep,t.copy,&t.d,&t.text) { let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true) }
     return saved(m,w,t,doc.save(&t.d,&t.text,over))
 }
 fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {

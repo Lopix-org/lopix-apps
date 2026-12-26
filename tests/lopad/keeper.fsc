@@ -207,6 +207,61 @@ fn trouble() {
     over()
     finds("good","the older copy is whole")
 }
+// Saving needs no second copy of what is on the drive already, but only when that is sure.
+fn known() {
+    fresh()
+    d = doc.Document { path:"/tmp/w/a/x",mark:5,wrong:-1 }
+    say("")
+    text_type(&s,"one"[..])
+    t.check(!keeper.holds(&k,p,&d,&s),"nothing yet")
+    close_drive(rescue.Step.Settle)
+    let _ = keeper.keep(&k,p,&d,&s,false); t.check(hangs(),"hangs")
+    var other = thread_spawn_raw(let_go,null)
+    t.check(keeper.holds(&k,p,&d,&s) && !@atomic_load(&shut,seq_cst),"it waits for the one that is written")
+    let _ = thread_join(&other)
+    text_type(&s,"!"[..])
+    t.check(!keeper.holds(&k,p,&d,&s),"another text")
+    text_undo(&s)
+    t.check(!keeper.holds(&k,p,&d,&s),"when in doubt not: undone")
+    t.check(keeper.keep(&k,p,&d,&s,true) == 0 && keeper.holds(&k,p,&d,&s),"kept again")
+    d.mark = 6; t.check(!keeper.holds(&k,p,&d,&s),"the file is another one"); d.mark = 5
+    d.known.changed = 9; t.check(!keeper.holds(&k,p,&d,&s),"or has another time"); d.known.changed = 0
+    d.form.mark = true; t.check(!keeper.holds(&k,p,&d,&s),"another encoding"); d.form.mark = false
+    d.path[5] = 'y'; t.check(!keeper.holds(&k,p,&d,&s),"another name"); d.path[5] = 'w'
+    t.check(keeper.holds(&k,p,&d,&s),"as before")
+    // Somebody writes into the copy, and somebody deletes it.
+    var path: [200]u8
+    mem_copy_bytes(&path,FOLDER,str_len(FOLDER)+1)
+    path[str_len(FOLDER)] = '/'
+    rescue.file_name(&p.copy.name,".copy",&path[str_len(FOLDER)+1])
+    os_sleep_ms(20)
+    let fd = @syscall(2,&path,1,0)
+    @syscall(18,fd,"?",1,sizeof(rescue.Head))
+    disk.shut(fd)
+    t.check(!keeper.holds(&k,p,&d,&s),"a copy that was touched")
+    t.check(keeper.keep(&k,p,&d,&s,true) == 0 && keeper.holds(&k,p,&d,&s),"written anew")
+    @syscall(87,&path)
+    t.check(!keeper.holds(&k,p,&d,&s),"a copy that is gone")
+    // One that fails is no copy, and the older one is not taken for it.
+    t.check(keeper.keep(&k,p,&d,&s,true) == 0,"and again")
+    let _ = env_set("XDG_STATE_HOME","/proc")
+    t.check(keeper.keep(&k,p,&d,&s,true) != 0,"the drive fails")
+    let _ = env_set("XDG_STATE_HOME","/tmp/w/state")
+    t.check(!keeper.holds(&k,p,&d,&s),"not sure after an error")
+    t.check(keeper.keep(&k,p,&d,&s,true) == 0,"it works again")
+    // Dropped, but not yet done.
+    close_drive(rescue.Step.Write)
+    keeper.drop(&k,p); let _ = keeper.keep(&k,p,&d,&s,false); t.check(hangs(),"hangs")
+    keeper.drop(&k,p)
+    other = thread_spawn_raw(let_go,null)
+    t.check(!keeper.holds(&k,p,&d,&s),"a drop waits")
+    let _ = thread_join(&other)
+    calm()
+    t.check(!keeper.holds(&k,p,&d,&s),"dropped")
+    over()
+    finds(null,"nothing is left")
+    d = doc.Document { wrong:-1 }
+}
 // The program ends at this step, for real: a second process.
 fn crash(at: i64, dropping_: bool, want: *const u8, what: *const u8) {
     fresh()
@@ -235,7 +290,7 @@ fn main() -> i64 {
     crash(rescue.Step.Rename as i64,false,"older","a crash before the name")
     crash(rescue.Step.Done as i64,false,"newer","a crash after it")
     crash(rescue.Step.Drop as i64,true,"older","a crash before dropping")
-    typing(); dropping(); waiting(); trouble()
+    typing(); dropping(); waiting(); trouble(); known()
     text_close(&s)
     return t.result()
 }

@@ -335,6 +335,18 @@ fn slow_drive() {
     doc.before_rename = null
     t.check(safe,"the text was in a copy before the file was touched")
     t.check(world.has(path,"abc") && !window.changed(tab()),"saved")
+    // A copy that is there already is not written again.
+    t.check(keeper.settle(&m.keep,tab().copy) == 0,"calm")
+    world.file(path,"ab"); window.hear(m,w,tab()); again()
+    text_go_to(&tab().text,1,9)
+    trial.type_text(w,"c"[..]); trial.ring(w,window.Id.KeepCopies)
+    t.check(keeper.settle(&m.keep,tab().copy) == 0,"the copy is there")
+    mine = 0
+    safe = false
+    doc.before_rename = before_file
+    trial.key(w,'s',CTRL)
+    doc.before_rename = null
+    t.check(safe && mine == 0 && world.has(path,"abc") && !window.changed(tab()),"saved with one copy")
     // Undone to what is saved, while a copy is written.
     @atomic_store(&shut,true,seq_cst)
     trial.type_text(w,"d"[..]); trial.ring(w,window.Id.KeepCopies); hangs()
