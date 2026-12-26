@@ -1,6 +1,7 @@
 // Video transport, driven by the player's clock. The sliders belong to the
 // kit. A drag previews the requested time and only its release seeks.
 import std.math
+import crisp.about as about
 import crisp.frames as frames
 import crisp.player as player
 import lopix.access.bridge as at
@@ -9,20 +10,28 @@ import lopix.app.layouts as layouts
 import lopix.app.stage
 import lopix.draw.canvas
 import lopix.draw.icons as icons
+import lopix.media.remote as remote
 import lopix.theme.metrics
-import lopix.ui.commands
+import lopix.ui.commands as commands
 import lopix.ui.image_view as view
 import lopix.ui.slider
 import shared.text as txt
+import shared.words as words
 
 enum Id { Movie = 100, Play, Mute, Seek, Volume, Before, Ahead, Lower, Raise, Elapsed, Duration, Poll }
 struct Video {
     active: bool, player: player.Player, screen: frames.Screen,
     warned: bool, next_update: i64, target: i64,
+    service: remote.Remote, linked: bool, watched: i64, stopped: i64, title: [1024]u8,
+}
+fn disconnect(v: *Video, w: *kit.Window) {
+    if v.watched >= 0 { kit.unwatch(w,Id.Poll); v.watched = -1 }
+    if v.linked { remote.close(&v.service); v.linked = false }
 }
 fn close(v: *Video, w: *kit.Window) {
     if !v.active { return }
     kit.cancel(w,Id.Poll)
+    disconnect(v,w)
     frames.close(&v.screen)
     player.close(&v.player)
     v.active = false
@@ -32,6 +41,35 @@ fn error(v: *const Video) -> *const u8 {
     return v.player.error
 }
 fn ready(v: *const Video) -> bool { return v.active && error(v) == null && v.player.frame > 0 }
+fn publish(v: *Video) {
+    let p = &v.player
+    if p.playing { v.stopped = 0 }
+    var level = p.volume
+    if p.muted { level = 0 }
+    remote.update(&v.service,remote.State { playing:p.playing && !p.seeking,
+        ended:p.ended || v.stopped == p.generation, position:p.position, duration:p.duration,
+        audio:p.audio, volume:level, generation:p.generation })
+}
+fn receive(v: *Video) -> bool {
+    publish(v)
+    let cmd = remote.step(&v.service)
+    let p = &v.player
+    match cmd.kind {
+        remote.Kind.Play => { if !p.playing { player.toggle(p) } }
+        remote.Kind.Pause => { if p.playing { player.toggle(p) } }
+        remote.Kind.Toggle => { player.toggle(p) }
+        remote.Kind.Stop => {
+            if p.playing { player.toggle(p) }
+            player.seek(p,0)
+            v.stopped = p.generation
+        }
+        remote.Kind.Seek => { player.seek(p,cmd.value) }
+        remote.Kind.Volume => { if p.audio { player.volume(p,cmd.value) } }
+        _ => { return false }
+    }
+    publish(v)
+    return true
+}
 fn poll(v: *Video, w: *kit.Window, command: bool) {
     if !v.active { return }
     let p = &v.player
@@ -46,23 +84,42 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
         frames.close(&v.screen)
         v.screen.failed = true
     }
-    if error(v) != null { kit.cancel(w,Id.Poll); return }
+    if error(v) != null { kit.cancel(w,Id.Poll); disconnect(v,w); return }
     if p.warning != null && !v.warned {
         v.warned = true
         kit.notice(w,0,p.warning,null)
     }
-    if first && p.frame > 0 { kit.focus(w,Id.Movie) }
+    if first && p.frame > 0 {
+        kit.focus(w,Id.Movie)
+        v.linked = remote.open(&v.service,about.NAME,about.ID,&v.title)
+    }
+    let changed = v.linked && receive(v)
     let busy = p.frame == 0 || p.playing || p.seeking
-    if busy { kit.after(w,Id.Poll,10) } else { kit.cancel(w,Id.Poll) }
+    var delay = -1
+    if busy { delay = 10 }
+    // A paused window wakes for a desktop command or a pending bus deadline.
+    if v.linked {
+        let next = remote.interest(&v.service)
+        if next.fd < 0 || (v.watched != next.fd && !kit.watch(w,Id.Poll,next.fd)) {
+            disconnect(v,w)
+        } else {
+            v.watched = next.fd
+            if next.delay >= 0 && (delay < 0 || next.delay < delay) { delay = max_i64(1,next.delay) }
+        }
+    }
+    if delay >= 0 { kit.after(w,Id.Poll,delay) } else { kit.cancel(w,Id.Poll) }
     // The stage presents independently. Only the time labels and slider
     // need a new layout as the movie runs.
-    if !command && busy && (!first || p.frame == 0) && now < v.next_update { kit.still(w) }
+    if !command && !changed && busy && (!first || p.frame == 0) && now < v.next_update { kit.still(w) }
     else { v.next_update = now+100 }
 }
 fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
     v.active = true
     v.warned = false
     v.target = -1
+    v.watched = -1
+    v.stopped = 0
+    words.last_name(path,v.title[..])
     let spec = StageSpec { name:"Video",background:w.theme.deep,hear:hear,data:data }
     if !kit.open_stage(w,&v.screen.stage,&spec) { v.screen.failed = true; return }
     player.open(&v.player,path)
@@ -148,7 +205,7 @@ fn clock(w: *kit.Window, id: Id, b: Box, s: *const u8) {
     layouts.speak(w,id,1,at.NativeRole.Label,s,b)
 }
 fn button(w: *kit.Window, b: Box, id: Id, name: *const u8, key: *const u8, icon: i64) {
-    let cmd = [Command { key:kit.key(id,1),part:CommandPart.Navigation,name:name,icon:icon,shortcut:key }]
+    let cmd = [commands.Command { key:kit.key(id,1),part:CommandPart.Navigation,name:name,icon:icon,shortcut:key }]
     layouts.place_tools(w,b,cmd[..],0,false)
 }
 fn bar(v: *const Video, w: *kit.Window, room: *Box) {

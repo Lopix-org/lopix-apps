@@ -12,8 +12,64 @@ import std.mem
 import std.os
 import std.process
 import lopix.media.mp4 as mp4
+import lopix.service.bus
+import lopix.service.portal_client as portal
 import lopix.x11.core as x
 import lopix.x11.shm as draw
+
+// A separate controller in the disposable session. Only this test peer
+// waits for replies. The application serves them from its normal event loop.
+extern "libsystemd.so.0" fn sd_bus_call(bus:*void, message:*void, usec:u64, error:*void, reply:**void) -> i32
+const PLAYER = "org.mpris.MediaPlayer2.Player"
+const OBJECT = "/org/mpris/MediaPlayer2"
+const DRIVER = "org.freedesktop.DBus"
+const PREFIX = "org.mpris.MediaPlayer2.org.lopix.Crisp.instance"
+
+fn find_player(bus:*void, name:*u8) -> bool {
+    var q:*void
+    var reply:*void
+    if sd_bus_message_new_method_call(bus,&q,DRIVER,"/org/freedesktop/DBus",DRIVER,"ListNames") < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if sd_bus_call(bus,q,1000000,null,&reply) < 0 { return false }
+    defer sd_bus_message_unref(reply)
+    if sd_bus_message_enter_container(reply,'a',"s") <= 0 { return false }
+    var s:*const u8
+    while sd_bus_message_read_basic(reply,'s',&s) > 0 {
+        if str_len(s) > str_len(PREFIX) && mem_cmp_bytes(s,PREFIX,str_len(PREFIX)) == 0 {
+            return portal.copy_bounded(name,255,s)
+        }
+    }
+    return false
+}
+fn transport(bus:*void, name:*const u8, method:*const u8, expected:*const u8) -> bool {
+    var q:*void
+    var reply:*void
+    if sd_bus_message_new_method_call(bus,&q,name,OBJECT,PLAYER,method) < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if sd_bus_call(bus,q,1000000,null,&reply) < 0 { return false }
+    sd_bus_message_unref(reply)
+    var get:*void
+    if sd_bus_message_new_method_call(bus,&get,name,OBJECT,"org.freedesktop.DBus.Properties","Get") < 0 { return false }
+    defer sd_bus_message_unref(get)
+    if sd_bus_message_append_basic(get,'s',PLAYER) < 0 || sd_bus_message_append_basic(get,'s',"PlaybackStatus") < 0 ||
+        sd_bus_call(bus,get,1000000,null,&reply) < 0 { return false }
+    defer sd_bus_message_unref(reply)
+    var value:*const u8
+    return sd_bus_message_enter_container(reply,'v',"s") > 0 &&
+        sd_bus_message_read_basic(reply,'s',&value) > 0 && str_equal(value,expected)
+}
+fn desktop_controls(bus:*void, name:*u8) -> bool {
+    let end = jobs.now_ms()+5000
+    while !find_player(bus,name) {
+        if jobs.now_ms() >= end { return desk.fail("Crisp media service") }
+        os_sleep_ms(20)
+    }
+    if !transport(bus,name,"Pause","Paused") { return desk.fail("pause from desktop") }
+    os_sleep_ms(100)
+    if !transport(bus,name,"Play","Playing") { return desk.fail("resume a sleeping window") }
+    io_println("Crisp answered desktop Pause and Play on a private bus")
+    return true
+}
 
 fn virtual_audio() -> bool {
     if fs_mkdir_p("/tmp/home/.config/pipewire/pipewire.conf.d",448) != 0 { return false }
@@ -125,11 +181,22 @@ fn launch() -> bool {
     if handlers.open_local(PATH,about.DESKTOP) != handlers.Result.Ok { return desk.fail("open recording with Crisp") }
     let id = desk.window(about.ID,0)
     if id == 0 || !desk.active(id) || !desk.titled(id,"recording.mp4 — Crisp") { return desk.fail("MP4 window") }
+    var bus:*void
+    if sd_bus_open_user(&bus) < 0 { return desk.fail("private session bus") }
+    defer sd_bus_close_unref(bus)
+    var name:[256]u8
+    if !desktop_controls(bus,&name) { return false }
     desk.shot("crisp-playing")
     desk.key(' ')
     desk.key(0xff53)
     desk.shot("crisp-seek")
+    if !transport(bus,&name,"Stop","Stopped") { return desk.fail("stop from desktop") }
     desk.ctrl('w')
+    let end = jobs.now_ms()+3000
+    while find_player(bus,&name) {
+        if jobs.now_ms() >= end { return desk.fail("release media service on close") }
+        os_sleep_ms(20)
+    }
     return true
 }
 fn main() -> i64 {
