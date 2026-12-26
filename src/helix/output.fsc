@@ -13,6 +13,7 @@ import helix.inflate as helper
 import helix.tar_input as input
 import helix.format as fmt
 import helix.tar_writer as tar
+import helix.undo as undo
 
 fn unpack(source: i64, fd: i64, n: *const cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress, r: *input.Reader) -> i64 {
     if r != null {
@@ -171,6 +172,9 @@ fn suggestion(dir: i64, leaf: []const u8, folder: bool, next: *u8, p: *cat.Progr
     }
 }
 fn save(c: *cat.Catalog, dest: *const u8, folder: bool, next: *u8, p: *cat.Progress) -> i64 {
+    return recorded(c,dest,folder,next,p,null)
+}
+fn recorded(c: *cat.Catalog, dest: *const u8, folder: bool, next: *u8, p: *cat.Progress, record: *undo.Receipt) -> i64 {
     if cat.stopped(p) { return cat.STOPPED }
     var parent: names.Path
     var leaf: [256]u8
@@ -191,7 +195,12 @@ fn save(c: *cat.Catalog, dest: *const u8, folder: bool, next: *u8, p: *cat.Progr
     if folder { bad = extract(c,fd,str_len(dest),p) }
     else if kind == cat.Format.Zip { bad = pack.archive(fd,c,p) }
     else { bad = tar.archive(fd,c,kind == cat.Format.Gzip,p) }
-    return publish(c,dir,&tmp,fd,&leaf,folder,next,p,bad)
+    let kept = bad == 0 && record != null && undo.remember(record,c,dest,folder,dir,fd,p)
+    let result = publish(c,dir,&tmp,fd,&leaf,folder,next,p,bad)
+    if record != null {
+        if kept && result == 0 { undo.confirm(record,dir,&leaf,fd) } else { undo.clear(record) }
+    }
+    return result
 }
 fn publish(c: *cat.Catalog, dir: i64, tmp: *const u8, fd: i64, leaf: *const u8, folder: bool,
            next: *u8, p: *cat.Progress, error: i64) -> i64 {

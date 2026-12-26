@@ -71,11 +71,28 @@ fn formats() {
     trial.submit(w,false)
     if !idle() { return }
     t.check(world.has("/tmp/home/Unpacked/Trip/Notes.txt",NOTE),"gzip extraction from the panel")
+    picture("helix-done")
+    trial.key(w,'z',COMMAND_CTRL)
+    if !idle() { return }
+    t.check(!m.last.ready && m.mode == ui.Mode.Archive && !world.there("/tmp/home/Unpacked") &&
+        world.has("/tmp/home/.local/share/Trash/files/Unpacked/Trip/Notes.txt",NOTE),"Ctrl+Z returns just the extracted folder to Trash")
     let dropped = ["/tmp/home/Trip.tar.gz"]
     t.check(trial.drop(w,0,0,dropped[..],""[..],kit.DropKind.Copy),"drop a TAR.GZ")
     if !idle() { return }
     t.check(m.book.format == cat.Format.Gzip && m.mode == ui.Mode.Archive,"drop did not create a draft")
     let files = [FOLDER]
+    ui.add(m,w,files[..],false,false)
+    if !idle() { return }
+    trial.key(w,'s',COMMAND_CTRL)
+    layouts.put_text(&m.leaf,"Made.zip")
+    again()
+    trial.submit(w,false)
+    if !idle() { return }
+    t.check(m.last.ready && m.mode == ui.Mode.Archive && world.there("/tmp/home/Made.zip"),"second created archive")
+    trial.click(w,ui.Id.Undo,1)
+    if !idle() { return }
+    t.check(m.mode == ui.Mode.Empty && !m.last.ready && !world.there("/tmp/home/Made.zip") &&
+        world.there("/tmp/home/.local/share/Trash/files/Made.zip"),"Undo creation returns to welcome")
     ui.add(m,w,files[..],false,false)
     idle()
 }

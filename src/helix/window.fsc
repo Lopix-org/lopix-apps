@@ -11,6 +11,7 @@ import helix.catalog as cat
 import helix.format as fmt
 import helix.job as job
 import helix.rows as rows
+import helix.undo as undo
 import helix.screen as screen
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
@@ -21,7 +22,7 @@ import lopix.ui.long_rows
 enum Id {
     Files = 1, Prompt, Open, New, More, Path, Up, Search, Query, Create, Extract, Add, AddFolder, Remove, Status,
     News, Dismiss, Show, Progress, Stop, Exit, Leaving, Panel, Heading, Info, Location, Browse, Name, Commit, Cancel,
-    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel,
+    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel, Undo,
 }
 enum Mode { Empty, Archive, Draft }
 enum Panel { Open, Add, Create, Extract }
@@ -30,7 +31,7 @@ struct Model {
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
     searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
     prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
-    saved: names.Path, suggested: names.Path, done: *const u8,
+    saved: names.Path, suggested: names.Path, done: *const u8, last: undo.Receipt,
     cells: [3][128]u8, shown: [1024]u8, icon_size: i64,
     retired: *Model,
 }
@@ -45,6 +46,7 @@ fn sweep() {
 }
 fn stop(m: *Model) {
     job.clear(&m.task)
+    undo.clear(&m.last)
     long_close(&m.list)
     rows.close(&m.rows)
     cat.close(&m.book)
@@ -136,6 +138,23 @@ fn add(m: *Model, w: *kit.Window, files: []const *const u8, append: bool, remove
     launch(m,w,job.Kind.Scan)
 }
 fn packed_column(m: *const Model) -> bool { return m.mode == Mode.Archive && m.book.format == cat.Format.Zip }
+fn undone(m: *Model, w: *kit.Window) {
+    let closed = !m.last.folder && m.mode == Mode.Archive && str_equal(&m.last.path.text,&m.book.archive.text)
+    if m.error == 0 || m.error == cat.UNDO_CHANGED || m.error == cat.CHECK_TRASH {
+        undo.clear(&m.last)
+        m.done = null
+        m.saved = names.Path {}
+    }
+    if m.error != 0 { return }
+    if closed {
+        m.mode = Mode.Empty
+        cat.close(&m.book)
+        retitle(m,w)
+        enter(m,w,null)
+        kit.focus(w,Id.Open)
+    }
+    kit.notice(w,Id.Undo,"Moved to Trash. Restore it in Explorer.",null)
+}
 fn tick(m: *Model, w: *kit.Window) {
     let j = &m.task
     if j.kind == job.Kind.Idle { return }
@@ -146,6 +165,11 @@ fn tick(m: *Model, w: *kit.Window) {
     let prompt = m.prompt
     m.prompt = false
     m.error = j.error
+    if kind == job.Kind.Undo {
+        job.clear(j)
+        undone(m,w)
+        return
+    }
     if j.error == disk.THERE && j.next[0] != 0 {
         var leaf: [256]u8
         if names.split(j.path.text[..j.path.len],&m.suggested,&leaf) {
@@ -165,7 +189,10 @@ fn tick(m: *Model, w: *kit.Window) {
     }
     if j.error != 0 { job.clear(j); return }
     if kind == job.Kind.Open || kind == job.Kind.Scan {
-        if kind == job.Kind.Scan || !str_equal(&m.saved.text,&j.path.text) { m.done = null }
+        if kind == job.Kind.Scan || !str_equal(&m.saved.text,&j.path.text) {
+            m.done = null
+            undo.clear(&m.last)
+        }
         cat.close(&m.book)
         m.book = j.fresh; j.fresh = cat.Catalog {}
         m.mode = Mode.Archive
@@ -178,6 +205,8 @@ fn tick(m: *Model, w: *kit.Window) {
         return
     }
     m.saved = j.path
+    undo.clear(&m.last)
+    m.last = j.record; j.record = undo.Receipt {}
     job.clear(j)
     if kind == job.Kind.Create {
         m.done = "Archive created"
@@ -344,12 +373,19 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Open,Id.Add,Id.AddFolder,Id.Browse => { pick(m,w,a.id) }
         Id.New => {
             m.mode = Mode.Draft; m.done = null; m.error = 0; m.format = cat.Format.Zip
+            undo.clear(&m.last)
             cat.close(&m.book); retitle(m,w); enter(m,w,null)
             pick(m,w,Id.Add)
         }
         Id.More => { screen.menu(m,w,false) }
         Id.Dismiss => { m.done = null; m.error = 0 }
         Id.Show => { let _ = kit.show_in_folder(w,Id.Show,&m.saved.text) }
+        Id.Undo => {
+            if m.last.ready {
+                m.task.previous = &m.last
+                launch(m,w,job.Kind.Undo)
+            }
+        }
         Id.Create,Id.Extract => { if m.book.count > 0 { destination(m,w) } }
         Id.Search => { search(m,w) }
         Id.Path => { navigate(m,w,a.row) }

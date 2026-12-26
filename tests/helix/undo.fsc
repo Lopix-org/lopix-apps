@@ -1,0 +1,133 @@
+// Reversible creation and extraction, and changes at each point up to the
+// no-replacement move. The real Explorer trash is inside the private HOME.
+import std.mem
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import explorer.trash as trash
+import explorer.world as world
+import help.check as t
+import helix.catalog as cat
+import helix.draft as draft
+import helix.inflate as helper
+import helix.output as output
+import helix.tar as tar
+import helix.undo as back
+
+const INPUT = "/tmp/home/source"
+const ARCHIVE = "/tmp/home/notes.tar.gz"
+const TREE = "/tmp/home/out"
+const TRASH = "/tmp/home/.local/share/Trash/files/out/source/nested/file"
+const SOURCE = "/tmp/home/source/nested/file"
+const NOTE = "This is a small note."
+fn save(c: *cat.Catalog, dest: *const u8, dir: bool, r: *back.Receipt) -> bool {
+    var p: cat.Progress
+    var next: [256]u8
+    back.clear(r)
+    let ok = output.recorded(c,dest,dir,&next,&p,r) == 0 && r.ready
+    t.check(ok,"captured a receipt")
+    return ok
+}
+fn undo(r: *back.Receipt) -> i64 {
+    var p: cat.Progress
+    return back.perform(r,&p)
+}
+fn note(leaf: *const u8, want: *const u8) {
+    var can: trash.Can
+    if trash.home_can(&can,false) < 0 { t.check(false,"open Trash"); return }
+    defer trash.close_can(&can)
+    var n: trash.Note
+    trash.read_note(&can,leaf,&n)
+    t.check(n.known && str_equal(&n.path.text,want),"Explorer can restore the original path")
+}
+fn extracted(c: *cat.Catalog) {
+    var r: back.Receipt
+    defer back.clear(&r)
+    if !save(c,TREE,true,&r) { return }
+    t.check(r.folder && r.count == 4,"root and all descendants tracked")
+    var stop = cat.Progress { stop:1 }
+    t.check(back.perform(&r,&stop) == cat.STOPPED && world.has("/tmp/home/out/source/nested/file",NOTE),"stop before undo")
+    t.check(undo(&r) == 0 && !world.there(TREE) && world.has(TRASH,NOTE),"extraction moved to Trash")
+    note("out",TREE)
+    t.check(world.there(ARCHIVE) && world.has(SOURCE,NOTE),"archive and source remain")
+    if !save(c,"/tmp/home/edited",true,&r) { return }
+    world.file("/tmp/home/edited/source/nested/file","Changed by hand")
+    t.check(undo(&r) == cat.UNDO_CHANGED && world.has("/tmp/home/edited/source/nested/file","Changed by hand"),"decline changed nested member")
+    if !save(c,"/tmp/home/added",true,&r) { return }
+    world.file("/tmp/home/added/source/nested/new","my file")
+    t.check(undo(&r) == cat.UNDO_CHANGED && world.has("/tmp/home/added/source/nested/new","my file"),"decline added member")
+    if !save(c,"/tmp/home/gone",true,&r) { return }
+    disk.remove(disk.HERE,"/tmp/home/gone/source/nested/file",false)
+    t.check(undo(&r) == cat.UNDO_CHANGED && world.there("/tmp/home/gone/source"),"decline missing member")
+    if !save(c,"/tmp/home/swapped",true,&r) { return }
+    t.check(@syscall(82,"/tmp/home/swapped/source","/tmp/home/original") == 0 && world.symlink(INPUT,"/tmp/home/swapped/source") == 0,"replace a directory by a link")
+    t.check(undo(&r) == cat.UNDO_CHANGED && world.has(SOURCE,NOTE),"never follow substituted tree")
+    if !save(c,"/tmp/home/race",true,&r) { return }
+    let dir = cat.open_source("/tmp/home",true)
+    if dir < 0 { t.check(false,"hold destination"); return }
+    defer disk.shut(dir)
+    var where: names.Path
+    var p: cat.Progress
+    world.file("/tmp/home/race/source/nested/file","late edit")
+    t.check(trash.put_away(dir,"/tmp/home"[..],"race",&where) == 0,"changed after first pass")
+    t.check(back.check_move(&r,dir,"race",&where,&p) == cat.UNDO_CHANGED &&
+        world.has("/tmp/home/race/source/nested/file","late edit"),"post-move verification returns changed tree")
+}
+fn late(c: *cat.Catalog, occupied: bool) {
+    let path = "/tmp/home/late.zip"
+    var r: back.Receipt
+    defer back.clear(&r)
+    if !save(c,path,false,&r) { return }
+    let dir = cat.open_source("/tmp/home",true)
+    if dir < 0 { t.check(false,"hold parent"); return }
+    defer disk.shut(dir)
+    var p: cat.Progress
+    t.check(!back.inspect(&r,dir,&p,false),"different inode fails")
+    // Deterministic substitution between the last check and the rename.
+    let previous = "late-original.zip"
+    t.check(@syscall(316,dir,"late.zip",dir,previous,1) == 0,"move reviewed result elsewhere")
+    world.file(path,"new file")
+    var where: names.Path
+    t.check(trash.put_away(dir,"/tmp/home"[..],"late.zip",&where) == 0,"moved substituted result")
+    if occupied { world.file(path,"third file") }
+    let status = back.check_move(&r,dir,"late.zip",&where,&p)
+    if occupied {
+        t.check(status == cat.CHECK_TRASH && world.has(path,"third file") &&
+            world.has("/tmp/home/.local/share/Trash/files/late.zip","new file"),"late occupant preserved and replacement recoverable")
+        note("late.zip",path)
+    } else {
+        t.check(status == cat.UNDO_CHANGED && world.has(path,"new file") && !world.there(&where.text),"late replacement returned to vacant name")
+        disk.remove(dir,"late.zip",false)
+    }
+    disk.remove(dir,previous,false)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
+    world.safe()
+    world.folder("/tmp/home/source/nested")
+    world.folder("/tmp/home/source/empty")
+    world.file(SOURCE,NOTE)
+    var b: Bag
+    defer bag_close(&b)
+    var c: cat.Catalog
+    defer cat.close(&c)
+    var p: cat.Progress
+    t.check(bag_add(&b,INPUT[..]) && draft.scan(&c,&b,&p) == 0,"draft")
+    var r: back.Receipt
+    defer back.clear(&r)
+    if !save(&c,ARCHIVE,false,&r) { return 1 }
+    var opened: cat.Catalog
+    defer cat.close(&opened)
+    t.check(tar.load(&opened,ARCHIVE,&p) == 0,"browse archive")
+    extracted(&opened)
+    t.check(undo(&r) == 0 && !world.there(ARCHIVE) && world.has(SOURCE,NOTE),"creation moved to Trash")
+    note("notes.tar.gz",ARCHIVE)
+    t.check(world.there("/tmp/home/.local/share/Trash/files/notes.tar.gz"),"archive recoverable")
+    t.check(undo(&r) == cat.UNDO_CHANGED,"no repeated Undo")
+    if !save(&c,ARCHIVE,false,&r) { return 1 }
+    world.file(ARCHIVE,"modified archive")
+    t.check(undo(&r) == cat.UNDO_CHANGED && world.has(ARCHIVE,"modified archive"),"never trash a changed archive")
+    late(&c,false)
+    late(&c,true)
+    return t.result()
+}

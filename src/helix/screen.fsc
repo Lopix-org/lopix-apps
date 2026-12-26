@@ -66,6 +66,11 @@ fn menu(m: *Model, w: *kit.Window, context: bool) {
     } else if m.mode == Mode.Archive && m.book.count > 0 {
         items[n] = menus.MenuItem { target:kit.key(Id.Extract,1),name:"Extract…",icon:icons.Icon.Download,shortcut:"Ctrl+E" }; n += 1
     }
+    if m.last.ready {
+        var title = "Undo archive creation"
+        if m.last.folder { title = "Undo extraction" }
+        items[n] = menus.MenuItem { target:kit.key(Id.Undo,1),name:title,icon:icons.Icon.Undo,shortcut:"Ctrl+Z" }; n += 1
+    }
     items[n] = menus.MenuItem { target:kit.key(Id.New,1),name:"New archive…",icon:icons.Icon.NewFile,shortcut:"Ctrl+N" }; n += 1
     items[n] = menus.MenuItem { target:kit.key(Id.Open,1),name:"Open…",icon:icons.Icon.OpenFolder,shortcut:"Ctrl+O" }; n += 1
     items[n] = menus.MenuItem { target:kit.key(Id.Exit,1),name:"Close",icon:icons.Icon.Close,shortcut:"Ctrl+W" }; n += 1
@@ -183,6 +188,7 @@ fn notices(m: *Model, w: *kit.Window, room: *Box) {
         if m.task.kind == job.Kind.Scan { title = "Adding files…" }
         if m.task.kind == job.Kind.Create { title = "Creating archive…" }
         if m.task.kind == job.Kind.Extract { title = "Extracting files…" }
+        if m.task.kind == job.Kind.Undo { title = "Checking saved files for Undo…" }
         if cat.stopped(&m.task.progress) { title = "Stopping…" }
         let total = @atomic_load(&m.task.progress.total,relaxed)
         let done = @atomic_load(&m.task.progress.done,relaxed)
@@ -193,8 +199,10 @@ fn notices(m: *Model, w: *kit.Window, room: *Box) {
         let warning = layouts.Banner { id:Id.News,icon:icons.Icon.Warning,title:cat.reason(m.error),bad:true,close_id:Id.Dismiss }
         layouts.banner(w,room,&warning)
     } else if m.done != null {
-        let buttons = [layouts.Button { id:Id.Show,name:"Show in folder" }]
-        let success = layouts.Banner { id:Id.News,icon:icons.Icon.Check,title:m.done,close_id:Id.Dismiss,buttons:buttons[..] }
+        let buttons = [layouts.Button { id:Id.Show,name:"Show in folder" },layouts.Button { id:Id.Undo,name:"Undo" }]
+        var n = 1
+        if m.last.ready { n = 2 }
+        let success = layouts.Banner { id:Id.News,icon:icons.Icon.Check,title:m.done,close_id:Id.Dismiss,buttons:buttons[..n] }
         layouts.banner(w,room,&success)
     }
 }
@@ -272,6 +280,7 @@ fn view(data: *void, w: *kit.Window) {
             if m.mode == Mode.Archive { kit.shortcut(w,Id.Extract,'e',strip.COMMAND_CTRL) }
             if !m.searching && !m.path.editing {
                 kit.shortcut(w,Id.Up,0xff08,0)
+                if m.last.ready && !kit.panel_open(w,Id.Panel) { kit.shortcut(w,Id.Undo,'z',strip.COMMAND_CTRL) }
                 if m.mode == Mode.Draft { kit.shortcut(w,Id.Remove,0xffff,0) }
             }
         }

@@ -9,11 +9,13 @@ import helix.catalog as cat
 import helix.draft as draft
 import helix.output as output
 import helix.tar as tar
+import helix.undo as undo
 
-enum Kind { Idle, Open, Scan, Create, Extract }
+enum Kind { Idle, Open, Scan, Create, Extract, Undo }
 struct Job {
     kind: Kind, path: names.Path, inputs: Bag, book: *cat.Catalog,
     fresh: cat.Catalog, progress: cat.Progress, next: [256]u8, error: i64,
+    record: undo.Receipt, previous: *const undo.Receipt,
     thread: Thread, done: i32, tell: fn(*void), receiver: *void,
 }
 fn work(j: *Job) {
@@ -21,7 +23,11 @@ fn work(j: *Job) {
         Kind.Open => { j.error = tar.load(&j.fresh,&j.path.text,&j.progress) }
         Kind.Scan => { j.error = draft.scan(&j.fresh,&j.inputs,&j.progress) }
         Kind.Create,Kind.Extract => {
-            j.error = output.save(j.book,&j.path.text,j.kind == Kind.Extract,&j.next,&j.progress)
+            j.error = output.recorded(j.book,&j.path.text,j.kind == Kind.Extract,&j.next,&j.progress,&j.record)
+        }
+        Kind.Undo => {
+            j.error = undo.perform(j.previous,&j.progress)
+            if j.error == cat.STOPPED { j.error = cat.UNDO_STOPPED }
         }
         Kind.Idle => { j.error = disk.INVALID }
     }
@@ -42,5 +48,6 @@ fn clear(j: *Job) {
     join(j)
     cat.close(&j.fresh)
     bag_close(&j.inputs)
+    undo.clear(&j.record)
     *j = Job {}
 }

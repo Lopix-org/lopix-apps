@@ -20,6 +20,9 @@ const OVER = 2009
 const TAR_BAD = 2010
 const GZIP_BAD = 2011
 const TAR_KIND = 2012
+const UNDO_CHANGED = 2013
+const CHECK_TRASH = 2014
+const UNDO_STOPPED = 2015
 const BROKEN = disk.DAMAGED
 const MAX = 9223372036854775807
 
@@ -34,6 +37,9 @@ fn reason(code: i64) -> *const u8 {
         TAR_BAD => { return "This TAR archive is damaged or incomplete" }
         GZIP_BAD => { return "This gzip stream is incomplete or its checksum is wrong" }
         TAR_KIND => { return "This TAR contains an unsupported record" }
+        UNDO_CHANGED => { return "Can’t undo because the result changed or moved" }
+        CHECK_TRASH => { return "A file changed during Undo. Check Trash in Explorer" }
+        UNDO_STOPPED => { return "Undo stopped. Your saved files are still in place" }
         BROKEN => { return "This ZIP is damaged or incomplete" }
         STOPPED => { return "Stopped. No files were saved" }
         CLEANUP => { return "Couldn’t remove all the temporary files" }

@@ -1,0 +1,162 @@
+// Only the most recent published output in this window can be undone.
+// Nothing is permanently removed. Explorer's Trash owns the restore note.
+import std.mem
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import explorer.trash as trash
+import helix.catalog as cat
+
+struct Entry { next: *Entry, path: *const u8, info: disk.Info }
+struct Receipt {
+    memory: Bag, entries: *Entry, count: i64, ready: bool,
+    path: names.Path, parent: disk.Info, root: disk.Info, folder: bool,
+}
+fn clear(r: *Receipt) {
+    bag_close(&r.memory)
+    *r = Receipt {}
+}
+// O_PATH and RESOLVE_BENEATH | NO_SYMLINKS | NO_XDEV. Even a substituted
+// socket, device or FIFO is never opened for reading.
+fn child(dir: i64, name: *const u8) -> i64 {
+    let how: [3]u64 = [0x280000,0,0x0d]
+    return @syscall(437,dir,name,&how,24)
+}
+fn read_info(dir: i64, name: *const u8, out: *disk.Info) -> bool {
+    let fd = child(dir,name)
+    if fd < 0 { return false }
+    defer disk.shut(fd)
+    return disk.look_at(fd,out) == 0
+}
+fn matches(a: *const disk.Info, b: *const disk.Info, moved: bool) -> bool {
+    return disk.same_file(a,b) && a.mount == b.mount && a.kind == b.kind && a.mode == b.mode &&
+        a.uid == b.uid && a.gid == b.gid && a.size == b.size && a.links == b.links &&
+        a.changed == b.changed && (moved || a.touched == b.touched)
+}
+// Take the tree snapshot while the result is private. If memory runs short
+// the operation can still finish, but there will be no offer to undo it.
+fn remember(r: *Receipt, c: *const cat.Catalog, dest: *const u8, folder: bool, dir: i64, fd: i64, p: *cat.Progress) -> bool {
+    names.path_set(&r.path,dest[..str_len(dest)])
+    r.folder = folder
+    if r.path.cut || disk.look_at(dir,&r.parent) != 0 || disk.look_at(fd,&r.root) != 0 { return false }
+    if !folder { return true }
+    var cost = 0
+    for i in 0..c.count {
+        let n = c.list[i]
+        if !n.made { continue }
+        let len = str_len(n.path)
+        cost += sizeof(Entry)+len+8
+        if cost > 64*1024*1024 || cat.stopped(p) { return false }
+        let entry = bag_room(&r.memory,sizeof(Entry)) as *Entry
+        if entry == null { return false }
+        entry.path = bag_text(&r.memory,n.path[..len])
+        if entry.path == null || !read_info(fd,n.path,&entry.info) { return false }
+        if n.folder {
+            if entry.info.kind != disk.Kind.Folder { return false }
+        } else if entry.info.kind != disk.Kind.File || entry.info.size != n.size { return false }
+        entry.next = r.entries; r.entries = entry; r.count += 1
+    }
+    return true
+}
+// A rename changes ctime. Bind the receipt to the descriptor we wrote and
+// verify that the new directory entry really names that descriptor.
+fn confirm(r: *Receipt, dir: i64, name: *const u8, fd: i64) {
+    var now: disk.Info
+    var found: disk.Info
+    if disk.look_at(fd,&now) == 0 && matches(&r.root,&now,true) &&
+        read_info(dir,name,&found) && matches(&now,&found,false) {
+        r.root = now
+        r.ready = true
+    } else { clear(r) }
+}
+fn count(dir: i64, left: *i64, p: *cat.Progress) -> bool {
+    var d: disk.Reader
+    if !disk.start_reading(&d,dir) { return false }
+    defer disk.end_reading(&d)
+    while disk.next_name(&d) != null {
+        if *left <= 0 || cat.stopped(p) { return false }
+        *left -= 1
+    }
+    return d.bad == 0
+}
+fn inspect(r: *const Receipt, root: i64, p: *cat.Progress, moved: bool) -> bool {
+    var info: disk.Info
+    if disk.look_at(root,&info) != 0 || !matches(&r.root,&info,moved) { return false }
+    if !r.folder { return true }
+    var left = r.count
+    if !count(root,&left,p) { return false }
+    var entry = r.entries
+    while entry != null {
+        if cat.stopped(p) { return false }
+        let fd = child(root,entry.path)
+        if fd < 0 { return false }
+        var valid = disk.look_at(fd,&info) == 0 && matches(&entry.info,&info,false)
+        if valid && info.kind == disk.Kind.Folder { valid = count(fd,&left,p) }
+        disk.shut(fd)
+        if !valid { return false }
+        entry = entry.next
+        cat.advance(p,1)
+    }
+    // All recorded names were present, so any excess was newly added.
+    return left == 0
+}
+// A name can still change between the final lookup and the move into Trash.
+// Verify what actually moved. Give a replacement back only to a vacant slot,
+// otherwise keep it recoverable through the unmodified Trash entry.
+fn check_move(r: *const Receipt, dir: i64, name: *const u8, note: *const names.Path, p: *cat.Progress) -> i64 {
+    var can: trash.Can
+    var file: [256]u8
+    if trash.can_of(note.text[..note.len],&can,&file) != 0 { return cat.CHECK_TRASH }
+    defer trash.close_can(&can)
+    var moved: disk.Info
+    if disk.look(can.files,&file,false,&moved) != 0 { return cat.CHECK_TRASH }
+    // An already-checked descendant might have changed while another one
+    // was being inspected. Repeat against the tree that actually moved.
+    if matches(&r.root,&moved,true) {
+        let fd = child(can.files,&file)
+        if fd >= 0 {
+            let valid = inspect(r,fd,p,true)
+            disk.shut(fd)
+            if valid && !cat.stopped(p) { return 0 }
+        }
+    }
+    var again: disk.Info
+    if disk.look(can.files,&file,false,&again) == 0 && matches(&moved,&again,false) &&
+        @syscall(316,can.files,&file,dir,name,1) == 0 {
+        trash.forget_note(&can,&file)
+        if cat.stopped(p) { return cat.STOPPED }
+        return cat.UNDO_CHANGED
+    }
+    return cat.CHECK_TRASH
+}
+fn perform(r: *const Receipt, p: *cat.Progress) -> i64 {
+    if !r.ready { return cat.UNDO_CHANGED }
+    if cat.stopped(p) { return cat.STOPPED }
+    var parent: names.Path
+    var name: [256]u8
+    if !names.split(r.path.text[..r.path.len],&parent,&name) { return cat.UNDO_CHANGED }
+    let dir = cat.open_source(&parent.text,true)
+    if dir < 0 { return cat.UNDO_CHANGED }
+    defer disk.shut(dir)
+    var info: disk.Info
+    if disk.look_at(dir,&info) != 0 || !disk.same_file(&r.parent,&info) || info.mount != r.parent.mount { return cat.UNDO_CHANGED }
+    let root = child(dir,&name)
+    if root < 0 { return cat.UNDO_CHANGED }
+    defer disk.shut(root)
+    @atomic_store(&p.total,2*r.count,relaxed)
+    let valid = inspect(r,root,p,false)
+    if cat.stopped(p) { return cat.STOPPED }
+    if !valid { return cat.UNDO_CHANGED }
+    // A large extraction can take time to check. The folder itself must
+    // still be the one named in the receipt when we move the result.
+    let current = cat.open_source(&parent.text,true)
+    if current < 0 { return cat.UNDO_CHANGED }
+    defer disk.shut(current)
+    if disk.look_at(current,&info) != 0 || !disk.same_file(&r.parent,&info) || info.mount != r.parent.mount ||
+        !read_info(dir,&name,&info) || !matches(&r.root,&info,false) { return cat.UNDO_CHANGED }
+    if cat.stopped(p) { return cat.STOPPED }
+    var note: names.Path
+    let bad = trash.put_away(dir,parent.text[..parent.len],&name,&note)
+    if bad != 0 { return -bad }
+    return check_move(r,dir,&name,&note,p)
+}
