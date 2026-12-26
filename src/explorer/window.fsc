@@ -635,7 +635,7 @@ fn aside(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
         txt.add(&out,kinds.word(e.what)); fact(w,&facts,&n,"Type",&out)
         if !e.folder { out.len = 0; words.size(&out,e.size); fact(w,&facts,&n,"Size",&out) }
         if e.what == kinds.What.Picture && path_ptr != null {
-            look.picture = views.picture(w,path_ptr,e.changed,e.size,snap_edge(228,w.view.percent))
+            look.picture = views.large_picture(w,path_ptr,e.changed,e.size,snap_edge(228,w.view.percent))
             var wide: i64
             var high: i64
             if views.pixels(path_ptr,e.changed,e.size,&wide,&high) {

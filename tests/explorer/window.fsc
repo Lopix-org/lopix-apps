@@ -284,6 +284,17 @@ fn helpers_die() {
     t.check(window.active(m).l.row_count == 3,"the window goes on")
     views.program = null
 }
+// Many large ones quickly, and then nobody asks for more.
+fn large_views() {
+    let sun = world.svg()
+    let before = views.pool
+    if before == null { t.check(false,"views"); return }
+    for i in 0..24 { let _ = views.large_picture(w,sun,i,1,912) }
+    let end = soon()
+    while (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && !late(end,"large views") { turn() }
+    turn()
+    t.check(views.pool.bytes <= views.BYTES && views.large_picture(w,sun,23,1,912) != null,"no more room than allowed, and the last one is there")
+}
 // A drive that has no room left: nothing is half there, and what was copied stays.
 fn full_drive() {
     let was = m.drives[1]
@@ -516,6 +527,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     searching()
     the_trash()
     full_drive()
+    large_views()
     helpers_die()
     if out != null { moments() }
     administrator()
