@@ -1,0 +1,24 @@
+// A second launch gets its own window, with its own file selection.
+import std.io
+import std.mem
+import crisp.about as about
+import crisp.window as window
+import lopix.app.kit as kit
+
+var model: window.Model
+fn main(argc: i64, argv: **u8) -> i64 {
+    kit.picture_helper()
+    let n = kit.arguments(argc,argv)
+    var first = 1
+    if n > 1 {
+        if str_equal(argv[1],"--help") || str_equal(argv[1],"-h") {
+            io_println("crisp [--] [FILE...]\nOpen one picture to browse its folder, or several to browse just those files.")
+            return 0
+        }
+        if str_equal(argv[1],"--version") { io_print("crisp "); io_println(about.VERSION); return 0 }
+        if str_equal(argv[1],"--") { first = 2 }
+        else if argv[1][0] == '-' { io_eprintln("crisp: unknown option. Use -- before a file name that starts with a dash."); return 2 }
+    }
+    let p = window.program()
+    return kit.run(&p,&model,(argv as **const u8)[first..n])
+}

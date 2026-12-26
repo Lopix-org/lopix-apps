@@ -1,0 +1,149 @@
+// Names stay as bytes. A selection is in the order in which it came. Only
+// a file opened on its own gets the other pictures of its folder.
+import std.mem
+import lopix.files.kinds as kinds
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+
+struct Sequence { paths: Bag, index: i64, browse: bool }
+
+fn close(s: *Sequence) { bag_close(&s.paths); *s = Sequence {} }
+fn current(s: *const Sequence) -> *const u8 {
+    if s.index < 0 || s.index >= s.paths.count { return null }
+    return s.paths.at[s.index]
+}
+fn move(s: *Sequence, delta: i64) -> bool {
+    let i = s.index+delta
+    if i < 0 || i >= s.paths.count { return false }
+    s.index = i
+    return true
+}
+// Failure keeps the old selection intact.
+fn select(s: *Sequence, files: []const *const u8) -> bool {
+    if files.len == 0 { return false }
+    var q = Sequence { browse:files.len == 1 }
+    for path in files {
+        if path == null { close(&q); return false }
+        let n = str_len(path)
+        if n == 0 || n >= names.PATH_MAX || !bag_add(&q.paths,path[..n]) { close(&q); return false }
+    }
+    close(s)
+    *s = q
+    return true
+}
+// Only a hint for neighbors. Files opened explicitly always reach the decoder.
+fn candidate(name: []const u8) -> bool {
+    if name.len < 3 || name[0] == '.' { return false }
+    for i in 1..name.len rev {
+        if name[i] == '.' { return kinds.is_one_of("png jpeg jpg jpe jfif gif webp svg",name[i+1..]) }
+    }
+    return false
+}
+fn digit(b: u8) -> bool { return b >= '0' && b <= '9' }
+fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
+// Compare digit runs without overflow. Case and leading zeroes only break ties.
+fn before(a: *const u8, b: *const u8) -> bool {
+    var i = 0
+    var j = 0
+    var first = 0
+    while a[i] != 0 && b[j] != 0 {
+        if digit(a[i]) && digit(b[j]) {
+            let at = i
+            let other = j
+            while a[i] == '0' { i += 1 }
+            while b[j] == '0' { j += 1 }
+            if first == 0 { first = (i-at)-(j-other) }
+            var x = i
+            var y = j
+            while digit(a[x]) { x += 1 }
+            while digit(b[y]) { y += 1 }
+            if x-i != y-j { return x-i < y-j }
+            while i < x { if a[i] != b[j] { return a[i] < b[j] }; i += 1; j += 1 }
+            continue
+        }
+        if lower(a[i]) != lower(b[j]) { return lower(a[i]) < lower(b[j]) }
+        if first == 0 && a[i] != b[j] { first = a[i] as i64-b[j] as i64 }
+        i += 1
+        j += 1
+    }
+    if a[i] == b[j] { return first < 0 }
+    return a[i] == 0
+}
+fn sink(p: **u8, n: i64, start: i64, skip: i64) {
+    var i = start
+    let one = p[i]
+    while 2*i+1 < n {
+        var j = 2*i+1
+        if j+1 < n && before(p[j]+skip,p[j+1]+skip) { j += 1 }
+        if !before(one+skip,p[j]+skip) { break }
+        p[i] = p[j]
+        i = j
+    }
+    p[i] = one
+}
+// The worker owns out. Keep the opened name even if hidden, missing or
+// unrecognized, so that the next command goes to its neighbor.
+fn read_folder(out: *Sequence, folder: *const names.Path, opened: *const u8, stop: *const bool) -> bool {
+    let dir = disk.open_folder(disk.HERE,&folder.text,true)
+    if dir < 0 { return false }
+    defer disk.shut(dir)
+    var r: disk.Reader
+    if !disk.start_reading(&r,dir) { return false }
+    defer disk.end_reading(&r)
+    let paths = &out.paths
+    var path = *folder
+    let mark = names.path_down(&path,opened[..str_len(opened)])
+    if path.cut || !bag_add(paths,path.text[..path.len]) { return false }
+    let skip = path.len-str_len(opened)
+    names.path_up(&path,mark)
+    while !@atomic_load(stop,relaxed) {
+        let n = disk.next_name(&r)
+        if n == null { break }
+        let file = n[..str_len(n)]
+        if !candidate(file) || str_equal(n,opened) { continue }
+        var info: disk.Info
+        if disk.look(dir,n,true,&info) != 0 || info.kind != disk.Kind.File { continue }
+        names.path_down(&path,file)
+        if !path.cut && !bag_add(paths,path.text[..path.len]) { return false }
+        names.path_up(&path,mark)
+    }
+    if r.bad < 0 || @atomic_load(stop,relaxed) { return false }
+    let p = paths.at
+    for i in 0..paths.count/2 rev { sink(p,paths.count,i,skip) }
+    for i in 1..paths.count rev {
+        if @atomic_load(stop,relaxed) { return false }
+        let t = p[0]; p[0] = p[i]; p[i] = t
+        sink(p,i,0,skip)
+    }
+    out.browse = true
+    return true
+}
+// The user may have stepped to another picture during a refresh. Match
+// the current name at delivery, never the position from the old order.
+fn accept(s: *Sequence, result: *Sequence) -> bool {
+    let path = current(s)
+    if path == null || !s.browse || !result.browse { return false }
+    // Use the same separator as the scan, even for a path like a///b.png.
+    var full: names.Path
+    var leaf: [256]u8
+    if !names.split(path[..str_len(path)],&full,&leaf) { return false }
+    names.path_down(&full,leaf[..str_len(&leaf)])
+    if full.cut { return false }
+    var start = 0
+    var end = result.paths.count
+    while start < end {
+        let i = start+(end-start)/2
+        let candidate = result.paths.at[i]
+        if !str_equal(&full.text,candidate) {
+            if before(&full.text,candidate) { end = i } else { start = i+1 }
+            continue
+        }
+        close(s)
+        *s = *result
+        s.index = i
+        *result = Sequence {}
+        return true
+    }
+    return false
+}

@@ -1,0 +1,166 @@
+// An actual kit window, including the separate picture helper. No display.
+import std.mem
+import std.os
+import std.sync
+import crisp.fixtures as files
+import crisp.sequence as seq
+import crisp.window as window
+import explorer.world as world
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.config.values as values
+import lopix.pictures.kinds
+import lopix.theme.index
+import lopix.ui.commands
+import shared.text as txt
+
+const ESCAPE = 0xff1bu32
+var app: kit.App
+var m: window.Model
+var w: *kit.Window
+var out: *const u8
+var style: kit.Style
+var scale: i64
+
+fn picture(name: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
+    t.check(trial.picture(w,&path),"picture")
+}
+fn opened(path: *const u8) -> bool {
+    let name = seq.current(&m.viewer.list)
+    return name != null && str_equal(name,path) && trial.wait_images(w)
+}
+fn scanned() {
+    let end = kit.now()+5000
+    while thread_valid(m.viewer.thread) && kit.now() < end {
+        rounds.messages(&app)
+        if thread_valid(m.viewer.thread) { os_sleep_ms(2) }
+    }
+    t.check(!thread_valid(m.viewer.thread) && trial.settle(w),"folder discovery finished")
+}
+fn files_and_controls() {
+    let one = [files.LAKE]
+    t.check(trial.spot(w,window.Id.Open,1).w > 0,"open button")
+    picture("crisp-empty")
+    t.check(trial.picture(w,files.CABIN),"create a PNG in the test folder")
+    trial.click(w,window.Id.Open,1)
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,one[..]),"click Open, choose one picture")
+    t.check(opened(files.LAKE) && str_equal(&m.title,"North shore.svg — Crisp"),"immediate title")
+    let info = kit.image_info(&m.image)
+    t.check(info.there && info.fit && info.format == Format.Svg && info.wide == 1200 && info.high == 640,"drawing fits")
+    t.check(trial.ring(w,window.Id.Refresh),"discover neighbors after opening")
+    scanned()
+    t.check(m.viewer.list.paths.count == 5 && m.viewer.list.index == 2,"third of five")
+    picture("crisp")
+    trial.click(w,window.Id.Information,1)
+    let question = trial.question(w)
+    t.check(question != null && str_equal(question,"North shore.svg"),"information")
+    picture("crisp-information")
+    trial.answer(w,0)
+    trial.click(w,window.Id.More,1)
+    picture("crisp-menu")
+    trial.key(w,ESCAPE,0)
+    trial.click(w,window.Id.Larger,1)
+    t.check(trial.wait_images(w) && !kit.image_info(&m.image).fit,"zoom in")
+    t.check(trial.pinch(w,window.Id.Picture,3.0) && trial.wait_images(w),"pinch")
+    trial.key(w,0xff53,0)
+    t.check(opened(files.LAKE),"arrow pans when zoomed")
+    trial.key(w,0xff56,0)
+    t.check(opened(files.SOUTH) && kit.image_info(&m.image).high == 1600,"Page Down still opens the next picture")
+    trial.key(w,0xff51,0)
+    t.check(opened(files.LAKE),"Left when fitted")
+    trial.click(w,window.Id.Previous,1)
+    t.check(opened(files.CABIN) && kit.image_info(&m.image).format == Format.Png,"click Previous into a PNG")
+    trial.key(w,0xff55,0)
+    t.check(opened(files.BEACON) && kit.image_info(&m.image).moving,"animated GIF")
+    let was = kit.image_info(&m.image).playing
+    trial.key(w,' ',0)
+    t.check(kit.image_info(&m.image).playing != was,"Space toggles animation")
+    trial.key(w,0xffc8,0)
+    t.check(kit.is_full_screen(w) && trial.spot(w,window.Id.More,1).w == 0,"fullscreen")
+    trial.key(w,ESCAPE,0)
+    t.check(!kit.is_full_screen(w),"Escape leaves fullscreen")
+    trial.key(w,0xff53,0)
+    trial.key(w,0xff53,0)
+    t.check(opened(files.LAKE) && kit.image_info(&m.image).format == Format.Svg,"last of two rapid changes")
+    trial.resize(w,360*scale/100,380*scale/100)
+    trial.wait_images(w)
+    picture("crisp-narrow")
+    trial.click(w,window.Id.More,1)
+    picture("crisp-narrow-menu")
+    trial.key(w,ESCAPE,0)
+    trial.resize(w,960*scale/100,620*scale/100)
+    world.file("/tmp/home/Pictures/April.svg","")
+    let changed = kit.Action { kind:kit.ActionKind.Ready,id:window.Id.Folder }
+    window.act(&m,w,&changed)
+    t.check(trial.ring(w,window.Id.Refresh),"watch asks for a fresh list")
+    scanned()
+    t.check(m.viewer.list.index == 3 && m.viewer.list.paths.count == 6 && opened(files.LAKE),"watched folder keeps the current picture")
+}
+fn drop_and_recover() {
+    // Finish a scan after the drop. Nothing in the folder may replace it.
+    window.discover(&m,w)
+    let selected = [files.BAD,files.MISSING,files.LAKE]
+    t.check(trial.drop(w,0,0,selected[..],""[..],kit.DropKind.Copy),"drop files")
+    scanned()
+    t.check(opened(files.BAD) && !kit.image_info(&m.image).there && kit.image_info(&m.image).why != Why.None,"broken picture")
+    t.check(m.viewer.list.paths.count == 3 && !m.viewer.list.browse,"keep the dropped order")
+    picture("crisp-error")
+    trial.key(w,0xff53,0)
+    t.check(opened(files.MISSING) && kit.image_info(&m.image).why == Why.Missing,"missing picture")
+    trial.key(w,0xff53,0)
+    t.check(opened(files.LAKE) && kit.image_info(&m.image).there,"recover on Next")
+    trial.key(w,0xffc2,0)
+    trial.key(w,'i',COMMAND_CTRL)
+    t.check(trial.ring(w,window.Id.Tick) && opened(files.LAKE),"the slideshow waits for the information window")
+    trial.answer(w,0)
+    t.check(m.slideshow && trial.ring(w,window.Id.Tick) && opened(files.BAD),"slideshow wraps")
+    trial.key(w,ESCAPE,0)
+    t.check(!m.slideshow,"stop slideshow")
+    trial.key(w,'o',COMMAND_CTRL)
+    t.check(trial.answer_file(w,kit.FileEnd.Missing,selected[..0]) && kit.panel_open(w,window.Id.Path),"type a path without a file service")
+    trial.write(w,window.Id.Field,"relative"[..])
+    trial.submit(w,false)
+    t.check(m.wrong != null && kit.panel_open(w,window.Id.Path),"bad path")
+    picture("crisp-path")
+    trial.write(w,window.Id.Field,files.LAKE[..])
+    trial.submit(w,false)
+    t.check(!kit.panel_open(w,window.Id.Path) && opened(files.LAKE),"typed path")
+    let chosen = ["/tests/explorer/pictures/turned.jpg","/tests/explorer/pictures/progressive.jpg"]
+    trial.key(w,'o',COMMAND_CTRL)
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,chosen[..]) && !trial.ring(w,window.Id.Refresh),"choosing two cancels folder discovery")
+    t.check(opened(chosen[0]) && kit.image_info(&m.image).format == Format.Jpeg,"JPEG via the file chooser")
+    trial.key(w,'c',COMMAND_CTRL)
+    t.check(trial.wait_images(w),"copy picture")
+    kit.paste_image(w,window.Id.Picture,&m.image)
+    t.check(trial.wait_images(w) && kit.image_info(&m.image).format == Format.Png,"clipboard holds a PNG")
+    trial.key(w,0xff56,0)
+    t.check(opened(chosen[1]) && kit.image_info(&m.image).wide == 600,"progressive JPEG")
+    trial.key(w,'o',COMMAND_CTRL)
+    t.check(trial.answer_file(w,kit.FileEnd.Cancelled,chosen[..0]) && opened(chosen[1]),"cancel preserves selection")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    kit.picture_helper()
+    mem_enable_mt()
+    world.safe()
+    var light = false
+    scale = 100
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    files.pictures()
+    files.blinking()
+    world.file(files.BAD,"broken picture")
+    var p = window.program()
+    p.style = &style
+    w = trial.open(&app,&p,&m,p.width*scale/100,p.height*scale/100)
+    if w == null { return 1 }
+    defer trial.close(w)
+    files_and_controls()
+    drop_and_recover()
+    return t.result()
+}

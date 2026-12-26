@@ -1,0 +1,22 @@
+// The lake from the approved window study, plus a narrow drawing.
+import explorer.world as world
+
+const PICTURES = "/tmp/home/Pictures"
+const LAKE = "/tmp/home/Pictures/North shore.svg"
+const SOUTH = "/tmp/home/Pictures/South shore.svg"
+const BEACON = "/tmp/home/Pictures/Beacon.gif"
+const CABIN = "/tmp/home/Pictures/Cabin.png"
+const BAD = "/tmp/home/Pictures/Unreadable.jpg"
+const MISSING = "/tmp/home/Pictures/Invisible.png"
+const DRAWING = @embed_bytes("shore.svg")
+
+fn pictures() {
+    world.folder(PICTURES)
+    world.bytes(LAKE,DRAWING)
+    world.file(SOUTH,"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"1600\"><path fill=\"#25bfd1\" d=\"M0 0h12v1600H0z\"/></svg>")
+}
+// A two-frame light that flashes once a second.
+const GIF = "GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xff\x0bNETSCAPE2.0\x03\x01\0\0\0!\xf9\x04\0\x64\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0!\xf9\x04\0\x64\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0;"
+fn blinking() {
+    world.bytes(BEACON,GIF[..])
+}

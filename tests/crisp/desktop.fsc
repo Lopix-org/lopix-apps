@@ -1,0 +1,78 @@
+// Keyboard and window-manager behavior in the private desktop of desktop.mk.
+import std.io
+import std.mem
+import std.os
+import std.process
+import crisp.about as about
+import crisp.fixtures as files
+import explorer.world as world
+import help.check as t
+import help.desk as desk
+import lopix.files.handlers as handlers
+import lopix.x11.properties as prop
+
+const NORTH = "North shore.svg — Crisp"
+const SOUTH = "South shore.svg — Crisp"
+
+fn fullscreen(id: u32, want: bool) -> bool {
+    let state = prop.atom(&desk.d,"_NET_WM_STATE"[..])
+    let whole = prop.atom(&desk.d,"_NET_WM_STATE_FULLSCREEN"[..])
+    for i in 0..500 {
+        var flags: [32]u32
+        let n = prop.get32(&desk.d,id,state,4,flags[..])
+        var on = false
+        for j in 0..n { if flags[j] == whole { on = true } }
+        if on == want { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn use_it() -> bool {
+    // One relative path. Right goes to the picture discovered in its folder.
+    let first = ["/apps/crisp","--","Pictures/North shore.svg"]
+    let p = desk.run(first[..])
+    if p == null { return desk.fail("start Crisp") }
+    defer proc_close(p)
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,NORTH) { return desk.fail("opening one picture") }
+    if !desk.place(id,480,150,960,620) { return desk.fail("window size") }
+    desk.shot("crisp")
+    desk.key(0xff53)
+    if !desk.titled(id,SOUTH) { return desk.fail("next in this folder") }
+    desk.key(0xff55)
+    if !desk.titled(id,NORTH) { return desk.fail("Page Up") }
+    desk.key(0xffc8)
+    if !fullscreen(id,true) { return desk.fail("F11") }
+    desk.shot("crisp-fullscreen")
+    desk.key(desk.ESCAPE)
+    if !fullscreen(id,false) { return desk.fail("Escape") }
+    // Two explicitly selected files in reverse order in a second window.
+    let selection = ["/apps/crisp","--",files.SOUTH,files.LAKE]
+    let q = desk.run(selection[..])
+    if q == null { return desk.fail("another start") }
+    defer proc_close(q)
+    let second = desk.window(about.ID,id)
+    if second == 0 || !desk.active(second) || !desk.titled(second,SOUTH) { return desk.fail("second window") }
+    desk.key(0xff56)
+    if !desk.titled(second,NORTH) { return desk.fail("explicit order") }
+    desk.ctrl('w')
+    if !desk.ended(q) || !desk.active(id) || !desk.titled(id,NORTH) { return desk.fail("first window stays") }
+    // The installed desktop entry expands %F without splitting the space.
+    if handlers.open_local(files.LAKE,about.DESKTOP) != handlers.Result.Ok { return desk.fail("registered SVG handler") }
+    let third = desk.window(about.ID,id)
+    if third == 0 || !desk.active(third) || !desk.titled(third,NORTH) { return desk.fail("desktop entry opens the picture") }
+    desk.ctrl('w')
+    if !desk.active(id) { return desk.fail("back to the original window") }
+    desk.ctrl('w')
+    return desk.ended(p) || desk.fail("close Crisp")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 2 }
+    world.safe()
+    files.pictures()
+    if !desk.open(argv[1]) { return 2 }
+    defer desk.close()
+    if !use_it() || t.result() != 0 { desk.shot("failed"); return 1 }
+    io_print("Crisp works under "); io_println(argv[1])
+    return 0
+}

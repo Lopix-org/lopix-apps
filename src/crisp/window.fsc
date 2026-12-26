@@ -1,0 +1,459 @@
+// One window, one live selection. ImageState stays at the same address
+// until the window closes. The kit owns the decoder and all its pixels.
+import std.math
+import std.mem
+import crisp.about as about
+import crisp.sequence as seq
+import crisp.viewer as viewer
+import lopix.access.bridge as at
+import lopix.app.image as images
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.menu as menus
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.handlers as handlers
+import lopix.files.pictures as art
+import lopix.pictures.kinds
+import lopix.service.file_types
+import lopix.theme.metrics
+import lopix.ui.commands
+import lopix.ui.fields as fields
+import lopix.ui.menu
+import lopix.ui.push_button as push
+import shared.apps as apps
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+import shared.watch as watch
+import shared.words as words
+
+enum Id {
+    Picture = 1, Open, Previous, Next, Position, Smaller, Zoom, Larger, Information, Full, More,
+    Status, Empty, Copy, Reveal, Animation, Actual, Fit, Close, Retry, Opening, Details,
+    Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick,
+}
+struct Model {
+    viewer: viewer.Viewer, image: images.ImageState,
+    name: [1024]u8, title: [1100]u8, size: [64]u8, field: fields.FieldState, wrong: *const u8,
+    others: [12]apps.App, count: i64, slideshow: bool,
+}
+const LOGO = @embed_bytes("../../data/org.lopix.Crisp.svg")
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:960,height:620,least_width:340,least_height:245,
+        many:true,view:view,act:act }
+}
+
+// ---- Folder worker ----
+
+fn loaded(data: *void) {
+    let msg = kit.Message { id:Id.Loaded }
+    let _ = kit.post_to(data as *kit.Window,&msg)
+}
+fn discover(m: *Model, w: *kit.Window) {
+    if !viewer.start(&m.viewer,loaded,w as *void) { kit.notice(w,0,"Could not list the other pictures.",null) }
+}
+fn finish(m: *Model, w: *kit.Window) {
+    let v = &m.viewer
+    kit.unwatch(w,Id.Folder)
+    viewer.finish(v)
+    if v.changes.ok && !kit.watch(w,Id.Folder,v.changes.fd) { watch.close_watch(&v.changes) }
+    if v.again { v.again = false; discover(m,w) }
+}
+fn slide(m: *Model, w: *kit.Window, on: bool) {
+    m.slideshow = on && m.viewer.list.paths.count > 1
+    if m.slideshow { kit.after(w,Id.Tick,5000) } else { kit.cancel(w,Id.Tick) }
+}
+fn display(m: *Model, w: *kit.Window) {
+    let path = seq.current(&m.viewer.list)
+    if path == null { return }
+    words.last_name(path,m.name[..])
+    var title = txt.Text { at:&m.title,room:1100 }
+    txt.add(&title,&m.name); txt.add(&title," — Crisp")
+    kit.title(w,&m.title)
+    kit.show_image(&m.image,path)
+    m.size[0] = 0
+    var info: disk.Info
+    if disk.look(disk.HERE,path,true,&info) == 0 && info.kind == disk.Kind.File {
+        var label = txt.Text { at:&m.size,room:64 }
+        words.size(&label,info.size)
+    }
+    kit.focus(w,Id.Picture)
+    if m.slideshow { slide(m,w,true) }
+}
+fn step(m: *Model, w: *kit.Window, delta: i64) {
+    if seq.move(&m.viewer.list,delta) { display(m,w) }
+}
+fn open_files(m: *Model, w: *kit.Window, paths: []const *const u8) -> bool {
+    if !seq.select(&m.viewer.list,paths) { kit.notice(w,0,"Could not open this selection.",null); return false }
+    slide(m,w,false)
+    kit.cancel(w,Id.Refresh)
+    kit.unwatch(w,Id.Folder)
+    watch.close_watch(&m.viewer.changes)
+    viewer.cancel(&m.viewer)
+    display(m,w)
+    // The kit delivers all command line paths before this first timer.
+    if m.viewer.list.browse { kit.after(w,Id.Refresh,0) }
+    return true
+}
+fn from_command(m: *Model, w: *kit.Window, path: []const u8) {
+    let list = &m.viewer.list
+    if list.paths.count == 0 {
+        let one = [path.ptr]
+        open_files(m,w,one[..])
+        return
+    }
+    list.browse = false
+    kit.cancel(w,Id.Refresh)
+    if !bag_add(&list.paths,path) { kit.notice(w,0,"Not enough memory for all these files.",null) }
+}
+
+// ---- Contents ----
+
+fn kind(f: Format) -> *const u8 {
+    match f {
+        Format.Png => { return "PNG" }
+        Format.Jpeg => { return "JPEG" }
+        Format.Gif => { return "GIF" }
+        Format.Webp => { return "WebP" }
+        Format.Svg => { return "SVG" }
+        _ => { return "" }
+    }
+}
+fn dimensions(w: *kit.Window, info: images.ImageInfo) -> *const u8 {
+    var buf: [128]u8
+    var t = txt.Text { at:&buf,room:128 }
+    words.count(&t,info.wide); txt.add(&t," × "); words.count(&t,info.high)
+    txt.add(&t,"     "); txt.add(&t,kind(info.format))
+    return kit.text(w,buf[..t.len])
+}
+fn command(id: Id, part: CommandPart, name: *const u8, icon: icons.Icon, folds: i64) -> Command {
+    return Command { key:kit.key(id,1),part:part,name:name,icon:icon,folds:folds }
+}
+fn toolbar(m: *Model, w: *kit.Window, room: *Box, info: images.ImageInfo) {
+    let list = &m.viewer.list
+    let place = layouts.join(w,layouts.join(w,layouts.count_text(w,list.index+1)," of "),layouts.count_text(w,list.paths.count))
+    var actions = [
+        command(Id.Previous,CommandPart.Navigation,"Previous picture",icons.Icon.Back,0),
+        command(Id.Next,CommandPart.Navigation,"Next picture",icons.Icon.Forward,0),
+        command(Id.Open,CommandPart.Context,"Open…",icons.Icon.OpenFolder,1),
+        command(Id.Information,CommandPart.Context,"Information",icons.Icon.Info,2),
+        command(Id.Full,CommandPart.Context,"Full screen",icons.Icon.Expand,3),
+        command(Id.More,CommandPart.More,"More",icons.Icon.Dots,0)]
+    if list.index == 0 { actions[0].reason = "This is the first picture" }
+    if list.index+1 >= list.paths.count { actions[1].reason = "This is the last picture" }
+    actions[0].shortcut = "Left"
+    actions[1].shortcut = "Right"
+    actions[2].shortcut = "Ctrl+O"
+    actions[3].shortcut = "Ctrl+I"
+    actions[4].shortcut = "F11"
+    let count = layouts.measure(w,place,TypeRole.Body,0).w+kit.gap(w)
+    let line = kit.line(w)
+    let ready = info.there && !info.loading
+    var least = count
+    var percent = "Fit"
+    if ready && !info.fit { percent = layouts.join(w,layouts.count_text(w,info.percent),"%") }
+    let zoom = 2*line+max_i64(line,layouts.measure(w,percent,TypeRole.Body,0).w+2*TOOL_PAD)+3*TOOL_GAP
+    if ready { least += zoom }
+    var middle = layouts.toolbar(w,room,actions[..],least)
+    kit.opens(w,Id.More)
+    let label = kit.cut_start(w,&middle,count)
+    layouts.mark(w,label,layouts.Mark { name:place,style:TypeRole.Body,ink:layouts.Ink.Sub,center:true })
+    layouts.speak(w,Id.Position,1,at.NativeRole.Status,place,label)
+    if !ready || middle.w < zoom { return }
+    var steps = [command(Id.Smaller,CommandPart.Navigation,"Zoom out",icons.Icon.Minus,0),
+        command(Id.Zoom,CommandPart.Navigation,"Zoom",icons.Icon.Missing,0),
+        command(Id.Larger,CommandPart.Navigation,"Zoom in",icons.Icon.Plus,0)]
+    steps[0].shortcut = "−"
+    steps[1].brief = percent
+    steps[2].shortcut = "+"
+    middle.x = min_i64(middle.x+middle.w-zoom,max_i64(middle.x,room.x+(room.w-zoom)/2))
+    middle.w = zoom
+    layouts.place_tools(w,middle,steps[..],0,false)
+    kit.opens(w,Id.Zoom)
+}
+// Render only our embedded application mark here. Uploaded pictures always
+// go through the kit's isolated reader and get its transparency grid.
+fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let mark = art.rsvg_handle_new_from_data(LOGO.ptr,LOGO.len,null)
+    if mark == null { return }
+    defer art.g_object_unref(mark)
+    let b = a.box
+    let room = [b.x as f64,b.y as f64,b.w as f64,b.h as f64]
+    let _ = art.rsvg_handle_render_document(mark,c.cr,&room,null)
+}
+fn empty(w: *kit.Window) {
+    let g = kit.gap(w)
+    let h = kit.line(w)
+    let title = "Open a picture"
+    let note = "You can also drop files here."
+    let size = 2*h-g
+    var r = w.area
+    kit.pane(w)
+    layouts.ground(w,r,layouts.Ground { tone:layouts.Tone.Deep })
+    kit.cut_top(w,&r,max_i64(0,(r.h-size-3*h-3*g)/2))
+    let box = kit.cut_top(w,&r,size)
+    kit.drawing(w,Box { x:box.x+(box.w-size)/2,y:box.y,w:size,h:size },logo,null)
+    kit.cut_top(w,&r,g)
+    let head = kit.cut_top(w,&r,h)
+    layouts.mark(w,head,layouts.Mark { name:title,style:TypeRole.Title,center:true,tone:layouts.Tone.Deep })
+    layouts.speak(w,Id.Empty,1,at.NativeRole.Heading,title,head)
+    let msg = kit.cut_top(w,&r,h)
+    layouts.mark(w,msg,layouts.Mark { name:note,style:TypeRole.Body,ink:layouts.Ink.Sub,center:true,tone:layouts.Tone.Deep })
+    layouts.speak(w,Id.Empty,2,at.NativeRole.Label,note,msg)
+    kit.cut_top(w,&r,2*g)
+    let buttons = [layouts.Button { id:Id.Open,name:"Open…",primary:true }]
+    layouts.button_rows(w,r,buttons[..],layouts.Shape { high:h,gap:g },true,true)
+}
+fn allow_copy(data: *void, w: *kit.Window, d: *const kit.DropAt) -> kit.DropKind { return kit.DropKind.Copy }
+fn why(reason: Why) -> *const u8 {
+    if reason == Why.Unknown { return "Choose a PNG, JPEG, SVG, GIF or WebP picture." }
+    if reason == Why.Missing { return "The file may have moved or been deleted." }
+    return images.why_words(reason)
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let drops = kit.Drops { files:true,over:allow_copy }
+    kit.takes(w,0,&drops)
+    kit.shortcut(w,Id.Open,'o',COMMAND_CTRL)
+    kit.shortcut(w,Id.Close,'w',COMMAND_CTRL)
+    if m.viewer.list.paths.count == 0 { empty(w); path_panel(m,w); return }
+    let info = kit.image_info(&m.image)
+    let full = kit.is_full_screen(w)
+    kit.shortcut(w,Id.Previous,0xff51,0)
+    kit.shortcut(w,Id.Next,0xff53,0)
+    kit.shortcut(w,Id.Previous,0xff55,0)
+    kit.shortcut(w,Id.Next,0xff56,0)
+    kit.shortcut(w,Id.Full,0xffc8,0)
+    kit.shortcut(w,Id.Information,'i',COMMAND_CTRL)
+    kit.shortcut(w,Id.Copy,'c',COMMAND_CTRL)
+    kit.shortcut(w,Id.Slide,0xffc2,0)
+    var room = w.area
+    if !full { toolbar(m,w,&room,info) }
+    if info.why != Why.None && !info.there && !info.loading {
+        let buttons = [layouts.Button { id:Id.Retry,name:"Open another file…",primary:true }]
+        let screen = layouts.Screen { id:Id.Empty,icon:icons.Icon.Warning,title:"Crisp can’t open this picture",
+            text:why(info.why),bad:true,buttons:buttons[..] }
+        layouts.screen(w,room,&screen)
+    } else {
+        if !full && info.there && !info.loading {
+            let ends = [&m.size as *const u8]
+            layouts.status(w,Id.Status,&room,dimensions(w,info),ends[..])
+        }
+        let spec = kit.ImageSpec { name:&m.name,deep:true }
+        kit.image_area(w,Id.Picture,room,&spec,&m.image)
+    }
+    path_panel(m,w)
+}
+
+// ---- Opening, including a session without a file portal ----
+
+fn ask(w: *kit.Window) {
+    let accepted = ["image/png","image/jpeg","image/gif","image/webp","image/svg+xml"]
+    let types = [FileType { name:"Pictures",mimes:accepted[..] }]
+    let spec = kit.FileAsk { title:"Open pictures",many:true,types:types[..] }
+    kit.open_file(w,Id.Opening,&spec)
+}
+fn path_panel(m: *Model, w: *kit.Window) {
+    if !kit.panel_open(w,Id.Path) { return }
+    let h = kit.line(w)
+    let g = kit.gap(w)
+    let wide = min_i64(w.area.w-2*g,16*h)
+    var high = 3*h+5*g
+    if m.wrong != null { high += h }
+    let panel = Box { x:(w.area.w-wide)/2,y:(w.area.h-high)/2,w:wide,h:high }
+    if !kit.question_panel(w,Id.Path,panel) { return }
+    var room = Box { x:panel.x+2*g,y:panel.y+g,w:wide-4*g,h:high-3*g }
+    kit.heading(w,Id.Head,kit.cut_top(w,&room,h),"Open a picture")
+    let spec = fields.FieldSpec { key:kit.key(Id.Field,1),name:"Path of the file",placeholder:"/path/to/picture.jpg",error:m.wrong }
+    kit.field_as(w,kit.cut_top(w,&room,h),spec,&m.field)
+    var buttons = kit.cut_bottom(w,&room,h)
+    let cancel = push.PushButton { name:"Cancel" }
+    let open = push.PushButton { name:"Open",primary:true }
+    let last = kit.cut_end(w,&buttons,kit.button_width(w,open))
+    kit.cut_end(w,&buttons,g)
+    kit.button(w,Id.Cancel,kit.cut_end(w,&buttons,kit.button_width(w,cancel)),cancel,null)
+    kit.button(w,Id.Confirm,last,open,null)
+    kit.end_panel(w)
+}
+fn typed(m: *Model, w: *kit.Window) {
+    let line = &m.field.edit.line.text
+    let s = line.bytes[..line.len]
+    if s.len < 2 || s.len >= names.PATH_MAX || s[0] != '/' || s[s.len-1] == '/' {
+        m.wrong = "Type the whole path of a file."
+        return
+    }
+    for c in s { if c == 0 { m.wrong = "This path has a zero byte."; return } }
+    var path: names.Path
+    names.path_set(&path,s)
+    let one = [&path.text as *const u8]
+    if open_files(m,w,one[..]) { kit.close_panel(w); kit.focus(w,Id.Picture) }
+}
+fn information(m: *Model, w: *kit.Window) {
+    let path = seq.current(&m.viewer.list)
+    if path == null { return }
+    var safe: [names.PATH_MAX]u8
+    names.shown(path[..str_len(path)],safe[..])
+    let info = kit.image_info(&m.image)
+    var body = &safe as *const u8
+    if info.there && !info.loading {
+        body = layouts.join(w,layouts.join(w,dimensions(w,info),"     "),&m.size)
+        body = layouts.join(w,layouts.join(w,body,"\n"),&safe)
+    }
+    let done = ["Close"]
+    let q = kit.Question { title:&m.name,body:body,buttons:done[..] }
+    kit.ask(w,Id.Details,&q)
+}
+fn menu_item(id: Id, name: *const u8, shortcut: *const u8, icon: icons.Icon) -> MenuItem {
+    return MenuItem { target:kit.key(id,1),name:name,shortcut:shortcut,icon:icon }
+}
+fn zoom_menu(w: *kit.Window) {
+    let items = [menu_item(Id.Fit,"Fit the window","0",icons.Icon.Maximize),
+        menu_item(Id.Actual,"Actual size","1",icons.Icon.Zoom),
+        menu_item(Id.Larger,"Zoom in","+",icons.Icon.Plus),
+        menu_item(Id.Smaller,"Zoom out","−",icons.Icon.Minus)]
+    kit.menu(w,Id.Zoom,items[..])
+}
+fn more(m: *Model, w: *kit.Window, context: bool) {
+    let path = seq.current(&m.viewer.list)
+    if path == null { return }
+    let info = kit.image_info(&m.image)
+    var rows: [16]MenuItem
+    var n = 0
+    if context {
+        rows[n] = menu_item(Id.Open,"Open…","Ctrl+O",icons.Icon.OpenFolder); n += 1
+        rows[n] = menu_item(Id.Information,"Information","Ctrl+I",icons.Icon.Info); n += 1
+        rows[n] = menu_item(Id.Full,"Full screen","F11",icons.Icon.Expand); n += 1
+    }
+    if info.there && !info.loading {
+        rows[n] = menu_item(Id.Fit,"Fit the window","0",icons.Icon.Maximize); n += 1
+        rows[n] = menu_item(Id.Actual,"Actual size","1",icons.Icon.Zoom); n += 1
+        rows[n] = menu_item(Id.Copy,"Copy picture","Ctrl+C",icons.Icon.Copy); n += 1
+        if info.moving {
+            rows[n] = menu_item(Id.Animation,"Play animation","Space",icons.Icon.Play)
+            if info.playing { rows[n] = menu_item(Id.Animation,"Pause animation","Space",icons.Icon.Pause) }
+            n += 1
+        }
+        rows[n] = MenuItem { role:MenuRole.Separator }; n += 1
+    }
+    if m.viewer.list.paths.count > 1 {
+        rows[n] = menu_item(Id.Slide,"Start slideshow","F5",icons.Icon.Play)
+        if m.slideshow { rows[n] = menu_item(Id.Slide,"Stop slideshow","F5",icons.Icon.Stop) }
+        n += 1
+    }
+    rows[n] = menu_item(Id.Reveal,"Show in folder",null,icons.Icon.Files); n += 1
+    let a = handlers.local(path)
+    let count = apps.fitting(&a,m.others[..])
+    var with: [12]MenuItem
+    m.count = 0
+    for i in 0..count {
+        let one = &m.others[i]
+        if str_equal(&one.id,about.DESKTOP) { continue }
+        m.others[m.count] = *one
+        let look = kit.app_look(&one.id)
+        with[m.count] = MenuItem { target:kit.key(Id.With,m.count+1),name:&m.others[m.count].name,picture:kit.row_picture(w,&look) }
+        m.count += 1
+    }
+    if m.count > 0 {
+        rows[n] = menu_item(Id.Other,"Open with",null,icons.Icon.OpenFolder)
+        rows[n].role = MenuRole.Submenu
+        n += 1
+    }
+    rows[n] = menu_item(Id.Close,"Close","Ctrl+W",icons.Icon.Close); n += 1
+    if context { kit.menu(w,0,rows[..n]) } else { layouts.open_menu(w,Id.More,rows[..n]) }
+    if m.count > 0 { kit.submenu(w,Id.Other,1,with[..m.count]) }
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    match a.id {
+        Id.Open,Id.Retry => { slide(m,w,false); ask(w) }
+        Id.Cancel => { kit.close_panel(w) }
+        Id.Confirm => { typed(m,w) }
+        Id.Previous => { step(m,w,-1) }
+        Id.Next => { step(m,w,1) }
+        Id.Smaller => { kit.image_zoom(&m.image,kit.ImageZoom.Out); kit.focus(w,Id.Picture) }
+        Id.Larger => { kit.image_zoom(&m.image,kit.ImageZoom.In); kit.focus(w,Id.Picture) }
+        Id.Zoom => { zoom_menu(w) }
+        Id.Fit => { kit.image_zoom(&m.image,kit.ImageZoom.Fit); kit.focus(w,Id.Picture) }
+        Id.Actual => { kit.image_zoom(&m.image,kit.ImageZoom.Actual); kit.focus(w,Id.Picture) }
+        Id.Information => { information(m,w) }
+        Id.Full => {
+            if !kit.full_screen(w,!kit.is_full_screen(w)) { kit.notice(w,0,"This desktop has no full screen.",null) }
+        }
+        Id.Copy => {
+            if !kit.image_info(&m.image).loading && !kit.copy_image(w,Id.Copy,&m.image) { kit.notice(w,0,"Could not copy this picture.",null) }
+        }
+        Id.Animation => { kit.image_play(&m.image,!kit.image_info(&m.image).playing) }
+        Id.Slide => { slide(m,w,!m.slideshow) }
+        Id.Reveal => { kit.show_in_folder(w,Id.Reveal,seq.current(&m.viewer.list)) }
+        Id.More => { more(m,w,false) }
+        Id.With => {
+            let paths = [seq.current(&m.viewer.list)]
+            if a.row > 0 && a.row <= m.count && !apps.launch(&m.others[a.row-1].id,paths[..]) {
+                kit.notice(w,0,"Could not open the other application.",null)
+            }
+        }
+        Id.Close => { kit.close(w) }
+        _ => {}
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Start => { viewer.init(&m.viewer) }
+        kit.ActionKind.Stop => {
+            kit.unwatch(w,Id.Folder)
+            viewer.close(&m.viewer)
+            kit.close_image(&m.image)
+        }
+        kit.ActionKind.Open => { from_command(m,w,a.text) }
+        kit.ActionKind.Drop => { if !open_files(m,w,a.files) { kit.refuse_drop(w) } }
+        kit.ActionKind.File => {
+            if a.id == Id.Reveal { kit.notice(w,0,"Could not show this file in its folder.",null); return }
+            if a.id != Id.Opening { return }
+            match a.value {
+                kit.FileEnd.Picked => { open_files(m,w,a.files) }
+                kit.FileEnd.Missing => {
+                    layouts.put_text(&m.field,"")
+                    m.wrong = null
+                    kit.open_panel(w,Id.Path,Id.Open,Id.Field)
+                }
+                kit.FileEnd.TooMany => { kit.notice(w,0,"Choose fewer files at once.",null) }
+                _ => {}
+            }
+        }
+        kit.ActionKind.Press => { press(m,w,a) }
+        kit.ActionKind.Submit => { if a.id == Id.Field { typed(m,w) } }
+        kit.ActionKind.Change => { if a.id == Id.Field { m.wrong = null } }
+        kit.ActionKind.Context => { more(m,w,true) }
+        kit.ActionKind.Message => { if a.id == Id.Loaded { finish(m,w) } }
+        kit.ActionKind.Ready => {
+            if a.id == Id.Folder {
+                let c = watch.changes(&m.viewer.changes)
+                if c != watch.Change.None { kit.after(w,Id.Refresh,125) }
+                if c == watch.Change.Gone { kit.unwatch(w,Id.Folder); watch.close_watch(&m.viewer.changes) }
+                kit.still(w)
+            }
+        }
+        kit.ActionKind.Timer => {
+            if a.id == Id.Refresh { discover(m,w) }
+            if a.id == Id.Tick && m.slideshow {
+                if !kit.image_info(&m.image).loading && !kit.panel_open(w,Id.Path) &&
+                    !menus.shown(w) && w.popup.kind == input.PopupKind.None {
+                    if !seq.move(&m.viewer.list,1) { m.viewer.list.index = 0 }
+                    display(m,w)
+                } else { slide(m,w,true) }
+            }
+        }
+        kit.ActionKind.Escape => {
+            slide(m,w,false)
+            if kit.is_full_screen(w) { kit.full_screen(w,false) }
+        }
+        kit.ActionKind.Image => {
+            if a.value == kit.ImageNews.Copied { kit.notice(w,0,"Picture copied",null) }
+            if a.value == kit.ImageNews.NotCopied { kit.notice(w,0,"Could not copy this picture.",null) }
+        }
+        _ => {}
+    }
+}

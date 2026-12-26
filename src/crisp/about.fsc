@@ -1,0 +1,4 @@
+const ID = "org.lopix.Crisp"
+const NAME = "Crisp"
+const VERSION = "0.1.0"
+const DESKTOP = "org.lopix.Crisp.desktop"

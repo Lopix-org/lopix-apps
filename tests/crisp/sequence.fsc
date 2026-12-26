@@ -1,0 +1,54 @@
+// Selection and folder order without a window, using only a private tmpfs.
+import std.mem
+import crisp.sequence as seq
+import explorer.world as world
+import help.check as t
+import shared.names as names
+
+const DIR = "/tmp/home/roll"
+const TEN = "/tmp/home/roll/frame10.jpg"
+const TWO = "/tmp/home/roll/Frame2.JPG"
+const ONE = "/tmp/home/roll/Frame1.png"
+
+fn main() -> i64 {
+    world.safe()
+    world.folder(DIR)
+    world.file(TEN,"")
+    world.file(TWO,"")
+    world.file(ONE,"")
+    world.file("/tmp/home/roll/other.svg","")
+    world.file("/tmp/home/roll/notes.txt","")
+    world.file("/tmp/home/roll/.private.jpg","")
+    world.folder("/tmp/home/roll/folder.jpg")
+    var s: seq.Sequence
+    var next: seq.Sequence
+    defer seq.close(&s)
+    defer seq.close(&next)
+    t.check(seq.before("frame0002.jpg","Frame10.jpg") && seq.before("0.png","00.png"),"leading zeroes do not change a number")
+    let one = [TEN]
+    let picked = [TEN,ONE,TWO]
+    t.check(seq.select(&s,one[..]) && s.browse && str_equal(seq.current(&s),TEN),"a single file opens immediately")
+    var folder: names.Path
+    var leaf: [256]u8
+    t.check(names.split(TEN[..],&folder,&leaf),"split")
+    var stop = false
+    t.check(seq.read_folder(&next,&folder,&leaf,&stop) && seq.accept(&s,&next),"folder")
+    t.check(s.paths.count == 4 && s.index == 2 && str_equal(seq.current(&s),TEN),"natural order and suffix filter")
+    t.check(seq.move(&s,-1) && str_equal(seq.current(&s),TWO),"previous")
+    world.file("/tmp/home/roll/a.gif","")
+    t.check(seq.read_folder(&next,&folder,"Frame2.JPG",&stop),"refresh")
+    t.check(seq.move(&s,1) && seq.accept(&s,&next) && s.index == 3 && str_equal(seq.current(&s),TEN),"keep the current name across sorting")
+    t.check(seq.move(&s,1) && !seq.move(&s,1) && s.index == 4,"last stays last")
+    let spaced = ["/tmp/home/roll///frame10.jpg"]
+    t.check(seq.select(&s,spaced[..]) && seq.read_folder(&next,&folder,&leaf,&stop) && seq.accept(&s,&next) &&
+        str_equal(seq.current(&s),TEN),"extra separators in a command line path")
+    t.check(seq.read_folder(&next,&folder,&leaf,&stop),"result in flight")
+    t.check(seq.select(&s,picked[..]) && !s.browse && !seq.accept(&s,&next),"a late folder cannot replace a selection")
+    t.check(!seq.move(&s,-1) && seq.move(&s,1) && str_equal(seq.current(&s),ONE),"preserve explicit order")
+    t.check(!seq.select(&s,one[..0]) && str_equal(seq.current(&s),ONE),"cancel keeps selection")
+    seq.close(&next)
+    stop = true
+    t.check(!seq.read_folder(&next,&folder,&leaf,&stop),"cancelled scan")
+    t.check(seq.candidate("a.WEBP"[..]) && !seq.candidate("a.jpg.bak"[..]),"only known picture suffixes")
+    return t.result()
+}

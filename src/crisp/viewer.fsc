@@ -1,0 +1,62 @@
+// Folder discovery is independent of decoding. Only the window changes the
+// live sequence. One worker at a time owns the next one and its watch.
+import std.mem
+import std.sync
+import crisp.sequence as seq
+import shared.names as names
+import shared.watch as watch
+
+struct Scan {
+    folder: names.Path, leaf: [256]u8, result: seq.Sequence, changes: watch.Watch,
+    stop: bool, ok: bool, tell: fn(*void), data: *void,
+}
+struct Viewer {
+    list: seq.Sequence, scan: Scan, thread: Thread, again: bool,
+    changes: watch.Watch,
+}
+
+fn init(v: *Viewer) { v.changes = watch.new_watch() }
+fn cancel(v: *Viewer) {
+    if thread_valid(v.thread) { @atomic_store(&v.scan.stop,true,relaxed) }
+    v.again = false
+}
+fn close(v: *Viewer) {
+    cancel(v)
+    if thread_valid(v.thread) {
+        let _ = thread_join(&v.thread)
+        watch.close_watch(&v.scan.changes)
+        seq.close(&v.scan.result)
+    }
+    watch.close_watch(&v.changes)
+    seq.close(&v.list)
+}
+fn work(s: *Scan) {
+    // Watch first, so a change during enumeration will cause another pass.
+    watch.watch_folder(&s.changes,&s.folder.text)
+    s.ok = seq.read_folder(&s.result,&s.folder,&s.leaf,&s.stop)
+    s.tell(s.data)
+}
+fn start(v: *Viewer, tell: fn(*void), data: *void) -> bool {
+    if !v.list.browse { return true }
+    if thread_valid(v.thread) { v.again = true; return true }
+    let file = seq.current(&v.list)
+    v.scan = Scan { changes:watch.new_watch(),tell:tell,data:data }
+    if file == null || !names.split(file[..str_len(file)],&v.scan.folder,&v.scan.leaf) { return false }
+    v.thread = thread_spawn(work,&v.scan)
+    return thread_valid(v.thread)
+}
+// Called once after the worker signalled. The caller puts the new watch
+// into its event loop and schedules any scan requested in the meantime.
+fn finish(v: *Viewer) -> bool {
+    if !thread_valid(v.thread) || !thread_join(&v.thread) { return false }
+    let s = &v.scan
+    let used = !s.stop && s.ok && seq.accept(&v.list,&s.result)
+    if used {
+        watch.close_watch(&v.changes)
+        v.changes = s.changes
+        s.changes = watch.new_watch()
+    }
+    watch.close_watch(&s.changes)
+    seq.close(&s.result)
+    return used
+}
