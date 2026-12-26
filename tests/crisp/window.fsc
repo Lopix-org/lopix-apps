@@ -232,6 +232,64 @@ fn videos() {
     trial.key(w,0xff56,0)
     t.check(!v.active && opened(files.LAKE) && kit.image_info(&m.image).there,"leaving during video startup")
 }
+fn moved() -> bool {
+    let end = kit.now()+5000
+    while thread_valid(m.worker) && kit.now() < end {
+        rounds.messages(&app)
+        if thread_valid(m.worker) { os_sleep_ms(2) }
+    }
+    return !thread_valid(m.worker) && trial.settle(w)
+}
+fn trash_and_undo() {
+    let first = "/tmp/home/moves/First.svg"
+    let next = "/tmp/home/moves/Next.gif"
+    let clip = "/tmp/home/moves/Clip.mp4"
+    world.folder("/tmp/home/moves")
+    world.bytes(first,files.DRAWING)
+    world.bytes(next,files.GIF[..])
+    let order = [first,next]
+    t.check(trial.drop(w,0,0,order[..],""[..],kit.DropKind.Copy) && opened(first),"select two private files")
+    trial.key(w,0xffff,COMMAND_SHIFT)
+    t.check(!thread_valid(m.worker) && world.there(first),"no permanent delete shortcut")
+    trial.key(w,0xffff,0)
+    t.check(moved() && !world.there(first) && m.undo.valid && opened(next) && !m.viewer.list.browse,"Delete opens the next selection")
+    t.check(trial.undo(w) && moved() && world.there(first) && opened(first) &&
+        !m.undo.valid && m.viewer.list.paths.count == 2,"Undo from the notice restores the original position")
+    trial.key(w,0xff56,0)
+    t.check(opened(next),"back to the last picture")
+    trial.key(w,0xffff,0)
+    t.check(moved() && !world.there(next) && opened(first),"Delete last goes to previous")
+    picture("crisp-trash")
+    trial.key(w,0xffff,0)
+    t.check(moved() && m.viewer.list.paths.count == 0 && !world.there(first) && !kit.image_info(&m.image).there &&
+        trial.spot(w,window.Id.Undo,1).w > 0,"empty viewer still offers Undo")
+    picture("crisp-trash-empty")
+    trial.key(w,'z',COMMAND_CTRL)
+    t.check(moved() && world.there(first) && opened(first) && !world.there(next),"one-level Undo after the last picture")
+    world.file(first,"updated")
+    trial.key(w,0xffff,0)
+    t.check(moved() && world.has(first,"updated") && !m.undo.valid && opened(first),"an edited original is not moved")
+    world.bytes(first,files.DRAWING)
+    if !fs_exists(files.SILENT) { return }
+    let movie = t.whole_file(files.SILENT)
+    if movie.ptr == null { t.check(false,"read local movie"); return }
+    world.bytes(clip,movie)
+    heap_free(movie.ptr)
+    let only = [clip]
+    t.check(trial.drop(w,0,0,only[..],""[..],kit.DropKind.Copy) && frame() && trial.ring(w,window.Id.Refresh),
+        "open private movie and discover folder")
+    scanned()
+    trial.key(w,0xffff,0)
+    t.check(moved() && !m.video.active && !world.there(clip) && opened(first) && trial.ring(w,window.Id.Refresh),
+        "movie to picture on Delete")
+    scanned()
+    t.check(m.viewer.list.paths.count == 1,"refresh does not bring back the removed movie")
+    trial.key(w,'z',COMMAND_CTRL)
+    t.check(moved() && world.there(clip) && frame() && colors() && trial.ring(w,window.Id.Refresh),
+        "restore and play the movie")
+    scanned()
+    t.check(m.viewer.list.paths.count == 2 && m.viewer.list.index == 0,"folder order after Undo")
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     player.helper()
     kit.picture_helper()
@@ -252,5 +310,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     files_and_controls()
     drop_and_recover()
     videos()
+    trash_and_undo()
     return t.result()
 }

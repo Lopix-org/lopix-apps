@@ -161,3 +161,36 @@ fn accept(s: *Sequence, result: *Sequence) -> bool {
     }
     return false
 }
+
+// Forget every occurrence of the same path. Prefer its successor, or the
+// preceding file when the last item went to Trash.
+fn remove_current(s: *Sequence) {
+    let path = current(s)
+    if path == null { return }
+    var at = 0
+    var index = 0
+    for i in 0..s.paths.count {
+        if i == s.index { index = at }
+        if !str_equal(s.paths.at[i],path) {
+            s.paths.at[at] = s.paths.at[i]
+            at += 1
+        }
+    }
+    s.paths.count = at
+    if index >= at && index > 0 { index -= 1 }
+    s.index = index
+}
+// A folder refresh may already have brought the name back.
+fn reinsert(s: *Sequence, path: *const u8, index: i64) -> bool {
+    for i in 0..s.paths.count {
+        if str_equal(s.paths.at[i],path) { s.index = i; return true }
+    }
+    var at = index
+    if at > s.paths.count { at = s.paths.count }
+    if at < 0 || !bag_add(&s.paths,path[..str_len(path)]) { return false }
+    let one = s.paths.at[s.paths.count-1]
+    for i in at+1..s.paths.count rev { s.paths.at[i] = s.paths.at[i-1] }
+    s.paths.at[at] = one
+    s.index = at
+    return true
+}

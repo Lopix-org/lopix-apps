@@ -1,0 +1,125 @@
+// One reversible move per window. Explorer owns the Trash layout. Crisp
+// remembers the original independently of the note, so editing a note can
+// never redirect Undo. Only ordinary files reached without links qualify.
+import std.mem
+import explorer.trash as trash
+import shared.disk as disk
+import shared.names as names
+
+struct Original { path: names.Path, parent: disk.Info, file: disk.Info, valid: bool }
+struct Receipt {
+    original: Original, index: i64, note: names.Path, moved: disk.Info, metadata: disk.Info, valid: bool,
+}
+enum Result { Ok, Changed, Occupied, Unavailable, CheckTrash, CheckFolder }
+struct Job { receipt: Receipt, undo: bool, result: Result, tell: fn(*void), data: *void }
+
+fn ordinary(i: *const disk.Info) -> bool { return i.kind == disk.Kind.File && !i.mounted && i.links == 1 }
+fn same(a: *const disk.Info, b: *const disk.Info) -> bool {
+    // A rename advances ctime. A read can advance atime.
+    return disk.same_file(a,b) && a.mount == b.mount && ordinary(b) && a.mode == b.mode &&
+        a.uid == b.uid && a.gid == b.gid && a.size == b.size && a.changed == b.changed
+}
+fn unchanged(a: *const disk.Info, b: *const disk.Info) -> bool { return same(a,b) && a.touched == b.touched }
+fn parent(path: *const names.Path, name: *u8) -> i64 {
+    var folder: names.Path
+    if path.cut || !names.split(path.text[..path.len],&folder,name) { return -1 }
+    // openat2 with RESOLVE_NO_SYMLINKS. Do not relax this if unsupported.
+    let how: [3]u64 = [0x90000,0,0x06]
+    return @syscall(437,disk.HERE,&folder.text,&how,24)
+}
+fn capture(path: *const u8, o: *Original) {
+    o.valid = false
+    names.path_set(&o.path,path[..str_len(path)])
+    var name: [256]u8
+    let dir = parent(&o.path,&name)
+    if dir < 0 { return }
+    defer disk.shut(dir)
+    o.valid = disk.look_at(dir,&o.parent) == 0 && disk.look(dir,&name,false,&o.file) == 0 && ordinary(&o.file)
+}
+fn original_dir(o: *const Original, name: *u8) -> i64 {
+    if !o.valid { return -1 }
+    let dir = parent(&o.path,name)
+    if dir < 0 { return -1 }
+    var info: disk.Info
+    if disk.look_at(dir,&info) == 0 && disk.same_file(&o.parent,&info) && o.parent.mount == info.mount { return dir }
+    disk.shut(dir)
+    return -1
+}
+fn metadata(c: *const trash.Can, path: *const names.Path, out: *disk.Info) -> bool {
+    var folder: names.Path
+    var leaf: [256]u8
+    return names.split(path.text[..path.len],&folder,&leaf) && disk.look(c.info,&leaf,false,out) == 0 && ordinary(out)
+}
+fn recorded(c: *const trash.Can, file: *const u8, folder: *const names.Path, name: *const u8) -> bool {
+    var n: trash.Note
+    trash.read_note(c,file,&n)
+    if !n.known { return false }
+    var origin = *folder
+    names.path_down(&origin,name[..str_len(name)])
+    var path = n.path
+    if c.top.len != 0 {
+        path = c.top
+        names.path_down(&path,n.path.text[..n.path.len])
+    }
+    return !path.cut && !origin.cut && str_equal(&path.text,&origin.text)
+}
+fn move(r: *Receipt) -> Result {
+    r.valid = false
+    var name: [256]u8
+    let dir = original_dir(&r.original,&name)
+    if dir < 0 { return Result.Changed }
+    defer disk.shut(dir)
+    var folder: names.Path
+    var info: disk.Info
+    if !trash.real_path(dir,&folder) || disk.look(dir,&name,false,&info) != 0 ||
+        !unchanged(&r.original.file,&info) { return Result.Changed }
+    if trash.put_away(dir,folder.text[..folder.len],&name,&r.note) != 0 { return Result.Unavailable }
+
+    var c: trash.Can
+    var file: [256]u8
+    if r.note.cut || trash.can_of(r.note.text[..r.note.len],&c,&file) != 0 { return Result.CheckTrash }
+    defer trash.close_can(&c)
+    if !metadata(&c,&r.note,&r.metadata) || !recorded(&c,&file,&folder,&name) ||
+        disk.look(c.files,&file,false,&r.moved) != 0 { return Result.CheckTrash }
+    if !same(&r.original.file,&r.moved) {
+        // A name changed during the move. Put it back only if both ends
+        // are still safe. Never replace a new occupant.
+        if ordinary(&r.moved) && disk.look(c.files,&file,false,&info) == 0 && unchanged(&r.moved,&info) &&
+            @syscall(316,c.files,&file,dir,&name,1) == 0 {
+            if metadata(&c,&r.note,&info) && unchanged(&r.metadata,&info) { trash.forget_note(&c,&file) }
+            return Result.Changed
+        }
+        return Result.CheckTrash
+    }
+    r.valid = true
+    return Result.Ok
+}
+fn restore(r: *const Receipt) -> Result {
+    if !r.valid { return Result.Changed }
+    var name: [256]u8
+    let dir = original_dir(&r.original,&name)
+    if dir < 0 { return Result.Changed }
+    defer disk.shut(dir)
+    var c: trash.Can
+    var file: [256]u8
+    if trash.can_of(r.note.text[..r.note.len],&c,&file) != 0 { return Result.Changed }
+    defer trash.close_can(&c)
+    var folder: names.Path
+    var info: disk.Info
+    if !trash.real_path(dir,&folder) || !metadata(&c,&r.note,&info) || !unchanged(&r.metadata,&info) ||
+        !recorded(&c,&file,&folder,&name) || disk.look(c.files,&file,false,&info) != 0 ||
+        !unchanged(&r.moved,&info) { return Result.Changed }
+    // Atomic RENAME_NOREPLACE, with no fallback that might replace a file.
+    let code = @syscall(316,c.files,&file,dir,&name,1)
+    if code == -disk.THERE { return Result.Occupied }
+    if code != 0 { return Result.Unavailable }
+    if disk.look(dir,&name,false,&info) != 0 || !same(&r.moved,&info) ||
+        !metadata(&c,&r.note,&info) || !unchanged(&r.metadata,&info) { return Result.CheckFolder }
+    trash.forget_note(&c,&file)
+    return Result.Ok
+}
+fn work(j: *Job) {
+    if j.undo { j.result = restore(&j.receipt) }
+    else { j.result = move(&j.receipt) }
+    j.tell(j.data)
+}

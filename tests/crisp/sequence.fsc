@@ -1,10 +1,12 @@
 // Selection and folder order without a window, using only a private tmpfs.
 import std.mem
+import crisp.recycle as recycle
 import crisp.rotate as rotate
 import crisp.sequence as seq
 import explorer.world as world
 import help.check as t
 import lopix.pictures.decoder as decoder
+import shared.disk as disk
 import shared.names as names
 
 const DIR = "/tmp/home/roll"
@@ -29,8 +31,61 @@ fn rotation() {
     p.bytes -= 1
     t.check(!rotate.possible(&p),"only complete rows")
 }
+fn trash_cases() {
+    let item = "/tmp/home/album/Photo 1.jpg"
+    let saved = "/tmp/home/album/kept.jpg"
+    let link = "/tmp/home/alias.jpg"
+    let moved = "/tmp/home/.local/share/Trash/files/Photo 1.jpg"
+    var r: recycle.Receipt
+    world.folder("/tmp/home/album")
+    world.file(item,"original")
+    t.check(world.symlink(item,link) == 0,"make link")
+    recycle.capture(link,&r.original)
+    t.check(!r.original.valid && recycle.move(&r) == recycle.Result.Changed && world.has(item,"original"),"ignore links")
+    t.check(world.symlink("/tmp/home/album","/tmp/home/view") == 0,"make folder link")
+    recycle.capture("/tmp/home/view/Photo 1.jpg",&r.original)
+    t.check(!r.original.valid && recycle.move(&r) == recycle.Result.Changed,"ignore linked folders")
+    recycle.capture(item,&r.original)
+    world.file(item,"changed")
+    t.check(recycle.move(&r) == recycle.Result.Changed && world.has(item,"changed"),"protect edits made after opening")
+    recycle.capture(item,&r.original)
+    t.check(disk.rename_new(disk.HERE,item,disk.HERE,saved,false) == 0,"move original")
+    world.file(item,"changed")
+    t.check(recycle.move(&r) == recycle.Result.Changed && world.has(item,"changed"),"protect replacements")
+    recycle.capture(item,&r.original)
+    t.check(recycle.move(&r) == recycle.Result.Ok && r.valid && !world.there(item) &&
+        world.there(&r.note.text) && world.has(moved,"changed"),"move into Explorer Trash with a note")
+    world.file(item,"occupied")
+    t.check(recycle.restore(&r) == recycle.Result.Occupied && world.has(item,"occupied") &&
+        world.has(moved,"changed") && world.there(&r.note.text),"never replace on restore")
+    t.check(disk.rename_new(disk.HERE,item,disk.HERE,"/tmp/home/album/other.jpg",false) == 0,"move other away")
+    t.check(recycle.restore(&r) == recycle.Result.Ok && world.has(item,"changed") && !world.there(&r.note.text) &&
+        !world.there(moved),"retry restore with a free destination")
+    recycle.capture(item,&r.original)
+    t.check(recycle.move(&r) == recycle.Result.Ok,"move before editing trashed file")
+    world.file(moved,"edited in Trash")
+    t.check(recycle.restore(&r) == recycle.Result.Changed && !world.there(item) && world.has(moved,"edited in Trash"),
+        "protect edits in Trash")
+    recycle.capture(saved,&r.original)
+    t.check(recycle.move(&r) == recycle.Result.Ok,"move before altering note")
+    world.file(&r.note.text,"[Trash Info]\nPath=/tmp/home/redirect.jpg\n")
+    t.check(recycle.restore(&r) == recycle.Result.Changed && !world.there(saved) && !world.there("/tmp/home/redirect.jpg"),
+        "an edited note cannot redirect Undo")
+    world.file(item,"in old folder")
+    recycle.capture(item,&r.original)
+    t.check(recycle.move(&r) == recycle.Result.Ok,"duplicate file name in Trash")
+    t.check(disk.rename_new(disk.HERE,"/tmp/home/album",disk.HERE,"/tmp/home/old",true) == 0,"rename album")
+    world.folder("/tmp/home/album")
+    t.check(recycle.restore(&r) == recycle.Result.Changed && !world.there(item) && world.there(&r.note.text),
+        "a replacement folder cannot receive the restored file")
+    world.file(item,"linked file")
+    t.check(world.link(item,saved) == 0,"make hard link")
+    recycle.capture(item,&r.original)
+    t.check(!r.original.valid && recycle.move(&r) == recycle.Result.Changed && world.has(saved,"linked file"),"ignore hard links")
+}
 fn main() -> i64 {
     world.safe()
+    trash_cases()
     rotation()
     world.folder(DIR)
     world.file(TEN,"")
@@ -66,6 +121,10 @@ fn main() -> i64 {
     t.check(seq.select(&s,picked[..]) && !s.browse && !seq.accept(&s,&next),"a late folder cannot replace a selection")
     t.check(!seq.move(&s,-1) && seq.move(&s,1) && str_equal(seq.current(&s),ONE),"preserve explicit order")
     t.check(!seq.select(&s,one[..0]) && str_equal(seq.current(&s),ONE),"cancel keeps selection")
+    seq.remove_current(&s)
+    t.check(s.paths.count == 2 && str_equal(seq.current(&s),TWO),"next after a move")
+    t.check(seq.reinsert(&s,ONE,1) && s.index == 1 && str_equal(seq.current(&s),ONE) &&
+        str_equal(s.paths.at[2],TWO),"Undo keeps the original order")
     seq.close(&next)
     stop = true
     t.check(!seq.read_folder(&next,&folder,&leaf,&stop),"cancelled scan")

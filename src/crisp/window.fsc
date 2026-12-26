@@ -2,8 +2,10 @@
 // until the window closes. The kit owns the decoder and all its pixels.
 import std.math
 import std.mem
+import std.sync
 import crisp.about as about
 import crisp.controls as controls
+import crisp.recycle as recycle
 import crisp.rotate as rotate
 import crisp.sequence as seq
 import crisp.viewer as viewer
@@ -37,11 +39,13 @@ enum Id {
     Picture = 1, Open, Previous, Next, Position, Smaller, Zoom, Larger, Information, Full, More,
     Status, Empty, Copy, Reveal, Animation, Actual, Fit, Close, Retry, Opening, Details,
     Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick, Right, Left,
+    Trash, Undo, Recycled,
 }
 struct Model {
     viewer: viewer.Viewer, image: images.ImageState, video: controls.Video,
     name: [1024]u8, title: [1100]u8, size: [64]u8, field: fields.FieldState, wrong: *const u8,
     others: [12]apps.App, count: i64, slideshow: bool, original: Format,
+    source: recycle.Original, undo: recycle.Receipt, job: recycle.Job, worker: Thread,
 }
 const LOGO = @embed_bytes("../../data/org.lopix.Crisp.svg")
 fn program() -> kit.Program {
@@ -56,6 +60,7 @@ fn loaded(data: *void) {
     let _ = kit.post_to(data as *kit.Window,&msg)
 }
 fn discover(m: *Model, w: *kit.Window) {
+    if thread_valid(m.worker) || seq.current(&m.viewer.list) == null { return }
     if !viewer.start(&m.viewer,loaded,w as *void) { kit.notice(w,0,"Could not list the other files.",null) }
 }
 fn finish(m: *Model, w: *kit.Window) {
@@ -80,7 +85,14 @@ fn stage_event(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
 }
 fn display(m: *Model, w: *kit.Window) {
     let path = seq.current(&m.viewer.list)
-    if path == null { return }
+    if path == null {
+        controls.close(&m.video,w)
+        kit.close_image(&m.image)
+        m.source.valid = false
+        kit.title(w,about.NAME)
+        kit.focus(w,Id.Open)
+        return
+    }
     words.last_name(path,m.name[..])
     var title = txt.Text { at:&m.title,room:1100 }
     txt.add(&title,&m.name); txt.add(&title," — Crisp")
@@ -88,6 +100,7 @@ fn display(m: *Model, w: *kit.Window) {
     kit.close_notice(w)
     m.original = Format.Unknown
     controls.close(&m.video,w)
+    recycle.capture(path,&m.source)
     if seq.video(path[..str_len(path)]) {
         slide(m,w,false)
         kit.close_image(&m.image)
@@ -98,22 +111,31 @@ fn display(m: *Model, w: *kit.Window) {
     }
     m.size[0] = 0
     var info: disk.Info
+    if m.source.valid && !m.video.active {
+        m.source.valid = m.image.source > 0 && disk.look_at(m.image.source-1,&info) == 0 && recycle.unchanged(&m.source.file,&info)
+    }
     if disk.look(disk.HERE,path,true,&info) == 0 && info.kind == disk.Kind.File {
+        m.source.valid = m.source.valid && recycle.unchanged(&m.source.file,&info)
         var label = txt.Text { at:&m.size,room:64 }
         words.size(&label,info.size)
-    }
+    } else { m.source.valid = false }
     if m.slideshow { slide(m,w,true) }
 }
 fn step(m: *Model, w: *kit.Window, delta: i64) {
     if seq.move(&m.viewer.list,delta) { display(m,w) }
 }
-fn open_files(m: *Model, w: *kit.Window, paths: []const *const u8) -> bool {
-    if !seq.select(&m.viewer.list,paths) { kit.notice(w,0,"Could not open this selection.",null); return false }
+fn stop_browsing(m: *Model, w: *kit.Window) {
     slide(m,w,false)
     kit.cancel(w,Id.Refresh)
     kit.unwatch(w,Id.Folder)
     watch.close_watch(&m.viewer.changes)
     viewer.cancel(&m.viewer)
+}
+fn open_files(m: *Model, w: *kit.Window, paths: []const *const u8) -> bool {
+    if thread_valid(m.worker) { return false }
+    if !seq.select(&m.viewer.list,paths) { kit.notice(w,0,"Could not open this selection.",null); return false }
+    m.undo.valid = false
+    stop_browsing(m,w)
     display(m,w)
     // The kit delivers all command line paths before this first timer.
     if m.viewer.list.browse { kit.after(w,Id.Refresh,0) }
@@ -129,6 +151,60 @@ fn from_command(m: *Model, w: *kit.Window, path: []const u8) {
     list.browse = false
     kit.cancel(w,Id.Refresh)
     if !bag_add(&list.paths,path) { kit.notice(w,0,"Not enough memory for all these files.",null) }
+}
+
+// ---- Trash and Undo ----
+
+fn can_trash(m: *const Model) -> bool {
+    if !m.source.valid || thread_valid(m.worker) { return false }
+    if m.video.active { return controls.ready(&m.video) }
+    let i = kit.image_info(&m.image)
+    return i.there && !i.loading
+}
+fn recycled(data: *void) {
+    let msg = kit.Message { id:Id.Recycled }
+    let _ = kit.post_to(data as *kit.Window,&msg)
+}
+fn change_file(m: *Model, w: *kit.Window, undo: bool) {
+    if thread_valid(m.worker) || (undo && !m.undo.valid) || (!undo && !can_trash(m)) { return }
+    let job = &m.job
+    job.tell = recycled
+    job.data = w as *void
+    job.undo = undo
+    if undo { job.receipt = m.undo }
+    else { job.receipt.original = m.source; job.receipt.index = m.viewer.list.index }
+    m.worker = thread_spawn(recycle.work,job)
+    if !thread_valid(m.worker) { kit.notice(w,0,"Could not start the file operation.",null); return }
+    stop_browsing(m,w)
+    kit.close_notice(w)
+}
+fn changed(m: *Model, w: *kit.Window) {
+    if !thread_valid(m.worker) || !thread_join(&m.worker) { return }
+    let j = &m.job
+    let s = &m.viewer.list
+    match j.result {
+        recycle.Result.Ok => {
+            if j.undo {
+                m.undo.valid = false
+                if seq.reinsert(s,&j.receipt.original.path.text,j.receipt.index) { display(m,w) }
+                else { kit.notice(w,0,"File restored. Open it again to view it.",null) }
+            } else {
+                m.undo = j.receipt
+                seq.remove_current(s)
+                display(m,w)
+                kit.notice(w,Id.Undo,"Moved to Trash","Undo")
+            }
+        }
+        recycle.Result.Changed => { kit.notice(w,0,"The file or folder changed. Check it in Explorer.",null) }
+        recycle.Result.Occupied => { kit.notice(w,0,"A file with this name already exists. The original is still in Trash.",null) }
+        recycle.Result.CheckTrash => { kit.notice(w,0,"Could not verify the move. Check Trash in Explorer.",null) }
+        recycle.Result.CheckFolder => { m.undo.valid = false; kit.notice(w,0,"Could not verify the restored file. Check its folder.",null) }
+        recycle.Result.Unavailable => {
+            if j.undo { kit.notice(w,0,"Could not restore this file from Trash.",null) }
+            else { kit.notice(w,0,"Could not move this file to Trash.",null) }
+        }
+    }
+    if s.browse && s.paths.count > 0 { kit.after(w,Id.Refresh,0) }
 }
 
 // ---- Contents ----
@@ -219,7 +295,7 @@ fn toolbar(m: *Model, w: *kit.Window, room: *Box, info: images.ImageInfo) {
 fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
     brand.paint(c,a,LOGO)
 }
-fn empty(w: *kit.Window) {
+fn empty(w: *kit.Window, undo: bool) {
     let g = kit.gap(w)
     let h = kit.line(w)
     let title = "Open a picture or video"
@@ -239,8 +315,10 @@ fn empty(w: *kit.Window) {
     layouts.mark(w,msg,layouts.Mark { name:note,style:TypeRole.Body,ink:layouts.Ink.Sub,center:true,tone:layouts.Tone.Deep })
     layouts.speak(w,Id.Empty,2,at.NativeRole.Label,note,msg)
     kit.cut_top(w,&r,2*g)
-    let buttons = [layouts.Button { id:Id.Open,name:"Open…",primary:true }]
-    layouts.button_rows(w,r,buttons[..],layouts.Shape { high:h,gap:g },true,true)
+    let buttons = [layouts.Button { id:Id.Open,name:"Open…",primary:true },layouts.Button { id:Id.Undo,name:"Undo move" }]
+    var n = 1
+    if undo { n = 2 }
+    layouts.button_rows(w,r,buttons[..n],layouts.Shape { high:h,gap:g },true,true)
 }
 fn allow_copy(data: *void, w: *kit.Window, d: *const kit.DropAt) -> kit.DropKind { return kit.DropKind.Copy }
 fn why(reason: Why) -> *const u8 {
@@ -255,10 +333,12 @@ fn view(data: *void, w: *kit.Window) {
     let asking = kit.panel_open(w,Id.Path)
     if !asking { kit.shortcut(w,Id.Open,'o',COMMAND_CTRL) }
     kit.shortcut(w,Id.Close,'w',COMMAND_CTRL)
-    if m.viewer.list.paths.count == 0 { empty(w); path_panel(m,w); return }
+    if !asking && m.undo.valid { kit.shortcut(w,Id.Undo,'z',COMMAND_CTRL) }
+    if m.viewer.list.paths.count == 0 { empty(w,m.undo.valid); path_panel(m,w); return }
     let info = picture_info(m)
     let full = kit.is_full_screen(w)
     if !asking {
+        if can_trash(m) { kit.shortcut(w,Id.Trash,0xffff,0) }
         if m.video.active && controls.error(&m.video) == null { controls.shortcut(&m.video,w) }
         else {
             kit.shortcut(w,Id.Previous,0xff51,0)
@@ -390,7 +470,7 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
     let path = seq.current(&m.viewer.list)
     if path == null { return }
     let info = kit.image_info(&m.image)
-    var rows: [16]MenuItem
+    var rows: [20]MenuItem
     var n = 0
     if context {
         rows[n] = menu_item(Id.Open,"Open…","Ctrl+O",icons.Icon.OpenFolder); n += 1
@@ -449,13 +529,17 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
         rows[n].role = MenuRole.Submenu
         n += 1
     }
+    if can_trash(m) { rows[n] = menu_item(Id.Trash,"Move to Trash","Delete",icons.Icon.Trash); n += 1 }
+    if m.undo.valid { rows[n] = menu_item(Id.Undo,"Undo move to Trash","Ctrl+Z",icons.Icon.Undo); n += 1 }
     rows[n] = menu_item(Id.Close,"Close","Ctrl+W",icons.Icon.Close); n += 1
     if context { kit.menu(w,0,rows[..n]) } else { layouts.open_menu(w,Id.More,rows[..n]) }
     if m.count > 0 { kit.submenu(w,Id.Other,1,with[..m.count]) }
 }
 fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if thread_valid(m.worker) && a.id != Id.Close { return }
     if controls.press(&m.video,w,a.id) { return }
     match a.id {
+        Id.Trash,Id.Undo => { change_file(m,w,a.id == Id.Undo) }
         Id.Open,Id.Retry => { slide(m,w,false); ask(w) }
         Id.Cancel => { kit.close_panel(w) }
         Id.Confirm => { typed(m,w) }
@@ -493,6 +577,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     match a.kind {
         kit.ActionKind.Start => { viewer.init(&m.viewer) }
         kit.ActionKind.Stop => {
+            if thread_valid(m.worker) { let _ = thread_join(&m.worker) }
             kit.unwatch(w,Id.Folder)
             viewer.close(&m.viewer)
             controls.close(&m.video,w)
@@ -521,8 +606,13 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             else { m.wrong = null }
         }
         kit.ActionKind.Context => { more(m,w,true) }
-        kit.ActionKind.Message => { if a.id == Id.Loaded { finish(m,w) } }
+        kit.ActionKind.Undo => { if a.id == Id.Undo { change_file(m,w,true) } }
+        kit.ActionKind.Message => {
+            if a.id == Id.Loaded { finish(m,w) }
+            if a.id == Id.Recycled { changed(m,w) }
+        }
         kit.ActionKind.Ready => {
+            if a.id == controls.Id.Poll { controls.poll(&m.video,w,true) }
             if a.id == Id.Folder {
                 let c = watch.changes(&m.viewer.changes)
                 if c != watch.Change.None { kit.after(w,Id.Refresh,125) }
