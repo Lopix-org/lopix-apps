@@ -37,6 +37,7 @@ var mounted: bool
 var busy: bool
 var refused: bool
 var poke: bool
+var line: *void
 var writes: i64
 var ending: bool
 var ready: i64
@@ -130,6 +131,12 @@ fn objects(m: *void) {
     }
     sd_bus_message_close_container(m)
 }
+// UDisks2 tells of a change before it answers who asked for it.
+fn changed() {
+    var m: *void
+    var cookie: u64
+    if sd_bus_message_new_signal(line,&m,"/org/freedesktop/UDisks2","org.freedesktop.DBus.ObjectManager","InterfacesAdded") >= 0 { sd_bus_send(line,m,&cookie); sd_bus_message_unref(m) }
+}
 fn asked(m: *void, data: *void, e: *void) -> i32 {
     let what = sd_bus_message_get_member(m)
     let path = sd_bus_message_get_path(m)
@@ -145,13 +152,15 @@ fn asked(m: *void, data: *void, e: *void) -> i32 {
     if str_equal(what,"Mount") {
         t.check(str_equal(path,STICK),"the right part is mounted")
         @atomic_store(&mounted,true,seq_cst)
+        changed()
         sd_bus_message_append_basic(out,'s',HERE as *const void)
     }
-    if str_equal(what,"Unmount") { os_sleep_ms(@atomic_load(&writes,seq_cst)); t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst) }
+    if str_equal(what,"Unmount") { os_sleep_ms(@atomic_load(&writes,seq_cst)); t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst); changed() }
     if str_equal(what,"PowerOff") {
         t.check(str_equal(path,WHOLE) && !@atomic_load(&mounted,seq_cst),"power goes off last")
         @atomic_store(&off,1,seq_cst)
         @atomic_store(&there,false,seq_cst)
+        changed()
     }
     var cookie: u64
     sd_bus_send(null,out,&cookie)
@@ -162,14 +171,13 @@ fn serve(data: *i64) {
     var bus: *void
     var slot: *void
     if sd_bus_open_system(&bus) < 0 || sd_bus_add_filter(bus,&slot,asked,null) < 0 || sd_bus_request_name(bus,"org.freedesktop.UDisks2",0) < 0 { @atomic_store(&ready,2,seq_cst); return }
+    line = bus
     @atomic_store(&ready,1,seq_cst)
     while !@atomic_load(&ending,seq_cst) {
         while sd_bus_process(bus,null) > 0 {}
         if @atomic_load(&poke,seq_cst) {
             @atomic_store(&poke,false,seq_cst)
-            var m: *void
-            var cookie: u64
-            if sd_bus_message_new_signal(bus,&m,"/org/freedesktop/UDisks2","org.freedesktop.DBus.ObjectManager","InterfacesAdded") >= 0 { sd_bus_send(bus,m,&cookie); sd_bus_message_unref(m) }
+            changed()
         }
         sd_bus_flush(bus)
         os_sleep_ms(3)
@@ -192,6 +200,9 @@ fn result(r: *drives.Result) {
     for i in 0..1000 { if drives.take_result(w,r) { return }; os_sleep_ms(5) }
     t.check(false,"an answer")
 }
+// The thread waits 80 ms for more after it was told of a change.
+fn settled() -> i64 { os_sleep_ms(200); return @atomic_load(&drives.inventories,seq_cst) }
+fn looks_since(before: i64, count: i64, name: *const u8) { t.check(settled()-before == count,name) }
 fn stick() {
     var r: drives.Result
     until(1,false,"only the system at first")
@@ -210,14 +221,13 @@ fn stick() {
     t.check(r.end == drives.End.Refused && r.wish == drives.Wish.Mount,"not allowed")
     for c in r.words[..str_len(&r.words)] { t.check(c >= 32,"the reason cannot do harm") }
     @atomic_store(&refused,false,seq_cst)
-    let asked_before = @atomic_load(&drives.inventories,seq_cst)
+    let asked_before = settled()
     t.check(drives.wish(w,drives.Wish.Mount,&list[1]),"asks again")
     result(&r)
     t.check(r.end == drives.End.Done && str_equal(&r.path,HERE),"where it is")
     until(2,true,"it is open")
     t.check(list[1].key == first && str_equal(&list[1].path,HERE) && list[1].size > 0,"the same drive as before")
-    // One look for each wish, and one more when the drive tells of a change.
-    t.check(@atomic_load(&drives.inventories,seq_cst)-asked_before <= 2,"not looked at again and again")
+    looks_since(asked_before,1,"one look after it was opened")
     // Somebody stands in it.
     let args = ["/usr/bin/sleep","60"]
     let how = ProcOpts { cwd:HERE }
@@ -234,10 +244,12 @@ fn stick() {
     proc_kill(p)
     let _ = proc_wait(p,&gone)
     @atomic_store(&busy,false,seq_cst)
+    let eject_before = settled()
     t.check(drives.wish(w,drives.Wish.Eject,&list[1]),"asks again to let it go")
     result(&r)
     t.check(r.end == drives.End.Done && @atomic_load(&off,seq_cst) == 1,"it may be taken out")
     until(1,false,"it is gone")
+    looks_since(eject_before,2,"one look for its parts and one after it was let go")
     t.check(@atomic_load(&told,seq_cst) >= 5,"the window hears of all this")
 }
 // The window closes while the drive still writes. It does not wait, but the program does.
