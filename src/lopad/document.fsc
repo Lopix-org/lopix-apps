@@ -31,6 +31,8 @@ struct Document {
 // a drive that breaks while the old file is written.
 var before_rename: fn()
 var break_after: i64 = -1
+// Tests: how many files were read.
+var reads: i64
 
 fn has_file(d: *const Document) -> bool { return d.path[0] != 0 }
 fn set_path(out: *u8, path: *const u8) -> bool {
@@ -70,6 +72,7 @@ fn new_file_room(n: i64) -> *u8 {
 // All bytes of an open file, and what it was while it was read.
 fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
     *out = codec.Bytes {}
+    reads += 1
     for round in 0..4 {
         let e = disk.look_at(fd,s)
         if e < 0 { return -e }
@@ -104,43 +107,105 @@ fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
     }
     return disk.CHANGED
 }
-// Loads the file into the text. After an error the text and d are as before.
-fn open(d: *Document, t: *TextState, path: *const u8) -> i64 {
-    var next = Document { wrong:-1 }
-    if !set_path(&next.path,path) { return disk.BAD_NAME }
-    var e = behind(path,&next.real)
+// The bytes of a file, for codec.free_bytes, and what it was. For text_of. Without
+// them, raw.at is null.
+struct Fetched { d: Document, raw: codec.Bytes }
+fn fetch(path: *const u8, out: *Fetched) -> i64 {
+    *out = Fetched { d:Document { wrong:-1 } }
+    let d = &out.d
+    if !set_path(&d.path,path) { return disk.BAD_NAME }
+    var e = behind(path,&d.real)
     if e != 0 { return e }
     // This does not follow links, so it is the file that we found.
-    let fd = disk.open_file(disk.HERE,&next.real)
+    let fd = disk.open_file(disk.HERE,&d.real)
     if fd < 0 { return -fd }
-    var raw: codec.Bytes
-    e = read_all(fd,&raw,&next.known)
+    e = read_all(fd,&out.raw,&d.known)
     disk.shut(fd)
     if e != 0 { return e }
-    e = take(&next,t,raw.at[..raw.len])
-    codec.free_bytes(&raw)
-    if e != 0 { return e }
-    next.locked = @syscall(269,disk.HERE,&next.real,2) != 0
-    *d = next
+    d.mark = codec.mark_of(out.raw.at[..out.raw.len])
+    d.locked = @syscall(269,disk.HERE,&d.real,2) != 0
     return 0
 }
-fn take(d: *Document, t: *TextState, raw: []const u8) -> i64 {
-    if !codec.detect(raw,&d.form) { return disk.NOT_TEXT }
-    d.mark = codec.mark_of(raw)
-    var text = codec.decode(raw,d.form)
-    if text.at == null { return disk.NO_MEMORY }
-    d.lines = codec.line_ends(text.at[..text.len])
-    var e = 0
-    if text.len > STORE_LIMIT { e = disk.TOO_LARGE }
-    else if !text_load(t,text.at[..text.len]) { e = disk.NO_MEMORY }
+// Loads the file into the text. After an error the text and d are as before.
+fn open(d: *Document, t: *TextState, path: *const u8) -> i64 {
+    var f: Fetched
+    var text: codec.Bytes
+    var e = fetch(path,&f)
+    if e == 0 { e = text_of(&f,&text) }
+    codec.free_bytes(&f.raw)
+    if e == 0 && !text_load(t,text.at[..text.len]) { e = disk.NO_MEMORY }
     codec.free_bytes(&text)
+    if e == 0 { *d = f.d }
     return e
+}
+// Its text in UTF-8, for codec.free_bytes. Null after an error.
+fn text_of(f: *Fetched, text: *codec.Bytes) -> i64 {
+    let raw = f.raw.at[..f.raw.len]
+    *text = codec.Bytes {}
+    if !codec.detect(raw,&f.d.form) { return disk.NOT_TEXT }
+    *text = codec.decode(raw,f.d.form)
+    if text.at == null { return disk.NO_MEMORY }
+    if text.len > STORE_LIMIT { codec.free_bytes(text); return disk.TOO_LARGE }
+    f.d.lines = codec.line_ends(text.at[..text.len])
+    return 0
+}
+// What the file has now in place of the text, as one step of Undo. The text is that
+// of the file then. After an error all is as before.
+fn renew(d: *Document, t: *TextState, f: *Fetched) -> i64 {
+    var text: codec.Bytes
+    let e = text_of(f,&text)
+    if e != 0 { return e }
+    let ok = change_to(t,text.at[..text.len])
+    codec.free_bytes(&text)
+    if !ok { return disk.NO_MEMORY }
+    let end = store_line_end(&t.store,0)
+    t.crlf = end > 0 && end < text_size(t) && store_byte(&t.store,end-1) == 13
+    text_saved(t)
+    *d = f.d
+    return 0
+}
+// Replaces only what is different, so that Undo keeps no more than that.
+fn change_to(t: *TextState, new: []const u8) -> bool {
+    let size = text_size(t)
+    let least = min_i64(size,new.len)
+    var from = 0
+    while from < least {
+        let part = text_part(t,from)
+        let n = min_i64(part.len,least-from)
+        var i = 0
+        while i < n && part[i] == new[from+i] { i += 1 }
+        from += i
+        if i < n { break }
+    }
+    if from == size && from == new.len { return true }
+    var end = 0
+    var some: [4096]u8
+    while end < least-from {
+        let n = min_i64(4096,least-from-end)
+        text_read(t,size-end-n,size-end,&some)
+        var i = n
+        while i > 0 && some[i-1] == new[new.len-end-n+i-1] { i -= 1 }
+        end += n-i
+        if i > 0 { break }
+    }
+    // A change begins and ends where a cursor may stand, not within a letter.
+    let lo = text_stop(t,from,false)
+    let hi = text_stop(t,size-end,true)
+    return text_replace(t,lo,hi,new[lo..new.len-(size-hi)],StepKind.Other) || text_replace(t,0,size,new,StepKind.Other)
 }
 
 // ---- What another program did ----
 
 enum News { Same, Changed, Gone }
 fn news(d: *Document) -> News {
+    var f: Fetched
+    let n = news_with(d,&f)
+    codec.free_bytes(&f.raw)
+    return n
+}
+// When it changed and could be read, also what it has now, for renew and codec.free_bytes.
+fn news_with(d: *Document, f: *Fetched) -> News {
+    *f = Fetched {}
     if !has_file(d) { return News.Same }
     var s: disk.Info
     let r = disk.look(disk.HERE,&d.path,true,&s)
@@ -149,18 +214,9 @@ fn news(d: *Document) -> News {
     if disk.same_file(&s,&d.known) && s.size == d.known.size && s.changed == d.known.changed { return News.Same }
     if s.kind != disk.Kind.File { return News.Changed }
     // Another time, or another file with the same contents, is no news.
-    var real: [PATH]u8
-    if behind(&d.path,&real) != 0 { return News.Changed }
-    let fd = disk.open_file(disk.HERE,&real)
-    if fd < 0 { return News.Changed }
-    var raw: codec.Bytes
-    let e = read_all(fd,&raw,&s)
-    disk.shut(fd)
-    if e != 0 { return News.Changed }
-    let same = codec.mark_of(raw.at[..raw.len]) == d.mark
-    codec.free_bytes(&raw)
-    if !same { return News.Changed }
-    d.known = s
+    if fetch(&d.path,f) != 0 || f.d.mark != d.mark { return News.Changed }
+    codec.free_bytes(&f.raw)
+    d.known = f.d.known
     return News.Same
 }
 

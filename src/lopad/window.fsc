@@ -571,7 +571,9 @@ fn unfollow(m: *Model, w: *kit.Window) {
 }
 fn hear(m: *Model, w: *kit.Window, t: *Tab) {
     if t.state != State.Text || t.ban == Ban.Back { return }
-    match doc.news(&t.d) {
+    var f: doc.Fetched
+    defer codec.free_bytes(&f.raw)
+    match doc.news_with(&t.d,&f) {
         doc.News.Same => { if t.ban == Ban.Gone || t.ban == Ban.Changed { t.ban = Ban.None } }
         doc.News.Gone => {
             // Now this is the only place where the text is.
@@ -579,37 +581,26 @@ fn hear(m: *Model, w: *kit.Window, t: *Tab) {
         }
         doc.News.Changed => {
             if text_unsaved(&t.text) { t.ban = Ban.Changed; return }
-            if reload(m,t) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
+            // What was just read is what is shown.
+            if (f.raw.at != null && renew(m,t,&f)) || (f.raw.at == null && reload(m,t)) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
         }
     }
 }
 // What the file has now, as one step of Undo, so that nothing is lost by it.
 fn reload(m: *Model, t: *Tab) -> bool {
-    let other = heap_alloc_zeroed(sizeof(TextState)) as *TextState
-    if other == null { return false }
-    var d: doc.Document
-    var ok = doc.open(&d,other,&t.d.path) == 0
-    if ok {
-        var s = doc.whole(other)
-        ok = s.at != null
-        if ok {
-            let p = text_position(&t.text)
-            ok = text_replace(&t.text,0,text_size(&t.text),s.at[..s.len],StepKind.Other) || (s.len == 0 && text_size(&t.text) == 0)
-            if ok {
-                text_go_to(&t.text,p.line,p.column)
-                t.text.crlf = other.crlf
-                t.d = d
-                text_saved(&t.text)
-                t.ban = Ban.None
-                t.since = 0
-                keeper.drop(&m.keep,t.copy)
-            }
-            codec.free_bytes(&s)
-        }
-    }
-    text_close(other)
-    heap_free(other as *u8)
+    var f: doc.Fetched
+    let ok = doc.fetch(&t.d.path,&f) == 0 && renew(m,t,&f)
+    codec.free_bytes(&f.raw)
     return ok
+}
+fn renew(m: *Model, t: *Tab, f: *doc.Fetched) -> bool {
+    let p = text_position(&t.text)
+    if doc.renew(&t.d,&t.text,f) != 0 { return false }
+    text_go_to(&t.text,p.line,p.column)
+    t.ban = Ban.None
+    t.since = 0
+    keeper.drop(&m.keep,t.copy)
+    return true
 }
 
 // ---- Closing ----
