@@ -1,5 +1,6 @@
 // What is in a folder: names, sizes, times, in an order. A thread of the caller
 // reads it, then it belongs to the window. No file is opened.
+import lopix.files.kinds as kinds
 import std.math
 import std.mem
 import std.os
@@ -20,7 +21,7 @@ const ENTRY_LIMIT = 500000
 struct Entry {
     name: *const u8, shown: *const u8, from: *const u8,
     size: i64, changed: i64, mode: u32, kind: disk.Kind, folder: bool, hidden: bool, broken: bool,
-    what: words.What, key: *const u8, first: u64,
+    what: kinds.What, key: *const u8, first: u64,
 }
 // Found is the order of a search, the nearest first.
 enum Order { Name, Size, Kind, Changed, Found }
@@ -105,7 +106,7 @@ fn show(l: *Listing, e: *Entry, last: []const u8) -> bool {
     if n != last.len || mem_cmp_bytes(&room,last.ptr,n) != 0 || e.shown[n] != 0 || e.shown != e.name { e.shown = bag_text(&l.keep,room[..n]) }
     if e.shown == null { return false }
     e.hidden = last.len > 0 && last[0] == '.'
-    e.what = words.kind_of(last,e.folder,e.broken,e.mode)
+    e.what = kinds.kind_of(last,e.folder,e.broken,e.mode)
     let fold = g_utf8_casefold(e.shown,-1)
     if fold == null { return false }
     let key = g_utf8_collate_key_for_filename(fold,-1)

@@ -38,7 +38,7 @@ fn listing() {
     list.arrange(&l,list.Order.Size,true,false)
     t.check(str_equal(list.row(&l,3).name,"file10.txt"),"by size")
     list.arrange(&l,list.Order.Kind,false,false)
-    order("box link Zoo zebra broken file1.txt File2.txt file10.txt y\xc3\xa4rger.c","by kind")
+    order("box link Zoo y\xc3\xa4rger.c zebra broken file1.txt File2.txt file10.txt","by kind")
     let n = list.row_of(&l,"link")
     t.check(n == 1 && list.row(&l,n).folder && list.row(&l,n).kind == disk.Kind.Link && list.row(&l,list.row_of(&l,"broken")).broken,"links")
     // Another time: the places of the rows of before.

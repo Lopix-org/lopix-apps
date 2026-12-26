@@ -1,5 +1,6 @@
 // The window of Explorer: tabs, halves, places, menus. One folder is
 // explorer.pane, the jobs are explorer.tasks, panels are explorer.sheets.
+import lopix.files.kinds as kinds
 import std.math
 import std.mem
 import explorer.about as about
@@ -562,10 +563,10 @@ fn ask(data: *void, row: i64, r: *LongRow) {
         var one: names.Path
         if pn.path_of(p,row,&one) {
             r.faint = kit.is_cut(w,&one.text)
-            if e.what == words.What.Picture { r.picture = views.picture(w,&one.text,e.changed,e.size,px) }
+            if e.what == kinds.What.Picture { r.picture = views.picture(w,&one.text,e.changed,e.size,px) }
         }
     }
-    if r.picture == null { r.picture = pictures.picture(words.thing(e.what),px) }
+    if r.picture == null { r.picture = pictures.picture(kinds.thing(e.what),px) }
     if tiled(p) { return }
     for i in 0..4 { m.cells[i][0] = 0 }
     var a = txt.Text { at:&m.cells[0],room:400 }
@@ -574,7 +575,7 @@ fn ask(data: *void, row: i64, r: *LongRow) {
     match p.show {
         pn.Show.Folder => {
             if !e.folder { words.size_cell(&a,e.size) }
-            txt.add(&b,words.word(e.what))
+            txt.add(&b,kinds.word(e.what))
             words.date(&c,e.changed,0)
         }
         pn.Show.Search => {
@@ -611,11 +612,11 @@ fn aside(m: *Model, w: *kit.Window, room: *Box, p: *pn.Pane) {
         if p.chosen_files > 0 { fact(w,&facts,&n,"Size",&out) }
     } else if e != null {
         title = e.shown
-        look.thing = words.thing(e.what)
-        txt.add(&out,words.word(e.what)); fact(w,&facts,&n,"Type",&out)
+        look.thing = kinds.thing(e.what)
+        txt.add(&out,kinds.word(e.what)); fact(w,&facts,&n,"Type",&out)
         if !e.folder { out.len = 0; words.size(&out,e.size); fact(w,&facts,&n,"Size",&out) }
         var one: names.Path
-        if e.what == words.What.Picture && p.show != pn.Show.Trash && pn.path_of(p,long_next_selected(&p.rows,0),&one) {
+        if e.what == kinds.What.Picture && p.show != pn.Show.Trash && pn.path_of(p,long_next_selected(&p.rows,0),&one) {
             look.picture = views.picture(w,&one.text,e.changed,e.size,snap_edge(228,w.view.percent))
             var wide: i64
             var high: i64

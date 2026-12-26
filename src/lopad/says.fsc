@@ -1,4 +1,5 @@
 // What Lopad says about files and errors. No window.
+import lopix.files.kinds as kinds
 import std.mem
 import lopad.codec as codec
 import shared.disk as disk
@@ -49,7 +50,7 @@ fn not_opened(error: i64) -> *const u8 {
 }
 fn after_not_opened(t: *txt.Text, name: *const u8, error: i64) {
     match error {
-        disk.NOT_TEXT => { words.quoted(t,name); txt.add(t,holds(words.kind_of(name[..str_len(name)],false,false,0))); txt.add(t," Saving it from here could damage it.") }
+        disk.NOT_TEXT => { words.quoted(t,name); txt.add(t,holds(kinds.kind_of(name[..str_len(name)],false,false,0))); txt.add(t," Saving it from here could damage it.") }
         disk.TOO_LARGE => { txt.add(t,"Lopad opens files of up to 64 MB.") }
         disk.DENIED,disk.NOT_ALLOWED => { txt.add(t,"It belongs to the system or to somebody else.") }
         disk.SPECIAL => { txt.add(t,"There is no text in it.") }
@@ -57,19 +58,20 @@ fn after_not_opened(t: *txt.Text, name: *const u8, error: i64) {
         _ => { txt.add(t,words.reason(error)); txt.add(t,".") }
     }
 }
-fn holds(k: words.What) -> *const u8 {
+fn holds(k: kinds.What) -> *const u8 {
     match k {
-        words.What.Music => { return " is music." }
-        words.What.Picture => { return " is a picture." }
-        words.What.Video => { return " is a video." }
-        words.What.Archive => { return " is an archive." }
-        words.What.Image => { return " is a disk image." }
-        words.What.Pdf => { return " is a PDF." }
-        words.What.Document => { return " is a document with a format of its own." }
-        words.What.Spreadsheet => { return " is a spreadsheet." }
-        words.What.Presentation => { return " is a presentation." }
-        words.What.Font => { return " is a font." }
-        words.What.Program => { return " is a program." }
+        kinds.What.Music => { return " is music." }
+        kinds.What.Picture => { return " is a picture." }
+        kinds.What.Video => { return " is a video." }
+        kinds.What.Archive => { return " is an archive." }
+        kinds.What.Package => { return " is a package." }
+        kinds.What.Image => { return " is a disk image." }
+        kinds.What.Pdf => { return " is a PDF." }
+        kinds.What.Document => { return " is a document with a format of its own." }
+        kinds.What.Spreadsheet => { return " is a spreadsheet." }
+        kinds.What.Presentation => { return " is a presentation." }
+        kinds.What.Font => { return " is a font." }
+        kinds.What.Program => { return " is a program." }
         _ => { return " holds something other than text." }
     }
 }
