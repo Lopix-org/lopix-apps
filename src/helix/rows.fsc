@@ -1,0 +1,80 @@
+// Rows refer to stable members, including the implicit folders of a ZIP.
+import std.mem
+import std.math
+import shared.bag
+import helix.catalog as cat
+
+struct Rows { order: **cat.Node, scratch: **cat.Node, count: i64, capacity: i64, column: i64, descending: bool }
+fn close(r: *Rows) {
+    if r.order != null { heap_free(r.order as *u8) }
+    if r.scratch != null { heap_free(r.scratch as *u8) }
+    *r = Rows {}
+}
+fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b+32 }
+    return b
+}
+fn accepts(text: *const u8, query: []const u8) -> bool {
+    if query.len == 0 { return true }
+    let n = str_len(text)
+    for i in 0..n-query.len+1 {
+        var k = 0
+        while k < query.len && lower(text[i+k]) == lower(query[k]) { k += 1 }
+        if k == query.len { return true }
+    }
+    return false
+}
+fn earlier(a: *const cat.Node, b: *const cat.Node, r: *const Rows) -> bool {
+    if a.folder != b.folder { return a.folder }
+    if r.column == 2 && a.size != b.size { return (a.size < b.size) != r.descending }
+    if r.column == 3 && a.packed != b.packed { return (a.packed < b.packed) != r.descending }
+    if r.column == 4 && a.changed != b.changed { return (a.changed < b.changed) != r.descending }
+    var i = 0
+    while a.name[i] != 0 && lower(a.name[i]) == lower(b.name[i]) { i += 1 }
+    return (lower(a.name[i]) < lower(b.name[i])) != r.descending
+}
+fn sort(r: *Rows) {
+    var n = 1
+    while n < r.count {
+        var start = 0
+        while start < r.count {
+            var a = start
+            let middle = min_i64(start+n,r.count)
+            var b = middle
+            let end = min_i64(start+n+n,r.count)
+            for i in start..end {
+                if b == end || (a < middle && !earlier(r.order[b],r.order[a],r)) {
+                    r.scratch[i] = r.order[a]; a += 1
+                } else {
+                    r.scratch[i] = r.order[b]; b += 1
+                }
+            }
+            start = end
+        }
+        let tmp = r.order; r.order = r.scratch; r.scratch = tmp
+        n *= 2
+    }
+}
+fn show(r: *Rows, c: *const cat.Catalog, parent: *const cat.Node, query: []const u8) -> bool {
+    if r.capacity < c.count {
+        let column = r.column
+        let reverse = r.descending
+        close(r)
+        r.column = column; r.descending = reverse
+        r.order = new_places(c.count) as **cat.Node
+        r.scratch = new_places(c.count) as **cat.Node
+        if r.order == null || r.scratch == null { close(r); return false }
+        r.capacity = c.count
+    }
+    if r.column == 0 { r.column = 1 }
+    r.count = 0
+    for i in 0..c.count {
+        let n = c.list[i]
+        if n.parent == parent && accepts(n.name,query) {
+            r.order[r.count] = n
+            r.count += 1
+        }
+    }
+    sort(r)
+    return true
+}

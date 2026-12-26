@@ -1,0 +1,188 @@
+// Only jobs write. Every job has a fresh, private sibling. Nothing replaces a
+// destination, even if another process makes the same name during a long job.
+import std.math
+import std.mem
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+import lopix.compression.stream as codec
+import helix.catalog as cat
+import helix.zip as zip
+import helix.pack as pack
+import helix.inflate as helper
+
+fn unpack(source: i64, fd: i64, n: *const cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress) -> i64 {
+    if n.method == 8 && !helper.begin(h,source,n) { return cat.BROKEN }
+    var done = 0
+    var crc: u32
+    while done < n.size {
+        if cat.stopped(p) { return cat.STOPPED }
+        var count = min_i64(helper.CHUNK,n.size-done)
+        if n.method == 8 {
+            count = helper.receive(h,b,p)
+            if count < 0 { return -count }
+            if count > n.size-done { return cat.BROKEN }
+        } else if !zip.read(source,n.data+done,b,count) { return cat.BROKEN }
+        crc = codec.crc32(crc,b,count)
+        let err = pack.write(fd,b,count,done)
+        if err != 0 { return err }
+        done += count
+        cat.advance(p,count)
+    }
+    if n.method == 8 {
+        let final = helper.receive(h,b,p)
+        if final < 0 { return -final }
+        if final != 1 || b[0] != '!' { return cat.BROKEN }
+    }
+    if crc != n.crc { return cat.BROKEN }
+    return 0
+}
+// openat2: all ancestors beneath the staging root, no links or mount points.
+fn inside(root: i64, n: *const cat.Node) -> i64 {
+    if n.parent == null { return root }
+    let how: [3]u64 = [0x90000,0,0x0d]
+    return @syscall(437,root,n.parent.path,&how,24)
+}
+fn one(root: i64, source: i64, n: *cat.Node, h: *helper.Child, b: *u8, p: *cat.Progress) -> i64 {
+    if !cat.plain(n.name[..str_len(n.name)]) { return cat.UNSAFE }
+    let dir = inside(root,n)
+    if dir < 0 { return -dir }
+    defer { if dir != root { disk.shut(dir) } }
+    if n.folder {
+        if n.method == 8 {
+            // Some writers encode even the empty stream on a directory.
+            var empty = *n
+            empty.packed = n.folder_bytes; empty.size = 0
+            let bad = unpack(source,-1,&empty,h,b,p)
+            if bad != 0 { return bad }
+        }
+        let made = disk.new_folder(dir,n.name,0x1c0)
+        if made < 0 { return -made }
+        n.made = true
+        return 0
+    }
+    let fd = disk.new_file(dir,n.name,0x180)
+    if fd < 0 { return -fd }
+    n.made = true
+    defer disk.shut(fd)
+    let bad = unpack(source,fd,n,h,b,p)
+    if bad != 0 { return bad }
+    if n.changed > 0 { disk.set_times(fd,null,n.changed,n.changed) }
+    return -disk.settle_file(fd)
+}
+// Only unlink the nodes created in this staging directory. Never walk another
+// tree during cleanup, even if an entry is now missing.
+fn clear(c: *cat.Catalog, root: i64) -> bool {
+    var ok = true
+    for i in 0..c.count rev {
+        let n = c.list[i]
+        if !n.made { continue }
+        let dir = inside(root,n)
+        if dir < 0 { ok = false; continue }
+        if disk.remove(dir,n.name,n.folder) < 0 { ok = false }
+        if dir != root { disk.shut(dir) }
+        n.made = false
+    }
+    return ok
+}
+fn extract(c: *cat.Catalog, root: i64, length: i64, p: *cat.Progress) -> i64 {
+    let total = cat.plan(c)
+    let path = &c.archive.text
+    let source = cat.open_source(path,false)
+    if source < 0 { return -source }
+    defer disk.shut(source)
+    if !cat.unchanged(source,&c.original,path) { return disk.CHANGED }
+    @atomic_store(&p.total,total,relaxed)
+    let free = disk.free_bytes(root)
+    if free >= 0 && total > free { return disk.FULL }
+    let b = heap_alloc(helper.CHUNK)
+    if b == null { return disk.NO_MEMORY }
+    defer heap_free(b)
+    var child: helper.Child
+    defer helper.close(&child)
+    for i in 0..c.count {
+        if cat.stopped(p) { return cat.STOPPED }
+        let n = c.list[i]
+        if n.include {
+            if length+1+str_len(n.path) >= names.PATH_MAX { return disk.NAME_TOO_LONG }
+            let bad = one(root,source,n,&child,b,p)
+            if bad != 0 { return bad }
+        }
+    }
+    // The timestamps of folders are final only after the last child.
+    for i in 0..c.count rev {
+        let n = c.list[i]
+        if !n.include || !n.folder { continue }
+        if cat.stopped(p) { return cat.STOPPED }
+        let how: [3]u64 = [0x90000,0,0x0d]
+        let fd = @syscall(437,root,n.path,&how,24)
+        if fd < 0 { return -fd }
+        if n.changed > 0 { disk.set_times(fd,null,n.changed,n.changed) }
+        let settled = disk.settle_file(fd)
+        let closed = disk.shut(fd)
+        if settled < 0 { return -settled }
+        if closed < 0 { return -closed }
+    }
+    if !cat.unchanged(source,&c.original,path) { return disk.CHANGED }
+    return 0
+}
+fn stage(dir: i64, folder: bool, out: *u8) -> i64 {
+    var t = txt.Text { at:out,room:64 }
+    txt.add(&t,".helix-"); txt.add_number(&t,(disk.chance() >> 1) as i64); txt.add(&t,".part")
+    if !folder { return disk.new_file(dir,out,0x180) }
+    let made = disk.new_folder(dir,out,0x1c0)
+    if made < 0 { return made }
+    let fd = disk.open_folder(dir,out,false)
+    if fd < 0 { disk.remove(dir,out,true) }
+    return fd
+}
+fn suggestion(dir: i64, leaf: []const u8, folder: bool, next: *u8, p: *cat.Progress) -> i64 {
+    var info: disk.Info
+    var number = 2
+    loop {
+        if cat.stopped(p) { return cat.STOPPED }
+        names.numbered(leaf,number,folder,next)
+        let seen = disk.look(dir,next,false,&info)
+        if seen == -disk.NOT_THERE { return disk.THERE }
+        if seen < 0 { return -seen }
+        number += 1
+    }
+}
+fn save(c: *cat.Catalog, dest: *const u8, folder: bool, next: *u8, p: *cat.Progress) -> i64 {
+    if cat.stopped(p) { return cat.STOPPED }
+    var parent: names.Path
+    var leaf: [256]u8
+    if !names.split(dest[..str_len(dest)],&parent,&leaf) { return disk.BAD_NAME }
+    let dir = cat.open_source(&parent.text,true)
+    if dir < 0 { return -dir }
+    defer disk.shut(dir)
+    var info: disk.Info
+    let seen = disk.look(dir,&leaf,false,&info)
+    if seen == 0 { return suggestion(dir,leaf[..str_len(&leaf)],folder,next,p) }
+    if seen != -disk.NOT_THERE { return -seen }
+    var tmp: [64]u8
+    let fd = stage(dir,folder,&tmp)
+    if fd < 0 { return -fd }
+    defer disk.shut(fd)
+    var bad = 0
+    if folder { bad = extract(c,fd,str_len(dest),p) } else { bad = pack.archive(fd,c,p) }
+    return publish(c,dir,&tmp,fd,&leaf,folder,next,p,bad)
+}
+fn publish(c: *cat.Catalog, dir: i64, tmp: *const u8, fd: i64, leaf: *const u8, folder: bool,
+           next: *u8, p: *cat.Progress, error: i64) -> i64 {
+    var bad = error
+    if bad == 0 { bad = -disk.settle_file(fd) }
+    var info: disk.Info
+    var root: disk.Info
+    if disk.look_at(fd,&root) < 0 || disk.look(dir,tmp,false,&info) < 0 || !disk.same_file(&root,&info) { return cat.CLEANUP }
+    if cat.stopped(p) { bad = cat.STOPPED }
+    if bad == 0 {
+        // RENAME_NOREPLACE is mandatory. Never degrade to a replacing rename.
+        bad = -@syscall(316,dir,tmp,dir,leaf,1)
+        if bad == 0 { disk.settle_file(dir); return 0 }
+    }
+    if folder && !clear(c,fd) { return cat.CLEANUP }
+    if disk.remove(dir,tmp,folder) != 0 { return cat.CLEANUP }
+    if bad == disk.THERE && error == 0 { return suggestion(dir,leaf[..str_len(leaf)],folder,next,p) }
+    return bad
+}

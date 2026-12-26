@@ -1,0 +1,408 @@
+// The visible catalog is replaced only after the new one was read completely.
+import std.mem
+import std.math
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+import shared.words as words
+import helix.about as about
+import helix.catalog as cat
+import helix.job as job
+import helix.rows as rows
+import helix.screen as screen
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rules as rules
+import lopix.ui.fields as fields
+import lopix.ui.long_rows
+
+enum Id {
+    Files = 1, Prompt, Open, New, More, Path, Up, Search, Query, Create, Extract, Add, AddFolder, Remove, Status,
+    News, Dismiss, Show, Progress, Stop, Exit, Leaving, Panel, Heading, Info, Location, Browse, Name, Commit, Cancel,
+    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel,
+}
+enum Mode { Empty, Archive, Draft }
+enum Panel { Open, Add, Create, Extract }
+struct Model {
+    mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
+    folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
+    searching: bool, query: fields.FieldState, error: i64,
+    prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
+    saved: names.Path, suggested: names.Path, done: *const u8,
+    cells: [3][128]u8, shown: [1024]u8, icon_size: i64,
+    retired: *Model,
+}
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:820,height:520,least_width:340,least_height:260,
+        view:screen.view,act:act,closing:closing,many:true }
+}
+fn new_model() -> *Model { return heap_alloc_zeroed(sizeof(Model)) as *Model }
+var left: *Model
+fn sweep() {
+    while left != null { let m = left; left = m.retired; heap_free(m as *u8) }
+}
+fn stop(m: *Model) {
+    job.clear(&m.task)
+    long_close(&m.list)
+    rows.close(&m.rows)
+    cat.close(&m.book)
+    m.retired = left; left = m
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    let m = data as *Model
+    if m.task.kind == job.Kind.Create || m.task.kind == job.Kind.Extract {
+        let buttons = ["Keep open","Stop and close"]
+        let ask = kit.Question { title:"Stop the work and close the window?",body:"Helix will remove the unfinished copy.",buttons:buttons[..] }
+        kit.ask(w,Id.Leaving,&ask)
+        return false
+    }
+    return true
+}
+fn retitle(m: *Model, w: *kit.Window) {
+    if m.mode == Mode.Archive { words.last_name(&m.book.archive.text,m.name[..]) }
+    if m.mode == Mode.Draft { mem_copy_bytes(&m.name,"New archive",12) }
+    var s = txt.Text { at:&m.title,room:1100 }
+    if m.mode != Mode.Empty { txt.add(&s,&m.name); txt.add(&s," – ") }
+    txt.add(&s,about.NAME)
+    kit.title(w,&m.title)
+}
+fn remember(m: *Model) {
+    for i in 0..m.book.count { m.book.list[i].selected = false }
+    for i in 0..m.rows.count { m.rows.order[i].selected = long_selected(&m.list,i) }
+}
+fn list(m: *Model, keep: bool) {
+    let query = &m.query.edit.line.text
+    var len = 0
+    if m.searching { len = query.len }
+    if keep { remember(m) }
+    if !rows.show(&m.rows,&m.book,m.folder,query.bytes[..len]) { m.error = disk.NO_MEMORY }
+    if !long_reset(&m.list,m.rows.count) { m.error = disk.NO_MEMORY }
+    if keep {
+        for i in 0..m.rows.count { if m.rows.order[i].selected { long_add(&m.list,i) } }
+    }
+}
+fn enter(m: *Model, w: *kit.Window, folder: *cat.Node) {
+    m.folder = folder
+    m.searching = false
+    m.path.editing = false
+    list(m,false)
+    kit.focus(w,Id.Files)
+}
+fn tell(data: *void) {
+    let a = kit.Message { id:Id.Tick }
+    let _ = kit.post_to(data as *kit.Window,&a)
+}
+fn launch(m: *Model, w: *kit.Window, kind: job.Kind) {
+    m.waiting = false
+    kit.cancel(w,Id.Review)
+    m.error = 0
+    m.task.kind = kind
+    m.task.book = &m.book
+    m.task.tell = tell; m.task.receiver = w as *void
+    if !job.start(&m.task) { job.clear(&m.task); m.error = disk.NO_MEMORY; m.prompt = false; return }
+    kit.after(w,Id.Tick,120)
+}
+fn open(m: *Model, w: *kit.Window, file: *const u8) {
+    if m.task.kind != job.Kind.Idle { return }
+    names.path_set(&m.task.path,file[..str_len(file)])
+    if m.task.path.cut { m.error = disk.NAME_TOO_LONG; return }
+    launch(m,w,job.Kind.Open)
+}
+fn another(w: *kit.Window, file: *const u8) {
+    let other = new_model()
+    if other == null { kit.notice(w,Id.Open,"There is not enough memory",null); return }
+    let p = program()
+    let v = kit.open_window(w.app,&p,other)
+    if v == null { heap_free(other as *u8); kit.notice(w,Id.Open,"Couldn’t open a window",null); return }
+    open(other,v,file)
+}
+fn current_inputs(m: *Model, skip: bool) -> bool {
+    if m.mode != Mode.Draft { return true }
+    if skip { remember(m) }
+    for i in 0..m.book.count {
+        let n = m.book.list[i]
+        if n.parent != null || (skip && n.selected) { continue }
+        if !bag_add(&m.task.inputs,n.source[..str_len(n.source)]) { return false }
+    }
+    return true
+}
+fn add(m: *Model, w: *kit.Window, files: []const *const u8, append: bool, remove: bool) {
+    if m.task.kind != job.Kind.Idle { return }
+    var ok = !append || current_inputs(m,remove)
+    for path in files { if !bag_add(&m.task.inputs,path[..str_len(path)]) { ok = false; break } }
+    if !ok { job.clear(&m.task); m.error = disk.NO_MEMORY; return }
+    launch(m,w,job.Kind.Scan)
+}
+fn zip_name(file: []const u8) -> bool {
+    let at = file.len-4
+    return at >= 0 && file[at] == '.' && rows.lower(file[at+1]) == 'z' && rows.lower(file[at+2]) == 'i' && rows.lower(file[at+3]) == 'p'
+}
+fn tick(m: *Model, w: *kit.Window) {
+    let j = &m.task
+    if j.kind == job.Kind.Idle { return }
+    if !job.ready(j) { kit.after(w,Id.Tick,120); return }
+    job.join(j)
+    kit.cancel(w,Id.Tick)
+    let kind = j.kind
+    let prompt = m.prompt
+    m.prompt = false
+    m.error = j.error
+    if j.error == disk.THERE && j.next[0] != 0 {
+        var leaf: [256]u8
+        if names.split(j.path.text[..j.path.len],&m.suggested,&leaf) {
+            names.path_down(&m.suggested,j.next[..str_len(&j.next)])
+            if !m.suggested.cut {
+                m.error = 0
+                var b: [2048]u8
+                var s = txt.Text { at:&b,room:2048 }
+                txt.add(&s,"Keep both to save as "); words.quoted(&s,&j.next); txt.add(&s,". The existing item will stay as it is.")
+                let buttons = ["Cancel","Keep both"]
+                let ask = kit.Question { title:"This name already exists",body:&b,buttons:buttons[..] }
+                kit.ask(w,Id.Clash,&ask)
+            }
+        }
+        job.clear(j)
+        return
+    }
+    if j.error != 0 { job.clear(j); return }
+    if kind == job.Kind.Open || kind == job.Kind.Scan {
+        if kind == job.Kind.Scan || !str_equal(&m.saved.text,&j.path.text) { m.done = null }
+        cat.close(&m.book)
+        m.book = j.fresh; j.fresh = cat.Catalog {}
+        m.mode = Mode.Archive
+        if kind == job.Kind.Scan { m.mode = Mode.Draft }
+        job.clear(j)
+        retitle(m,w)
+        m.rows.column = 1; m.rows.descending = false
+        enter(m,w,null)
+        if prompt { destination(m,w) }
+        return
+    }
+    m.saved = j.path
+    job.clear(j)
+    if kind == job.Kind.Create {
+        m.done = "Archive created"
+        open(m,w,&m.saved.text)
+    } else { m.done = "Files extracted" }
+}
+
+// ---- Questions, destination and file pickers ----
+fn destination(m: *Model, w: *kit.Window) {
+    var folder: names.Path
+    var name: [256]u8
+    var output: [264]u8
+    var s = txt.Text { at:&output,room:264 }
+    if m.mode == Mode.Draft {
+        if m.book.count == 0 { m.error = disk.BAD_NAME; return }
+        m.panel = Panel.Create
+        let first = m.book.list[0]
+        if !names.split(first.source[..str_len(first.source)],&folder,&name) { m.error = disk.BAD_NAME; return }
+        if m.book.count > 1 && m.book.list[1].parent == null { txt.add(&s,"Archive") }
+        else {
+            var len = str_len(&name)
+            if !first.folder { len = names.ending(name[..len]) }
+            txt.add_bytes(&s,name[..len])
+        }
+        txt.add(&s,".zip")
+    } else if m.mode == Mode.Archive {
+        m.panel = Panel.Extract
+        if !names.split(m.book.archive.text[..m.book.archive.len],&folder,&name) { m.error = disk.BAD_NAME; return }
+        let len = str_len(&name)
+        if len > 4 && zip_name(name[..len]) { txt.add_bytes(&s,name[..len-4]) }
+        else { txt.add(&s,&name); txt.add(&s," files") }
+    } else { return }
+    var visible: [820]u8
+    names.shown(output[..s.len],visible[..])
+    layouts.put_text(&m.leaf,&visible)
+    layouts.put_text(&m.location,&folder.text)
+    m.wrong = null
+    review(m,w)
+}
+// Initial placement and a folder chooser can both take focus away, which
+// dismisses a kit panel. The worker and its resources are already released.
+fn review(m: *Model, w: *kit.Window) {
+    m.waiting = !w.native.mapped || !w.native.active
+    if m.waiting && kit.after(w,Id.Review,60) { return }
+    m.waiting = false
+    var focus = Id.Name
+    if m.panel == Panel.Extract { focus = Id.Location }
+    kit.open_panel(w,Id.Panel,Id.Files,focus)
+}
+fn save(m: *Model, w: *kit.Window, path: *const names.Path) {
+    m.task.path = *path
+    m.done = null
+    if m.mode == Mode.Archive { remember(m); launch(m,w,job.Kind.Extract) }
+    else { launch(m,w,job.Kind.Create) }
+}
+fn typed(s: *const fields.FieldState) -> []const u8 {
+    let line = &s.edit.line.text
+    return line.bytes[..line.len]
+}
+fn commit(m: *Model, w: *kit.Window) {
+    if m.task.kind != job.Kind.Idle { return }
+    let where = typed(&m.location)
+    if where.len == 0 || where[0] != '/' { m.wrong = "Enter a full path beginning with /"; return }
+    var path: names.Path
+    names.path_set(&path,where)
+    let saving = m.panel == Panel.Create || m.panel == Panel.Extract
+    if saving {
+        let leaf = typed(&m.leaf)
+        if !names.good_name(leaf) { m.wrong = "Enter a single name without a slash"; return }
+        names.path_down(&path,leaf)
+        if m.panel == Panel.Create && !zip_name(leaf) {
+            if leaf.len > 251 { m.wrong = "The name is too long"; return }
+            names.path_put(&path,".zip"[..])
+        }
+    }
+    if path.cut { m.wrong = "The path is too long"; return }
+    kit.close_panel(w)
+    if saving { save(m,w,&path) }
+    else if m.panel == Panel.Open { open(m,w,&path.text) }
+    else {
+        let files = [&path.text as *const u8]
+        add(m,w,files[..],true,false)
+    }
+}
+fn pick(m: *Model, w: *kit.Window, id: i64) {
+    var f = kit.FileAsk { title:"Open archive" }
+    var answer = Id.Opening
+    if id == Id.Add { answer = Id.Adding; f.title = "Add files"; f.many = true }
+    if id == Id.AddFolder { answer = Id.AddingFolder; f.title = "Add folder"; f.directory = true }
+    if id == Id.Browse {
+        answer = Id.Choosing; f.title = "Choose folder"; f.directory = true
+        f.folder = kit.text(w,typed(&m.location))
+    }
+    if !kit.open_file(w,answer,&f) { kit.notice(w,id,"A file chooser is already open",null) }
+}
+fn picked(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if m.task.kind != job.Kind.Idle { return }
+    if a.id == Id.Show {
+        kit.notice(w,Id.Show,"Couldn’t show the saved item in Explorer",null)
+        return
+    }
+    if a.id == Id.Choosing {
+        if a.value == kit.FileEnd.Picked && a.files.len > 0 { layouts.put_text(&m.location,a.files[0]); m.wrong = null }
+        if a.value == kit.FileEnd.Missing { m.wrong = "Type the destination path here" }
+        if !kit.panel_open(w,Id.Panel) { review(m,w) }
+        return
+    }
+    if a.value == kit.FileEnd.Picked && a.files.len > 0 {
+        if a.id == Id.Opening { open(m,w,a.files[0]) }
+        else { add(m,w,a.files,true,false) }
+    } else if a.value == kit.FileEnd.Missing {
+        m.panel = Panel.Add
+        if a.id == Id.Opening { m.panel = Panel.Open }
+        m.wrong = null
+        layouts.put_text(&m.location,"/")
+        kit.open_panel(w,Id.Panel,Id.Files,Id.Location)
+    } else if a.value == kit.FileEnd.TooMany { m.error = disk.TOO_LARGE }
+}
+fn navigate(m: *Model, w: *kit.Window, row: i64) {
+    var n = m.folder
+    var depth = 1
+    while n != null { n = n.parent; depth += 1 }
+    n = m.folder
+    while n != null && depth > row { n = n.parent; depth -= 1 }
+    enter(m,w,n)
+}
+fn path_entered(m: *Model, w: *kit.Window) {
+    var path = typed(&m.path.field)
+    if path.len > 0 && path[0] == '/' { path = path[1..] }
+    if path.len == 0 { enter(m,w,null); return }
+    for i in 0..m.book.count {
+        let n = m.book.list[i]
+        if n.folder && str_len(n.path) == path.len && mem_cmp_bytes(n.path,path.ptr,path.len) == 0 { enter(m,w,n); return }
+    }
+    m.error = disk.NOT_THERE
+}
+fn search(m: *Model, w: *kit.Window) {
+    m.searching = !m.searching
+    layouts.put_text(&m.query,"")
+    list(m,false)
+    if m.searching { kit.focus(w,Id.Query) } else { kit.focus(w,Id.Files) }
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if a.id == Id.Stop { job.stop(&m.task); return }
+    if a.id == Id.Exit { kit.close(w); return }
+    if m.task.kind != job.Kind.Idle { return }
+    match a.id {
+        Id.Open,Id.Add,Id.AddFolder,Id.Browse => { pick(m,w,a.id) }
+        Id.New => {
+            m.mode = Mode.Draft; m.done = null; m.error = 0
+            cat.close(&m.book); retitle(m,w); enter(m,w,null)
+            pick(m,w,Id.Add)
+        }
+        Id.More => { screen.menu(m,w,false) }
+        Id.Dismiss => { m.done = null; m.error = 0 }
+        Id.Show => { let _ = kit.show_in_folder(w,Id.Show,&m.saved.text) }
+        Id.Create,Id.Extract => { if m.book.count > 0 { destination(m,w) } }
+        Id.Search => { search(m,w) }
+        Id.Path => { navigate(m,w,a.row) }
+        Id.Up => { if m.folder != null { enter(m,w,m.folder.parent) } }
+        Id.Commit => { commit(m,w) }
+        Id.Cancel => { kit.close_panel(w) }
+        Id.Remove => {
+            if m.mode == Mode.Draft && m.folder == null && long_selected_count(&m.list) > 0 {
+                add(m,w,(null as **const u8)[..0],true,true)
+            }
+        }
+        Id.Files => {
+            if a.row < 1 || a.row > m.rows.count { return }
+            let n = m.rows.order[a.row-1]
+            if n.folder { enter(m,w,n) }
+            else if m.mode == Mode.Archive { long_go(&m.list,a.row-1); destination(m,w) }
+        }
+        _ => {}
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Start => {
+            if m.task.inputs.count > 0 { m.mode = Mode.Draft; retitle(m,w); launch(m,w,job.Kind.Scan) }
+        }
+        kit.ActionKind.Stop => { stop(m); return }
+        kit.ActionKind.Open => {
+            var path: names.Path
+            names.path_set(&path,a.text)
+            if path.cut { m.error = disk.NAME_TOO_LONG; return }
+            if m.mode == Mode.Empty && m.task.kind == job.Kind.Idle { open(m,w,&path.text) }
+            else { another(w,&path.text) }
+        }
+        kit.ActionKind.Message,kit.ActionKind.Timer => {
+            if a.id == Id.Tick { tick(m,w) }
+            if a.id == Id.Review && m.waiting { review(m,w) }
+        }
+        kit.ActionKind.File => { picked(m,w,a) }
+        kit.ActionKind.Drop => {
+            if m.task.kind != job.Kind.Idle || a.files.len == 0 { kit.refuse_drop(w); return }
+            let first = a.files[0]
+            if m.mode != Mode.Draft && a.files.len == 1 && zip_name(first[..str_len(first)]) { open(m,w,first) }
+            else { add(m,w,a.files,true,false) }
+        }
+        kit.ActionKind.Press => { press(m,w,a) }
+        kit.ActionKind.Context => { if m.task.kind == job.Kind.Idle { screen.menu(m,w,true) } }
+        kit.ActionKind.Submit => {
+            if a.id == Id.Name || a.id == Id.Location { commit(m,w) }
+            if a.id == Id.Path { path_entered(m,w) }
+        }
+        kit.ActionKind.Change => {
+            if a.id == Id.Name || a.id == Id.Location { m.wrong = null }
+            if a.id == Id.Query { list(m,false) }
+        }
+        kit.ActionKind.Escape => { if m.searching { search(m,w) } }
+        kit.ActionKind.Sort => {
+            if m.task.kind != job.Kind.Idle { return }
+            m.rows.column = a.row
+            if m.mode == Mode.Draft && a.row == 3 { m.rows.column = 4 }
+            m.rows.descending = a.value == 1
+            list(m,true)
+        }
+        kit.ActionKind.Answer => {
+            if a.value == 1 && a.id == Id.Clash { save(m,w,&m.suggested) }
+            if a.value == 1 && a.id == Id.Leaving { kit.close_now(w) }
+        }
+        _ => {}
+    }
+}

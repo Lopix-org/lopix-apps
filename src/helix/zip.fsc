@@ -1,0 +1,251 @@
+// ZIP indexing. Offsets and sizes stay signed so that impossible ZIP64 values
+// fail before they can participate in arithmetic. No payload is read here.
+import std.mem
+import std.math
+import shared.disk as disk
+import shared.names as names
+import shared.words as words
+import shared.bag
+import lopix.ui.long_pick as pick
+import helix.catalog as cat
+
+const LOCAL = 0x04034b50
+const CENTRAL = 0x02014b50
+const END = 0x06054b50
+const WIDE_END = 0x06064b50
+const LOCATOR = 0x07064b50
+const DESCRIPTOR = 0x08074b50
+const MAX32 = 0xffffffff
+const BAD = cat.BROKEN
+const TAIL = 65535+22
+struct Index { count: i64, begin: i64, end: i64 }
+fn read(fd: i64, at: i64, buf: *u8, len: i64) -> bool {
+    var pos = 0
+    while pos < len {
+        let got = @syscall(17,fd,buf+pos,len-pos,at+pos)
+        if got == -4 { continue }
+        if got <= 0 { return false }
+        pos += got
+    }
+    return true
+}
+fn short(b: *const u8) -> i64 { return b[0] as i64 | b[1] as i64 << 8 }
+fn word(b: *const u8) -> i64 { return short(b) | short(b+2) << 16 }
+fn wide(b: *const u8) -> i64 { return word(b) | word(b+4) << 32 }
+fn find(fd: i64, size: i64, idx: *Index) -> i64 {
+    if size < 22 { return cat.NOT_ZIP }
+    let tail = heap_alloc(TAIL)
+    if tail == null { return disk.NO_MEMORY }
+    defer heap_free(tail)
+    let len = min_i64(size,TAIL)
+    if !read(fd,size-len,tail,len) { return BAD }
+    var at = len-22
+    while at >= 0 && (word(tail+at) != END || short(tail+at+20) != len-at-22) { at -= 1 }
+    if at < 0 { return cat.NOT_ZIP }
+    let end = tail+at
+    if word(end+4) != 0 || short(end+8) != short(end+10) { return cat.SPLIT }
+    var count = short(end+10)
+    var bytes = word(end+12)
+    var start = word(end+16)
+    var stop = size-len+at
+    var locator: [20]u8
+    if stop >= 20 && read(fd,stop-20,&locator,20) && word(&locator) == LOCATOR {
+        if word(&locator[4]) != 0 || word(&locator[16]) != 1 { return cat.SPLIT }
+        let off = wide(&locator[8])
+        var rec: [56]u8
+        if off < 0 || off > stop-76 || !read(fd,off,&rec,56) || word(&rec) != WIDE_END || wide(&rec[4]) != stop-off-32 { return BAD }
+        if wide(&rec[16]) != 0 || wide(&rec[24]) != wide(&rec[32]) { return cat.SPLIT }
+        if (count != 65535 && count != wide(&rec[32])) || (bytes != MAX32 && bytes != wide(&rec[40])) ||
+            (start != MAX32 && start != wide(&rec[48])) { return BAD }
+        count = wide(&rec[32]); bytes = wide(&rec[40]); start = wide(&rec[48]); stop = off
+    }
+    if start < 0 || bytes < 0 || count < 0 || start > stop || bytes != stop-start || count > bytes/47 { return BAD }
+    if count > pick.PICK_LIMIT { return cat.OVER }
+    *idx = Index { count:count,begin:start,end:stop }
+    return 0
+}
+
+// The ZIP64 extra supplies only fields whose old slot has the maximum value.
+struct Sizes { size: i64, packed: i64, local: i64, volume: i64 }
+fn extend(b: *const u8, len: i64, s: *Sizes) -> i64 {
+    if s.size != MAX32 && s.packed != MAX32 && s.local != MAX32 && s.volume != 65535 {
+        if s.volume != 0 { return cat.SPLIT }
+        return 0
+    }
+    var at = 0
+    while len-at >= 4 {
+        let tag = short(b+at)
+        let n = short(b+at+2)
+        at += 4
+        if n > len-at { return BAD }
+        if tag != 1 { at += n; continue }
+        let limit = at+n
+        for item in [&s.size,&s.packed,&s.local] {
+            if *item != MAX32 { continue }
+            if limit-at < 8 { return BAD }
+            *item = wide(b+at)
+            if *item < 0 { return BAD }
+            at += 8
+        }
+        if s.volume == 65535 {
+            if limit-at < 4 { return BAD }
+            s.volume = word(b+at)
+        }
+        if s.volume != 0 { return cat.SPLIT }
+        return 0
+    }
+    return BAD
+}
+fn date(raw: i64) -> i64 {
+    if raw == 0 { return 0 }
+    var t = words.Clock { year:((raw >> 25)+80) as i32,month:((raw >> 21 & 15)-1) as i32,day:(raw >> 16 & 31) as i32,
+        hour:(raw >> 11 & 31) as i32,min:(raw >> 5 & 63) as i32,sec:((raw & 31)*2) as i32,summer:-1 }
+    return words.mktime(&t)*1000000000
+}
+fn dos(ns: i64) -> i64 {
+    let t = words.split(ns)
+    if t.year < 80 || t.year > 207 { return 0x210000 }
+    return (t.year as i64-80) << 25 | (t.month as i64+1) << 21 | t.day as i64 << 16 |
+        t.hour as i64 << 11 | t.min as i64 << 5 | t.sec as i64/2
+}
+fn descriptor(fd: i64, pos: i64, end: i64, n: *cat.Node, big: bool) -> i64 {
+    var d: [24]u8
+    let room = min_i64(24,end-pos)
+    if room < 12 || !read(fd,pos,&d,room) { return BAD }
+    // A CRC can itself be the optional signature.
+    for off in [0,4] {
+        if off != 0 && word(&d) != DESCRIPTOR { break }
+        if word(&d[off]) != n.crc as i64 { continue }
+        if !big && room >= off+12 && word(&d[off+4]) == n.packed && word(&d[off+8]) == n.size { n.end = pos+off+12; return 0 }
+        if room >= off+20 && wide(&d[off+4]) == n.packed && wide(&d[off+12]) == n.size { n.end = pos+off+20; return 0 }
+    }
+    return BAD
+}
+fn local(fd: i64, end: i64, n: *cat.Node, file: []const u8, extra: *u8) -> i64 {
+    var h: [30]u8
+    if n.local < 0 || n.local > end-30 || !read(fd,n.local,&h,30) || word(&h) != LOCAL { return BAD }
+    if short(&h[6]) != n.flags || short(&h[8]) != n.method || short(&h[26]) != file.len { return BAD }
+    let extra_len = short(&h[28])
+    let start = n.local+30
+    if file.len+extra_len > end-start { return BAD }
+    if !read(fd,start,extra,file.len) || mem_cmp_bytes(extra,file.ptr,file.len) != 0 { return BAD }
+    n.data = start+file.len+extra_len
+    if n.packed > end-n.data { return BAD }
+    n.end = n.data+n.packed
+    var s = Sizes { packed:word(&h[18]),size:word(&h[22]) }
+    let big = s.size == MAX32 || s.packed == MAX32
+    if big {
+        if !read(fd,start+file.len,extra,extra_len) { return BAD }
+        let bad = extend(extra,extra_len,&s)
+        if bad != 0 { return bad }
+    }
+    let crc = word(&h[14])
+    if (n.flags & 8) != 0 {
+        if (crc != 0 && crc != n.crc as i64) || (s.packed != 0 && s.packed != n.packed) || (s.size != 0 && s.size != n.size) { return BAD }
+        return descriptor(fd,n.data+n.packed,end,n,big)
+    }
+    if s.size != n.size || s.packed != n.packed || crc != n.crc as i64 { return BAD }
+    return 0
+}
+// A central directory may list its members in any order. A payload must
+// never double as the header, body or descriptor of another member.
+fn down(a: **cat.Node, at: i64, count: i64) {
+    var i = at
+    while 2*i+1 < count {
+        var k = 2*i+1
+        if k+1 < count && a[k+1].local < a[k].local { k += 1 }
+        if a[i].local <= a[k].local { return }
+        let swap = a[i]; a[i] = a[k]; a[k] = swap
+        i = k
+    }
+}
+fn check_order(c: *const cat.Catalog, count: i64, p: *cat.Progress) -> i64 {
+    let a = new_places(count) as **cat.Node
+    if a == null { return disk.NO_MEMORY }
+    defer heap_free(a as *u8)
+    var n = 0
+    for i in 0..c.count {
+        let member = c.list[i]
+        if member.real { a[n] = member; n += 1 }
+    }
+    for i in 0..n/2 rev { down(a,i,n) }
+    var end = 0
+    while n > 0 {
+        if cat.stopped(p) { return cat.STOPPED }
+        if a[0].local < end { return BAD }
+        end = a[0].end
+        n -= 1
+        a[0] = a[n]
+        down(a,0,n)
+    }
+    return 0
+}
+fn records(c: *cat.Catalog, fd: i64, idx: *const Index, p: *cat.Progress) -> i64 {
+    let extra = heap_alloc(65536)
+    if extra == null { return disk.NO_MEMORY }
+    defer heap_free(extra)
+    var file: [4096]u8
+    var at = idx.begin
+    var furthest = 0
+    var unordered = false
+    for i in 0..idx.count {
+        if cat.stopped(p) { return cat.STOPPED }
+        var h: [46]u8
+        if idx.end-at < 46 || !read(fd,at,&h,46) || word(&h) != CENTRAL { return BAD }
+        let flags = short(&h[8])
+        let method = short(&h[10])
+        if (flags & 0x2041) != 0 { return cat.ENCRYPTED }
+        if (method != 0 && method != 8) || (flags & ~0x80e) != 0 { return cat.METHOD }
+        let len = short(&h[28])
+        let extra_len = short(&h[30])
+        let rest = len+extra_len+short(&h[32])
+        at += 46
+        if len == 0 || len >= names.PATH_MAX || rest > idx.end-at { return BAD }
+        if !read(fd,at,&file,len) || !read(fd,at+len,extra,extra_len) { return BAD }
+        at += rest
+        var s = Sizes { packed:word(&h[20]),size:word(&h[24]),local:word(&h[42]),volume:short(&h[34]) }
+        let err = extend(extra,extra_len,&s)
+        if err != 0 { return err }
+        if method == 0 && s.size != s.packed { return BAD }
+        let attr = word(&h[38])
+        let kind = attr >> 28
+        if (kind != 0 && kind != 4 && kind != 8) || (attr & 8) != 0 { return disk.SPECIAL }
+        var end = len
+        let slash = file[len-1] == '/'
+        if slash { end -= 1 }
+        let folder = slash || kind == 4 || (attr & 16) != 0
+        let crc = word(&h[16]) as u32
+        if folder && (kind == 8 || s.size != 0 || crc != 0) { return BAD }
+        var n: *cat.Node
+        let put = cat.add(c,file[..end],folder,&n)
+        if put != 0 { return put }
+        n.changed = date(word(&h[12]))
+        n.method = method; n.flags = flags; n.local = s.local
+        n.size = s.size; n.packed = s.packed; n.crc = crc
+        if folder { n.folder_bytes = s.packed }
+        let bad = local(fd,idx.begin,n,file[..len],extra)
+        if bad != 0 { return bad }
+        if n.local < furthest { unordered = true }
+        furthest = n.end
+    }
+    if at != idx.end { return BAD }
+    if unordered {
+        let err = check_order(c,idx.count,p)
+        if err != 0 { return err }
+    }
+    return cat.totals(c)
+}
+fn load(c: *cat.Catalog, path: *const u8, p: *cat.Progress) -> i64 {
+    names.path_set(&c.archive,path[..str_len(path)])
+    if c.archive.cut { return disk.NAME_TOO_LONG }
+    let fd = cat.open_source(path,false)
+    if fd < 0 { return -fd }
+    defer disk.shut(fd)
+    if disk.look_at(fd,&c.original) != 0 || c.original.kind != disk.Kind.File { return disk.SPECIAL }
+    var idx: Index
+    let bad = find(fd,c.original.size,&idx)
+    if bad != 0 { return bad }
+    let err = records(c,fd,&idx,p)
+    if !cat.unchanged(fd,&c.original,path) { return disk.CHANGED }
+    return err
+}

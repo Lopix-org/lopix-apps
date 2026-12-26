@@ -1,0 +1,94 @@
+// A single restricted child handles all compressed payloads of one job.
+// Input is a read-only ZIP on descriptor 0. Descriptor 1 is a packet socket.
+// The child never gets an output path or a writable file descriptor.
+import std.math
+import std.mem
+import std.process
+import lopix.pictures.fence as fence
+import lopix.pictures.helper as picture
+import lopix.compression.stream as codec
+import shared.children as children
+import shared.disk as disk
+import helix.catalog as cat
+
+const OPTION = "--helix-inflate"
+const CHUNK = 32768
+struct Request { at: i64, packed: i64, size: i64 }
+struct Reader { at: *const u8, left: i64 }
+fn input(data: *void, to: *u8, want: i64) -> i64 {
+    let r = data as *Reader
+    let n = min_i64(want,r.left)
+    mem_copy_bytes(to,r.at,n)
+    r.at += n
+    r.left -= n
+    return n
+}
+fn send(data: *void, from: *const u8, len: i64) -> bool {
+    var i = 0
+    while i < len {
+        let n = min_i64(CHUNK,len-i)
+        if @syscall(1,1,from+i,n) != n { return false }
+        i += n
+    }
+    return true
+}
+fn serve() -> i64 {
+    @syscall(436,3,0xffffffff,0)
+    var file: disk.Info
+    if disk.look_at(0,&file) != 0 || file.kind != disk.Kind.File || file.size < 1 { return 1 }
+    let base = @syscall(9,0,file.size,1,2,0,0)
+    if base < 0 { return 1 }
+    @syscall(3,0)
+    if !fence.fence_memory(picture.used()+64*1024*1024) || !fence.fence(false) { return 1 }
+    var r: Request
+    while @syscall(0,1,&r,sizeof(Request)) == sizeof(Request) {
+        if r.at < 0 || r.at > file.size || r.packed < 0 || r.packed > file.size-r.at || r.size < 0 { return 1 }
+        var src = Reader { at:(base as *const u8)+r.at,left:r.packed }
+        var s = codec.Stream { data:&src as *void,read:input,write:send,input:r.packed,limit:r.size }
+        if !codec.inflate(&s) || s.written != r.size || s.consumed != r.packed { return 1 }
+        if @syscall(1,1,"!",1) != 1 { return 1 }
+    }
+    return 0
+}
+
+struct Child { process: *Process, fd: i64 }
+fn launch(h: *Child, archive: i64) -> bool {
+    var pair: [2]i32
+    if @syscall(53,1,0x80005,0,&pair) != 0 { return false }
+    let argv = ["/proc/self/exe",OPTION]
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:archive,stdout_mode:PROC_STDIO_FD,stdout_fd:pair[1] as i64,stderr_mode:PROC_STDIO_NULL }
+    h.process = children.spawn(argv[..],&opts)
+    disk.shut(pair[1] as i64)
+    h.fd = pair[0] as i64
+    if h.process == null { disk.shut(h.fd); return false }
+    return true
+}
+fn close(h: *Child) {
+    if h.process == null { return }
+    disk.shut(h.fd)
+    let _ = proc_kill(h.process)
+    var status: ProcStatus
+    children.wait(h.process,&status)
+    *h = Child {}
+}
+struct Poll { fd: i32, events: i16, got: i16 }
+fn receive(h: *Child, out: *u8, p: *cat.Progress) -> i64 {
+    var poll = Poll { fd:h.fd as i32,events:1 }
+    var quiet = 0
+    loop {
+        if cat.stopped(p) { return -cat.STOPPED }
+        let ok = @syscall(7,&poll,1,100)
+        if ok == -4 { continue }
+        if ok == 0 && quiet < 300 { quiet += 1; continue }
+        if ok <= 0 { return -cat.BROKEN }
+        let n = @syscall(45,h.fd,out,CHUNK,0x20,0,0)
+        if n == -4 { continue }
+        if n <= 0 || n > CHUNK { return -cat.BROKEN }
+        return n
+    }
+}
+fn begin(h: *Child, archive: i64, n: *const cat.Node) -> bool {
+    if h.process == null && !launch(h,archive) { return false }
+    let r = Request { at:n.data,packed:n.packed,size:n.size }
+    return @syscall(44,h.fd,&r,sizeof(Request),0x4000,0,0) == sizeof(Request)
+}

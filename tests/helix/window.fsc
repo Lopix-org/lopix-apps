@@ -1,0 +1,173 @@
+// Real ZIP jobs, pickers, conflicts and review panels without a display.
+import std.mem
+import std.os
+import explorer.world as world
+import help.check as t
+import helix.inflate as helper
+import helix.job as job
+import helix.window as ui
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.config.values as values
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.long_rows
+import shared.names as names
+import shared.text as txt
+
+var app: kit.App
+var m: *ui.Model
+var w: *kit.Window
+var out: *const u8
+const NOTE = "Train at eight, home by four.\n"
+const FOLDER = "/tmp/home/Trip"
+const ZIP = "/tmp/home/Trip.zip"
+
+fn again() { kit.refresh(w); trial.settle(w) }
+fn idle() -> bool {
+    for i in 0..5000 {
+        rounds.messages(&app)
+        trial.settle(w)
+        if m.task.kind == job.Kind.Idle { return true }
+        os_sleep_ms(1)
+    }
+    t.check(false,"worker completed")
+    return false
+}
+fn picture(name: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
+    again()
+    t.check(trial.picture(w,&path),name)
+}
+fn exercise() {
+    picture("helix-empty")
+    trial.key(w,'n',COMMAND_CTRL)
+    let picked = [FOLDER]
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,picked[..]),"add a folder")
+    if !idle() { return }
+    t.check(m.mode == ui.Mode.Draft && m.book.count == 7 && m.rows.count == 1,"scanned the tree")
+    trial.key(w,'s',COMMAND_CTRL)
+    t.check(kit.panel_open(w,ui.Id.Panel) && !world.there(ZIP),"review creation before writing")
+    t.same(ui.typed(&m.leaf),"Trip.zip","default name")
+    t.same(ui.typed(&m.location),"/tmp/home","default destination")
+    picture("helix-create")
+    t.check(trial.submit(w,false),"create by pressing Enter")
+    if !idle() { return }
+    t.check(world.there(ZIP) && m.mode == ui.Mode.Archive && m.done != null,"created and opened ZIP")
+    t.same(m.title[..str_len(&m.title)],"Trip.zip – Helix","window title")
+    if m.mode != ui.Mode.Archive { return }
+    trial.click(w,ui.Id.Dismiss,1)
+    let enter = kit.Action { kind:kit.ActionKind.Press,id:ui.Id.Files,row:1 }
+    ui.act(m as *void,w,&enter); again()
+    t.check(m.rows.count == 5 && m.folder != null,"inside Trip")
+    picture("helix")
+    trial.key(w,'f',COMMAND_CTRL)
+    trial.type_text(w,"NOTES"[..])
+    t.check(m.searching && m.rows.count == 1,"filter by name")
+    trial.key(w,0xff1b,0)
+    t.check(m.searching && m.rows.count == 5,"clear the filter first")
+    trial.key(w,0xff1b,0)
+    t.check(!m.searching && m.rows.count == 5,"leave search")
+    if m.rows.count != 5 { return }
+    long_go(&m.list,0); again()
+    let sort = kit.Action { kind:kit.ActionKind.Sort,id:ui.Id.Files,row:2,value:1 }
+    ui.act(m as *void,w,&sort); again()
+    t.check(m.rows.descending && long_selected(&m.list,0) && m.rows.order[0].folder,"sort preserves selection")
+    trial.key(w,'e',COMMAND_CTRL)
+    t.check(kit.panel_open(w,ui.Id.Panel),"extract panel")
+    layouts.put_text(&m.leaf,"../")
+    again()
+    trial.submit(w,false)
+    t.check(m.wrong != null && kit.panel_open(w,ui.Id.Panel),"bad destination stays in review")
+    layouts.put_text(&m.leaf,"Selection")
+    m.wrong = null
+    again()
+    picture("helix-extract")
+    trial.click(w,ui.Id.Commit,1)
+    if !idle() { return }
+    t.check(world.has("/tmp/home/Selection/Trip/Maps/Route.txt",NOTE) && !world.there("/tmp/home/Selection/Trip/Notes.txt"),"selected folder only")
+    trial.key(w,0xff52,COMMAND_ALT)
+    t.check(m.folder == null,"go up")
+    trial.key(w,'e',COMMAND_CTRL)
+    trial.submit(w,false)
+    if !idle() { return }
+    let title = trial.question(w)
+    t.check(title != null && str_equal(title,"This name already exists"),"ask on a name clash")
+    picture("helix-clash")
+    trial.answer(w,1)
+    if !idle() { return }
+    t.check(world.has("/tmp/home/Trip (2)/Trip/Notes.txt",NOTE) && world.has("/tmp/home/Trip/Notes.txt",NOTE),"keep both")
+    ui.open(m,w,"/tmp/home/Trip/Notes.txt")
+    if !idle() { return }
+    t.check(m.error != 0 && m.mode == ui.Mode.Archive && m.rows.count == 1,"failure leaves previous archive open")
+    picture("helix-error")
+    let dropped = [ZIP]
+    t.check(trial.drop(w,0,0,dropped[..],""[..],kit.DropKind.Copy),"accept a dropped ZIP")
+    if !idle() { return }
+    t.check(m.error == 0 && m.mode == ui.Mode.Archive,"drop opens the ZIP")
+    // Reproduce an Explorer launch where placement finishes after the scan.
+    w.native.active = false
+    m.prompt = true
+    ui.add(m,w,picked[..],false,false)
+    if !idle() { return }
+    t.check(m.waiting && !kit.panel_open(w,ui.Id.Panel),"unfocused scan releases worker before review")
+    w.native.active = true
+    trial.ring(w,ui.Id.Review)
+    t.check(kit.panel_open(w,ui.Id.Panel),"review after placement")
+    trial.click(w,ui.Id.Browse,1)
+    let chosen = ["/other"]
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,chosen[..]),"pick destination folder")
+    t.same(ui.typed(&m.location),"/other","folder picker result")
+    trial.key(w,0xff1b,0)
+    t.check(!kit.panel_open(w,ui.Id.Panel) && !world.there("/other/Trip.zip"),"cancel leaves destination untouched")
+    let files = ["/tmp/home/Trip/Notes.txt"]
+    t.check(trial.drop(w,0,0,files[..],""[..],kit.DropKind.Copy),"add to draft by dropping")
+    if !idle() { return }
+    t.check(m.rows.count == 2,"both inputs in draft")
+    if m.rows.count == 2 {
+        long_go(&m.list,1); again()
+        trial.key(w,0xffff,0)
+        if !idle() { return }
+        t.check(m.rows.count == 1 && world.has(files[0],NOTE),"remove from draft leaves original untouched")
+    }
+    // Closing a write asks for a decision before teardown, even if the worker
+    // completes in the same event round.
+    names.path_set(&m.task.path,"/other/Closing.zip"[..])
+    ui.launch(m,w,job.Kind.Create)
+    t.check(!ui.closing(m as *void,w),"writing blocks an immediate close")
+    job.stop(&m.task)
+    again()
+    t.check(trial.question(w) != null,"close asks before discarding unfinished work")
+    trial.answer(w,0)
+    idle()
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
+    world.safe()
+    world.folder("/tmp/home/Trip/Maps")
+    world.file("/tmp/home/Trip/Maps/Route.txt",NOTE)
+    world.file("/tmp/home/Trip/Notes.txt",NOTE)
+    world.file("/tmp/home/Trip/Itinerary.pdf","Planning")
+    world.file("/tmp/home/Trip/Valley.png","The view")
+    world.file("/tmp/home/Trip/Expenses.csv","Day,Amount\n1,36\n2,42")
+    var light = false
+    var scale = 100
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    var style: kit.Style
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    m = ui.new_model()
+    if m == null { return 1 }
+    var p = ui.program()
+    p.style = &style
+    w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
+    if w == null { return 1 }
+    exercise()
+    trial.close(w)
+    ui.sweep()
+    return t.result()
+}

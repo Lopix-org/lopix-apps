@@ -1,0 +1,232 @@
+// End-to-end checks on generated files only. The descriptor and sparse ZIP64
+// fixtures are laid out by hand, independently of the app's encoder.
+import std.mem
+import std.os
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import helix.catalog as cat
+import helix.draft as draft
+import helix.job as job
+import helix.zip as zip
+import helix.output as output
+import helix.inflate as helper
+import explorer.world as world
+import help.check as t
+
+const EXAMPLE = "/tmp/example.zip"
+const OUT = "/tmp/target/restored"
+const EMPTY = "/tmp/target"
+const N = 5*1024*1024+433
+
+fn give(c: *cat.Catalog, path: *const u8, folder: bool) -> i64 {
+    var p: cat.Progress
+    var next: [256]u8
+    return output.save(c,path,folder,&next,&p)
+}
+fn scan(c: *cat.Catalog, path: *const u8) -> i64 {
+    var b: Bag
+    defer bag_close(&b)
+    t.check(bag_add(&b,path[..str_len(path)]),"source")
+    var p: cat.Progress
+    return draft.scan(c,&b,&p)
+}
+fn read(c: *cat.Catalog, path: *const u8) -> i64 {
+    var p: cat.Progress
+    return zip.load(c,path,&p)
+}
+fn bad(raw: []const u8, reason: i64, message: *const u8) {
+    world.bytes(EXAMPLE,raw)
+    var c: cat.Catalog
+    defer cat.close(&c)
+    t.check(read(&c,EXAMPLE) == reason,message)
+}
+fn little(b: *u8, n: i64, len: i64) {
+    for i in 0..len { b[i] = (n >> (8*i)) as u8 }
+}
+// D/a = "abc", raw fixed-code DEFLATE, signature before data descriptor.
+fn sample(b: *u8) {
+    little(b,0x04034b50,4); b[4] = 20; b[6] = 8; b[8] = 8; b[26] = 3
+    mem_copy_bytes(b+30,"D/a",3)
+    little(b+33,0x064a4c4b,5)
+    little(b+38,0x08074b50,4); little(b+42,0x352441c2,4); b[46] = 5; b[50] = 3
+    little(b+54,0x02014b50,4); b[58] = 20; b[60] = 20; b[62] = 8; b[64] = 8
+    little(b+70,0x352441c2,4); b[74] = 5; b[78] = 3; b[82] = 3
+    mem_copy_bytes(b+100,"D/a",3)
+    little(b+103,0x06054b50,4); b[111] = 1; b[113] = 1; b[115] = 49; b[119] = 54
+}
+fn sparse() {
+    var b: [213]u8
+    sample(&b)
+    let offset = 0x100000600
+    // Add 12 bytes of ZIP64 extra to the central entry and move the trailer.
+    mem_copy_bytes(&b[191],&b[103],22)
+    b[60] = 45; b[84] = 12
+    little(&b[96],0xffffffff,4)
+    little(&b[103],1,2); little(&b[105],8,2); little(&b[107],offset,8)
+    little(&b[115],0x06064b50,4); b[119] = 44; b[127] = 45; b[129] = 45
+    b[139] = 1; b[147] = 1; b[155] = 61; little(&b[163],offset+54,8)
+    little(&b[171],0x07064b50,4); little(&b[179],offset+115,8); b[187] = 1
+    b[203] = 61; little(&b[207],0xffffffff,4)
+    let fd = os_open("/tmp/wide.zip",OS_O_WRONLY_CREAT_TRUNC,0x180)
+    t.check(fd >= 0 && @syscall(18,fd,&b,213,offset) == 213,"create sparse ZIP64")
+    let _ = os_close(fd)
+    var c: cat.Catalog
+    defer cat.close(&c)
+    t.check(read(&c,"/tmp/wide.zip") == 0 && c.count == 2 && c.list[1].local == offset,"64-bit local header offset")
+    if c.count == 2 {
+        t.check(give(&c,"/tmp/wide",true) == 0 && world.has("/tmp/wide/D/a","abc"),"extract over the 4 GiB boundary")
+    }
+}
+// Force the race between the last write and rename, without a timing loop.
+fn interrupted(c: *cat.Catalog, collision: bool) {
+    let dir = cat.open_source(EMPTY,true)
+    if dir < 0 { t.check(false,"destination"); return }
+    defer disk.shut(dir)
+    var name: [64]u8
+    var next: [256]u8
+    let fd = output.stage(dir,true,&name)
+    if fd < 0 { t.check(false,"staging directory"); return }
+    defer disk.shut(fd)
+    var p: cat.Progress
+    t.check(output.extract(c,fd,str_len(OUT),&p) == 0,"finish private tree")
+    if collision { world.file(OUT,"earlier") } else { @atomic_store(&p.stop,1,seq_cst) }
+    let before = output.publish(c,dir,&name,fd,"restored",true,&next,&p,0)
+    if collision {
+        t.check(before == disk.THERE && str_equal(&next,"restored (2)") && world.has(OUT,"earlier"),"late collision leaves the other file intact")
+        disk.remove(dir,"restored",false)
+    } else { t.check(before == cat.STOPPED,"stop after all writes") }
+    t.check(world.tree(EMPTY) == 0,"private output cleaned up")
+}
+fn fixtures() {
+    var b: [125]u8
+    sample(&b)
+    world.bytes(EXAMPLE,b[..])
+    var c: cat.Catalog
+    t.check(read(&c,EXAMPLE) == 0 && c.count == 2 && !c.list[0].real,"implicit folder and descriptor")
+    if c.count == 2 {
+        t.check(give(&c,"/tmp/sample",true) == 0 && world.has("/tmp/sample/D/a","abc"),"independent DEFLATE member")
+        interrupted(&c,true)
+        interrupted(&c,false)
+        world.file(EXAMPLE,"new data")
+        t.check(give(&c,OUT,true) == disk.CHANGED && world.tree(EMPTY) == 0,"changed ZIP leaves no temporary folder")
+    }
+    cat.close(&c)
+    bad(b[..124],cat.NOT_ZIP,"missing end byte")
+    b[62] = 9; bad(b[..],cat.ENCRYPTED,"encrypted"); b[62] = 8
+    b[64] = 12; bad(b[..],cat.METHOD,"unknown method"); b[64] = 8
+    b[107] = 1; bad(b[..],cat.SPLIT,"split ZIP"); b[107] = 0
+    b[95] = 0xa1; bad(b[..],disk.SPECIAL,"symbolic link"); b[95] = 0
+    b[30] = 'F'; bad(b[..],cat.BROKEN,"mismatched local path"); b[30] = 'D'
+    b[50] = 9; bad(b[..],cat.BROKEN,"incorrect descriptor"); b[50] = 3
+    b[102] = 0; bad(b[..],cat.UNSAFE,"embedded NUL"); b[102] = 'a'
+    mem_copy_bytes(&b[100],"/xx",3); bad(b[..],cat.UNSAFE,"absolute member")
+    mem_copy_bytes(&b[100],"D/a",3)
+    // Encoded data is deliberately untouched when browsing.
+    for i in 0..2 {
+        if i == 0 { b[33] = 7 }
+        else { b[33] = 0x4b; b[70] = 0; b[42] = 0 }
+        world.bytes(EXAMPLE,b[..])
+        t.check(read(&c,EXAMPLE) == 0,"index only")
+        if c.count == 2 {
+            t.check(give(&c,OUT,true) == cat.BROKEN && world.tree(EMPTY) == 0,"broken stream or incorrect CRC removes all output")
+        }
+        cat.close(&c)
+    }
+    sparse()
+}
+fn paths() {
+    var n: *cat.Node
+    var c: cat.Catalog
+    defer cat.close(&c)
+    for path in ["/start","../x","a//b","a/./b","a/../b","a\\b","C:/drive",""] {
+        t.check(cat.add(&c,path[..str_len(path)],false,&n) == cat.UNSAFE,"invalid path")
+    }
+    t.check(cat.add(&c,"a/b"[..],false,&n) == 0 && cat.add(&c,"a/b"[..],false,&n) == cat.DUPLICATE,"duplicate leaf")
+    t.check(cat.add(&c,"a/b/c"[..],false,&n) == cat.DUPLICATE,"file as folder")
+    t.check(cat.add(&c,"a"[..],false,&n) == cat.DUPLICATE,"folder as file")
+    t.check(cat.add(&c,"a"[..],true,&n) == 0 && cat.add(&c,"a"[..],true,&n) == cat.DUPLICATE,"implicit then explicit directory")
+    let raw = [0xfeu8]
+    let other = [0xffu8]
+    var left: [8]u8
+    var right: [8]u8
+    names.shown(raw[..],left[..]); names.shown(other[..],right[..])
+    let one = cat.add(&c,raw[..],false,&n)
+    let first = n
+    let two = cat.add(&c,other[..],false,&n)
+    t.check(one == 0 && two == 0 && n != first && str_equal(&left,&right),"same display name preserves two raw members")
+}
+fn roundtrip() {
+    let d = heap_alloc(N)
+    if d == null { t.check(false,"test data"); return }
+    defer heap_free(d)
+    for i in 0..N { d[i] = (i%11) as u8 }
+    world.folder("/tmp/src/Leipzig/空")
+    world.file("/tmp/src/Leipzig/weiß","")
+    world.bytes("/tmp/src/a",d[..N])
+    var seed = 1234u32
+    for i in 0..345679 { seed = seed*1664525+1013904223; d[i] = (seed >> 24) as u8 }
+    world.bytes("/tmp/src/b",d[..345679])
+    var c: cat.Catalog
+    t.check(scan(&c,"/tmp/src") == 0,"scan nested tree")
+    t.check(give(&c,"/tmp/src.zip",false) == 0,"create ZIP")
+    t.check(give(&c,"/tmp/src.zip",false) == disk.THERE,"never replace ZIP")
+    cat.close(&c)
+    t.check(read(&c,"/tmp/src.zip") == 0 && c.count == 6,"read files and empty directories")
+    defer cat.close(&c)
+    if c.count != 6 { return }
+    for i in 0..c.count {
+        let n = c.list[i]
+        if str_equal(n.name,"a") { t.check(n.method == 8 && n.packed < n.size/10,"repetitive data compressed") }
+        if str_equal(n.name,"b") { t.check(n.method == 0 && n.packed == n.size,"store incompressible data") }
+    }
+    t.check(give(&c,"/small/big",true) == disk.FULL && world.tree("/small") == 0,"insufficient space")
+    t.check(give(&c,"/tmp/out",true) == 0,"extract")
+    t.check(world.there("/tmp/out/src/Leipzig/weiß") && world.there("/tmp/out/src/Leipzig/空"),"UTF-8 and empty entries")
+    let a = t.whole_file("/tmp/out/src/a")
+    let b = t.whole_file("/tmp/out/src/b")
+    if a.ptr != null {
+        var same = a.len == N
+        for i in 0..a.len { if a[i] != (i%11) as u8 { same = false; break } }
+        t.check(same,"multi-block round trip")
+        heap_free(a.ptr)
+    } else { t.check(false,"missing compressed file") }
+    t.check(b.len == 345679 && mem_cmp_bytes(b.ptr,d,b.len) == 0,"random byte round trip")
+    if b.ptr != null { heap_free(b.ptr) }
+    var j = job.Job { kind:job.Kind.Extract,book:&c }
+    names.path_set(&j.path,OUT[..])
+    job.stop(&j)
+    job.work(&j)
+    t.check(j.error == cat.STOPPED && world.tree(EMPTY) == 0,"cancel before work")
+    job.clear(&j)
+    world.file("/tmp/out/kept","original")
+    t.check(give(&c,"/tmp/out",true) == disk.THERE && world.has("/tmp/out/kept","original"),"never merge into existing trees")
+    t.check(world.symlink("/tmp/out","/tmp/link") == 0,"symbolic destination")
+    t.check(give(&c,"/tmp/link/wrong",true) != 0 && !world.there("/tmp/out/wrong"),"do not follow links into destination")
+}
+fn changed() {
+    var c: cat.Catalog
+    world.file("/tmp/source","first")
+    t.check(scan(&c,"/tmp/source") == 0,"record source")
+    world.file("/tmp/source","different")
+    t.check(give(&c,"/tmp/target/changed.zip",false) == disk.CHANGED && world.tree(EMPTY) == 0,"changed source")
+    cat.close(&c)
+    t.check(scan(&c,"/tmp/link") == disk.SPECIAL,"link rejected when adding")
+    cat.close(&c)
+    world.folder("/tmp/original")
+    world.file("/tmp/original/item","one")
+    t.check(scan(&c,"/tmp/original/item") == 0,"scan before parent substitution")
+    t.check(@syscall(82,"/tmp/original","/tmp/away") == 0 && world.symlink("/tmp/away","/tmp/original") == 0,"replace ancestor with link")
+    t.check(give(&c,"/tmp/target/link.zip",false) != 0 && world.tree(EMPTY) == 0 && world.has("/tmp/away/item","one"),"do not follow substituted parent")
+    cat.close(&c)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
+    world.safe()
+    world.folder(EMPTY)
+    paths()
+    fixtures()
+    roundtrip()
+    changed()
+    return t.result()
+}

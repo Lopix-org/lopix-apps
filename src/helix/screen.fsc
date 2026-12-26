@@ -1,0 +1,272 @@
+// Helix uses the same path, list, work and question surfaces as Explorer.
+import std.mem
+import std.math
+import shared.brand as brand
+import shared.names as names
+import shared.text as txt
+import shared.words as words
+import helix.window
+import helix.catalog as cat
+import helix.job as job
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.kinds as kinds
+import lopix.files.pictures as pictures
+import lopix.theme.metrics
+import lopix.ui.commands as strip
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.push_button as push
+
+const LOGO = @embed_bytes("../../data/org.lopix.Helix.svg")
+fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) { brand.paint(c,a,LOGO) }
+fn welcome(w: *kit.Window, room: Box) {
+    let gap = kit.gap(w)
+    let line = kit.line(w)
+    let size = 2*line-gap
+    let title = "Open or create an archive"
+    let note = "Drop a ZIP to look inside or files to pack."
+    var r = room
+    kit.pane(w)
+    layouts.ground(w,room,layouts.Ground { tone:layouts.Tone.Deep })
+    if r.h > size+3*line+3*gap {
+        kit.cut_top(w,&r,(r.h-size-3*line-3*gap)/2)
+        let box = kit.cut_top(w,&r,size)
+        kit.drawing(w,Box { x:box.x+(box.w-size)/2,y:box.y,w:size,h:size },logo,null)
+        kit.cut_top(w,&r,gap)
+    }
+    let head = kit.cut_top(w,&r,line)
+    layouts.mark(w,head,layouts.Mark { name:title,style:TypeRole.Title,center:true,tone:layouts.Tone.Deep })
+    layouts.speak(w,Id.Prompt,1,at.NativeRole.Heading,title,head)
+    let body = kit.cut_top(w,&r,line)
+    layouts.mark(w,body,layouts.Mark { name:note,style:TypeRole.Body,ink:layouts.Ink.Sub,center:true,tone:layouts.Tone.Deep })
+    layouts.speak(w,Id.Prompt,2,at.NativeRole.Label,note,body)
+    kit.cut_top(w,&r,2*gap)
+    let buttons = [layouts.Button { id:Id.Open,name:"Open…",primary:true },layouts.Button { id:Id.New,name:"New archive…" }]
+    layouts.button_rows(w,r,buttons[..],layouts.Shape { high:line,gap:gap },true,true)
+}
+
+fn menu(m: *Model, w: *kit.Window, context: bool) {
+    var items: [8]menus.MenuItem
+    var n = 0
+    if m.mode == Mode.Draft {
+        items[n] = menus.MenuItem { target:kit.key(Id.Add,1),name:"Add files…",icon:icons.Icon.Plus }; n += 1
+        items[n] = menus.MenuItem { target:kit.key(Id.AddFolder,1),name:"Add folder…",icon:icons.Icon.OpenFolder }; n += 1
+        if m.folder == null && long_selected_count(&m.list) > 0 {
+            items[n] = menus.MenuItem { target:kit.key(Id.Remove,1),name:"Remove from archive",icon:icons.Icon.Minus,shortcut:"Delete" }; n += 1
+        }
+        if m.book.count > 0 {
+            items[n] = menus.MenuItem { target:kit.key(Id.Create,1),name:"Create…",icon:icons.Icon.Save,shortcut:"Ctrl+S" }; n += 1
+        }
+    } else if m.mode == Mode.Archive && m.book.count > 0 {
+        items[n] = menus.MenuItem { target:kit.key(Id.Extract,1),name:"Extract…",icon:icons.Icon.Download,shortcut:"Ctrl+E" }; n += 1
+    }
+    items[n] = menus.MenuItem { target:kit.key(Id.New,1),name:"New archive…",icon:icons.Icon.NewFile,shortcut:"Ctrl+N" }; n += 1
+    items[n] = menus.MenuItem { target:kit.key(Id.Open,1),name:"Open…",icon:icons.Icon.OpenFolder,shortcut:"Ctrl+O" }; n += 1
+    items[n] = menus.MenuItem { target:kit.key(Id.Exit,1),name:"Close",icon:icons.Icon.Close,shortcut:"Ctrl+W" }; n += 1
+    if context { kit.menu(w,0,items[..n]) } else { layouts.open_menu(w,Id.More,items[..n]) }
+}
+fn tools(m: *Model, w: *kit.Window, room: *Box) {
+    var items = [
+        strip.Command { key:kit.key(Id.Open,1),part:strip.CommandPart.Navigation,name:"Open…",icon:icons.Icon.OpenFolder,folds:1 },
+        strip.Command { key:kit.key(Id.New,1),part:strip.CommandPart.Navigation,name:"New archive…",icon:icons.Icon.Plus,folds:2 },
+        strip.Command { key:kit.key(Id.Search,1),part:strip.CommandPart.Context,name:"Search",icon:icons.Icon.Search,toggle:true,on:m.searching },
+        strip.Command { key:kit.key(Id.More,1),part:strip.CommandPart.More,name:"Menu",icon:icons.Icon.Dots }]
+    var button = push.PushButton { name:"Extract…",primary:true }
+    var id = Id.Extract
+    if m.mode == Mode.Draft {
+        items[1].key = kit.key(Id.Add,1); items[1].name = "Add files…"
+        id = Id.Create; button.name = "Create…"
+    }
+    var middle = layouts.toolbar(w,room,items[..],230)
+    let width = kit.button_width(w,button)
+    if middle.w > width + 58 {
+        var reason: *const u8
+        if m.book.count == 0 { reason = "There are no items" }
+        if m.task.kind != job.Kind.Idle { reason = "Wait for the work to finish" }
+        kit.button(w,id,kit.cut_end(w,&middle,width),button,reason)
+        let _ = kit.cut_end(w,&middle,kit.gap(w))
+    }
+    if m.searching {
+        let search = layouts.SearchSpec { name:"Search",placeholder:"Find in this folder" }
+        layouts.search(w,Id.Query,middle,&search,&m.query)
+        return
+    }
+    var depth = 1
+    var p = m.folder
+    while p != null { depth += 1; p = p.parent }
+    let parts = kit.many[*const u8](w,depth)
+    if parts.len != depth { return }
+    parts[0] = &m.name
+    p = m.folder
+    while p != null {
+        depth -= 1
+        var b: [1024]u8
+        let n = names.shown(p.name[..str_len(p.name)],b[..])
+        parts[depth] = kit.text(w,b[..n])
+        p = p.parent
+    }
+    var path = "/"
+    if m.folder != null { path = m.folder.path }
+    let spec = layouts.PathSpec { name:"Folder",parts:parts,icon:icons.Icon.Layers,text:path }
+    layouts.path(w,Id.Path,middle,&spec,&m.path)
+}
+fn ask(data: *void, row: i64, r: *LongRow) {
+    let m = data as *Model
+    if row >= m.rows.count { r.name = ""; return }
+    let n = m.rows.order[row]
+    let raw = n.name[..str_len(n.name)]
+    let _ = names.shown(raw,m.shown[..])
+    r.name = &m.shown
+    r.picture = pictures.picture(kinds.thing(kinds.kind_of(raw,n.folder,false,0)),m.icon_size)
+    var a = txt.Text { at:&m.cells[0],room:128 }
+    words.size_cell(&a,n.size)
+    r.cells[0] = &m.cells[0]
+    var at = 1
+    if m.mode == Mode.Archive {
+        var b = txt.Text { at:&m.cells[1],room:128 }
+        words.size_cell(&b,n.packed)
+        r.cells[1] = &m.cells[1]
+        at += 1
+    }
+    if n.changed > 0 {
+        var c = txt.Text { at:&m.cells[2],room:128 }
+        words.date(&c,n.changed,0)
+        r.cells[at] = &m.cells[2]
+    }
+}
+fn files(m: *Model, w: *kit.Window, room: Box) {
+    m.icon_size = snap_edge(20,w.view.percent)
+    var columns = [LongColumn { name:"Name" },LongColumn { name:"Size",width:100,trailing:true },
+        LongColumn { name:"Packed",width:100,trailing:true },LongColumn { name:"Modified",width:156 }]
+    var sorted = m.rows.column-1
+    var n = 4
+    var empty = "This folder is empty"
+    if m.mode == Mode.Draft {
+        columns[2] = columns[3]; n = 3
+        if sorted == 3 { sorted = 2 }
+        if m.book.count == 0 { empty = "Drop files here or add them with +" }
+    }
+    if m.searching { empty = "No matching items" }
+    if sorted >= 0 && sorted < n {
+        columns[sorted].sort = LongSort.Up
+        if m.rows.descending { columns[sorted].sort = LongSort.Down }
+    }
+    let spec = LongSpec { name:"Files",empty:empty,count:m.rows.count,ask:ask,data:m as *void,columns:columns[..n] }
+    kit.long_list(w,Id.Files,room,&spec,&m.list)
+}
+fn status(m: *Model, w: *kit.Window, room: *Box) {
+    var a: [128]u8
+    var b: [128]u8
+    var s = txt.Text { at:&a,room:128 }
+    var size = txt.Text { at:&b,room:128 }
+    let picked = long_selected_count(&m.list)
+    if picked > 0 { words.count(&s,picked); txt.add(&s," selected") }
+    else { words.many(&s,m.rows.count,"item","items") }
+    words.size(&size,m.book.size)
+    if m.mode == Mode.Archive { txt.add(&size,"   ·   "); words.size(&size,m.book.packed); txt.add(&size," packed") }
+    let ends = [kit.text(w,b[..size.len])]
+    layouts.status(w,Id.Status,room,kit.text(w,a[..s.len]),ends[..])
+}
+fn notices(m: *Model, w: *kit.Window, room: *Box) {
+    if m.task.kind != job.Kind.Idle {
+        var title = "Opening archive…"
+        if m.task.kind == job.Kind.Scan { title = "Adding files…" }
+        if m.task.kind == job.Kind.Create { title = "Creating archive…" }
+        if m.task.kind == job.Kind.Extract { title = "Extracting files…" }
+        if cat.stopped(&m.task.progress) { title = "Stopping…" }
+        let total = @atomic_load(&m.task.progress.total,relaxed)
+        let done = @atomic_load(&m.task.progress.done,relaxed)
+        let buttons = [layouts.Button { id:Id.Stop,name:"Stop" }]
+        let work = layouts.Work { id:Id.Progress,icon:icons.Icon.Layers,title:title,total:total,done:done,busy:total == 0,buttons:buttons[..] }
+        layouts.work(w,room,&work)
+    } else if m.error != 0 {
+        let warning = layouts.Banner { id:Id.News,icon:icons.Icon.Warning,title:cat.reason(m.error),bad:true,close_id:Id.Dismiss }
+        layouts.banner(w,room,&warning)
+    } else if m.done != null {
+        let buttons = [layouts.Button { id:Id.Show,name:"Show in folder" }]
+        let success = layouts.Banner { id:Id.News,icon:icons.Icon.Check,title:m.done,close_id:Id.Dismiss,buttons:buttons[..] }
+        layouts.banner(w,room,&success)
+    }
+}
+fn panel(m: *Model, w: *kit.Window) {
+    let gap = kit.gap(w)
+    let line = kit.line(w)
+    let wide = min_i64(548,w.area.w-2*gap)
+    let saving = m.panel == Panel.Create || m.panel == Panel.Extract
+    var tall = line*3+gap*6
+    if saving { tall += line+gap }
+    if m.wrong != null { tall += line }
+    let box = Box { x:(w.area.w-wide)/2,y:max_i64(0,(w.area.h-tall)/2),w:wide,h:tall }
+    if !kit.question_panel(w,Id.Panel,box) { return }
+    var room = Box { x:box.x+gap*2,y:box.y+gap,w:box.w-gap*4,h:tall-gap }
+    var title = "Open archive"
+    var commit = "Open"
+    var leaf = "Name"
+    if m.panel == Panel.Add { title = "Add a file or folder"; commit = "Add" }
+    if m.panel == Panel.Create { title = "Create archive"; commit = "Create" }
+    if m.panel == Panel.Extract {
+        title = "Extract all items"
+        if long_selected_count(&m.list) > 0 { title = "Extract selection" }
+        commit = "Extract"; leaf = "Folder"
+    }
+    kit.heading(w,Id.Heading,kit.cut_top(w,&room,line),title)
+    let _ = kit.cut_top(w,&room,gap)
+    if saving {
+        var line1 = kit.cut_top(w,&room,line)
+        kit.label(w,Id.Info,kit.cut_start(w,&line1,76),leaf)
+        kit.field(w,Id.Name,line1,leaf,&m.leaf)
+        let _ = kit.cut_top(w,&room,gap)
+    }
+    var line2 = kit.cut_top(w,&room,line)
+    if saving {
+        kit.label(w,Id.SaveLabel,kit.cut_start(w,&line2,76),"Save in")
+        let browse = push.PushButton { name:"Browse…" }
+        let pick = kit.cut_end(w,&line2,kit.button_width(w,browse))
+        let _ = kit.cut_end(w,&line2,gap)
+        kit.field(w,Id.Location,line2,"Save in",&m.location)
+        kit.button(w,Id.Browse,pick,browse,null)
+    } else { kit.field(w,Id.Location,line2,"Path",&m.location) }
+    if m.wrong != null { kit.label(w,Id.Problem,kit.cut_top(w,&room,line),m.wrong) }
+    let _ = kit.cut_top(w,&room,gap*2)
+    var last = kit.cut_top(w,&room,line)
+    let done = push.PushButton { name:commit,primary:true }
+    let cancel = push.PushButton { name:"Cancel" }
+    let primary = kit.cut_end(w,&last,kit.button_width(w,done))
+    let _ = kit.cut_end(w,&last,gap)
+    kit.button(w,Id.Cancel,kit.cut_end(w,&last,kit.button_width(w,cancel)),cancel,null)
+    kit.button(w,Id.Commit,primary,done,null)
+    kit.end_panel(w)
+}
+fn over(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind { return kit.DropKind.Copy }
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    kit.shortcut(w,Id.Exit,'w',strip.COMMAND_CTRL)
+    if m.task.kind == job.Kind.Idle {
+        kit.shortcut(w,Id.Open,'o',strip.COMMAND_CTRL)
+        kit.shortcut(w,Id.New,'n',strip.COMMAND_CTRL)
+        if m.mode != Mode.Empty {
+            kit.shortcut(w,Id.Search,'f',strip.COMMAND_CTRL)
+            kit.shortcut(w,Id.Up,0xff52,strip.COMMAND_ALT)
+            if m.mode == Mode.Draft { kit.shortcut(w,Id.Create,'s',strip.COMMAND_CTRL) }
+            if m.mode == Mode.Archive { kit.shortcut(w,Id.Extract,'e',strip.COMMAND_CTRL) }
+            if !m.searching && !m.path.editing {
+                kit.shortcut(w,Id.Up,0xff08,0)
+                if m.mode == Mode.Draft { kit.shortcut(w,Id.Remove,0xffff,0) }
+            }
+        }
+    }
+    if m.mode != Mode.Empty { tools(m,w,&room); status(m,w,&room) }
+    notices(m,w,&room)
+    if m.mode == Mode.Empty { welcome(w,room) } else { files(m,w,room) }
+    if m.task.kind == job.Kind.Idle {
+        let drops = kit.Drops { files:true,over:over }
+        kit.takes(w,0,&drops)
+    }
+    if kit.panel_open(w,Id.Panel) { panel(m,w) }
+}

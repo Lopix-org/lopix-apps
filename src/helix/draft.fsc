@@ -1,0 +1,76 @@
+// Record the complete input tree before creating the output file. This also
+// keeps a destination inside a source folder from including its own ZIP.
+import std.mem
+import shared.bag
+import shared.disk as disk
+import shared.names as names
+import helix.catalog as cat
+
+fn item(c: *cat.Catalog, full: *const u8, member: []const u8, dir: i64, name: *const u8) -> i64 {
+    var info: disk.Info
+    let r = disk.look(dir,name,false,&info)
+    if r < 0 { return -r }
+    if info.kind != disk.Kind.Folder && info.kind != disk.Kind.File { return disk.SPECIAL }
+    if dir != disk.HERE && info.mounted { return disk.MOUNTED }
+    var n: *cat.Node
+    let e = cat.add(c,member,info.kind == disk.Kind.Folder,&n)
+    if e != 0 { return e }
+    let len = str_len(full)
+    c.cost += len+1
+    if c.cost > 256*1024*1024 { return cat.OVER }
+    n.source = bag_text(&c.memory,full[..len])
+    if n.source == null { return disk.NO_MEMORY }
+    n.original = info
+    n.changed = info.changed
+    if !n.folder { n.size = info.size }
+    return 0
+}
+fn children(c: *cat.Catalog, n: *const cat.Node, p: *cat.Progress) -> i64 {
+    let fd = cat.open_source(n.source,true)
+    if fd < 0 { return -fd }
+    defer disk.shut(fd)
+    if !cat.unchanged(fd,&n.original,n.source) { return disk.CHANGED }
+    var reader: disk.Reader
+    if !disk.start_reading(&reader,fd) { return -reader.bad }
+    defer disk.end_reading(&reader)
+    var file: names.Path
+    var member: names.Path
+    names.path_set(&file,n.source[..str_len(n.source)])
+    names.path_set(&member,n.path[..str_len(n.path)])
+    loop {
+        if cat.stopped(p) { return cat.STOPPED }
+        let name = disk.next_name(&reader)
+        if name == null { break }
+        let s = name[..str_len(name)]
+        let a = names.path_down(&file,s)
+        let b = names.path_down(&member,s)
+        if member.cut || file.cut { return disk.NAME_TOO_LONG }
+        let bad = item(c,&file.text,member.text[..member.len],fd,name)
+        if bad != 0 { return bad }
+        names.path_up(&file,a)
+        names.path_up(&member,b)
+    }
+    if !cat.unchanged(fd,&n.original,n.source) { return disk.CHANGED }
+    return -reader.bad
+}
+fn scan(c: *cat.Catalog, paths: *const Bag, p: *cat.Progress) -> i64 {
+    for i in 0..paths.count {
+        if cat.stopped(p) { return cat.STOPPED }
+        let file = paths.at[i]
+        var folder: names.Path
+        var leaf: [256]u8
+        if !names.split(file[..str_len(file)],&folder,&leaf) { return disk.BAD_NAME }
+        let bad = item(c,file,leaf[..str_len(&leaf)],disk.HERE,file)
+        if bad != 0 { return bad }
+    }
+    var at = 0
+    while at < c.count {
+        let n = c.list[at]
+        if n.folder {
+            let bad = children(c,n,p)
+            if bad != 0 { return bad }
+        }
+        at += 1
+    }
+    return cat.totals(c)
+}
