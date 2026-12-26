@@ -13,7 +13,12 @@ fn check(create: bool, extract: bool, why: *const u8) {
     test.check(now.create == create && now.extract == extract,why)
 }
 fn main() -> i64 {
-    test.check(archives.zip("Trip.ZiP") && !archives.zip("Trip.zip.txt") && !archives.zip("zip"),"Only ZIP endings")
+    for name in ["Trip.ZiP","Trip.tar","Trip.TaR.GZ","Travel.TGZ"] {
+        test.check(archives.supported(name),name)
+    }
+    for name in ["Trip.zip.txt","zip","Trip.gz","Trip.tar.xz","old.tar.gz.tmp","foo.targz"] {
+        test.check(!archives.supported(name),name)
+    }
     entries[0] = listing.Entry { name:"Trip.ZiP",kind:disk.Kind.File }
     entries[1] = listing.Entry { name:"Folder.zip",folder:true,kind:disk.Kind.Folder }
     order[1] = 1

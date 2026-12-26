@@ -1,0 +1,150 @@
+// A player belongs to one window. The worker maps one video and writes
+// only to the slot that the stage is not reading. Seeking invalidates any
+// outstanding request before resetting the sound queue and clocks.
+import std.math
+import std.os
+import lopix.media.channel as ch
+import lopix.media.worker as worker
+import lopix.media.speaker as sound
+
+struct Player {
+    width:i64, height:i64, position:i64, duration:i64, volume:i64, frame:i64,
+    playing:bool, seeking:bool, ended:bool, audio:bool, has_audio:bool, muted:bool,
+    error:*const u8, warning:*const u8, pixels:*const u32,
+    session:ch.Session, sink:sound.Output, slot:i64, generation:i64,
+    wall:i64, next:i64, sound_start:i64, sound_end:bool, draining:bool, progress:i64,
+}
+fn helper() { worker.helper() }
+fn stop(p:*Player) {
+    sound.close(&p.sink)
+    ch.close(&p.session)
+    p.pixels = null
+    p.playing = false
+    p.seeking = false
+    p.audio = false
+}
+fn close(p:*Player) {
+    stop(p)
+    *p = Player {}
+}
+fn open(p:*Player, path:*const u8) {
+    close(p)
+    p.volume = 100
+    p.generation = 1
+    p.playing = ch.open(&p.session,path)
+    if !p.playing { p.error = "Crisp couldn't open this video. Check the file and its permissions." }
+}
+fn seek(p:*Player, ms:i64) {
+    if p.duration == 0 || p.error != null { return }
+    p.generation += 1
+    p.position = max_i64(0,min_i64(ms,p.duration))
+    p.ended = false
+    p.seeking = true
+    p.sound_end = false
+    p.draining = false
+    p.wall = 0
+    p.progress = 0
+    if p.audio { sound.state(&p.sink,false,0,true) }
+}
+fn toggle(p:*Player) {
+    if p.error != null { return }
+    if p.ended || (p.duration > 0 && p.position == p.duration) { seek(p,0) }
+    p.playing = !p.playing
+    p.wall = 0
+    p.progress = 0
+    if !p.playing { sound.state(&p.sink,false,0,false) }
+}
+fn volume(p:*Player, n:i64) { p.volume = max_i64(0,min_i64(100,n)); p.muted = false }
+fn mute(p:*Player, on:bool) { p.muted = on }
+fn silent(p:*Player) {
+    sound.close(&p.sink)
+    p.audio = false
+    p.warning = "Sound is unavailable. The video will continue without it."
+    p.wall = 0
+}
+fn accept(p:*Player, r:*const ch.Reply) -> bool {
+    let o = &p.session.order
+    // A late reply may still refer to the previous playback position.
+    if o.generation != p.generation { return true }
+    if p.frame == 0 {
+        p.wall = 0
+        p.duration = (r.duration+999)/1000
+        p.width = r.width
+        p.height = r.height
+        p.has_audio = r.has_audio
+        if r.audio {
+            p.audio = sound.open(&p.sink)
+            if !p.audio { silent(p) }
+        } else if p.has_audio {
+            p.warning = "This audio track cannot be decoded. The video will continue without sound."
+        }
+    } else if r.width != p.width || r.height != p.height || r.has_audio != p.has_audio ||
+        (r.duration+999)/1000 != p.duration { return false }
+    if p.audio && !r.audio { silent(p) }
+    if o.video {
+        p.slot = o.slot
+        p.pixels = ch.pixels(&p.session,p.slot)
+        p.next = (r.next+999)/1000
+        p.frame += 1
+        if p.seeking { p.seeking = false; p.wall = 0 }
+    }
+    if o.sound && p.audio {
+        if r.count < 0 { silent(p) }
+        else if r.count == 0 { p.sound_end = true }
+        else {
+            if p.sink.offered == 0 { p.sound_start = max_i64(0,r.audio_time/1000) }
+            let pcm = ch.sound(&p.session)
+            if !sound.put(&p.sink,pcm[..r.count*2]) { return false }
+        }
+    }
+    return true
+}
+// The number of stereo frames actually consumed by PipeWire determines
+// the picture time. With no sound, or after its tail, use monotonic time.
+fn clock(p:*Player, now:i64) -> i64 {
+    var level = p.volume
+    if p.muted { level = 0 }
+    let running = p.playing && !p.seeking && p.frame > 0
+    if p.wall == 0 { p.wall = now-p.position }
+    let output = running && !p.draining && now-p.wall >= p.sound_start
+    let state = sound.state(&p.sink,output,level,false)
+    if running {
+        if p.audio && !p.draining && output {
+            let at = min_i64(p.duration,p.sound_start+state.played/48)
+            if at > p.position || p.progress == 0 { p.progress = now }
+            p.position = max_i64(at,p.position)
+            if p.sound_end && state.queued == 0 {
+                p.draining = true
+                p.wall = now-p.position
+            } else if now-p.progress > 1500 { silent(p) }
+        } else { p.position = min_i64(p.duration,now-p.wall) }
+        if p.position >= p.duration {
+            p.playing = false
+            p.ended = true
+            sound.state(&p.sink,false,0,false)
+        }
+    }
+    return state.queued
+}
+fn fail(p:*Player, code:i64) {
+    p.error = ch.error_text(code)
+    stop(p)
+}
+fn turn(p:*Player, now:i64) {
+    if p.error != null || p.session.child == null { return }
+    if p.session.busy {
+        var r: ch.Reply
+        let result = ch.poll(&p.session,&r,now)
+        if result != ch.WAIT {
+            if result != ch.READY { fail(p,result); return }
+            if !accept(p,&r) { fail(p,ch.BROKEN); return }
+        }
+    }
+    let queued = clock(p,now)
+    if p.session.busy || p.ended { return }
+    let image = p.frame == 0 || p.seeking || (p.playing && p.position >= p.next)
+    let audio = p.frame == 0 || (p.audio && !p.sound_end && (p.playing || p.seeking) && queued < 8192)
+    if !image && !audio { return }
+    let o = ch.Order { generation:p.generation,position:p.position*1000,slot:1-p.slot,video:image,sound:audio,seek:p.seeking }
+    if !ch.ask(&p.session,o,now) { fail(p,ch.NO_WORKER) }
+}

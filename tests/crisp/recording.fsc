@@ -1,5 +1,10 @@
-// Test the container reader on a fresh software capture of the private desktop.
+// A fresh software capture, the real playback controller with a virtual sink,
+// and finally a registered MP4 launch of the installed application.
 import help.desk as desk
+import crisp.player as player
+import crisp.about as about
+import lopix.files.handlers as handlers
+import lopix.pictures.decoder as jobs
 import std.env
 import std.fs
 import std.io
@@ -7,6 +12,8 @@ import std.mem
 import std.os
 import std.process
 import lopix.media.mp4 as mp4
+import lopix.x11.core as x
+import lopix.x11.shm as draw
 
 fn virtual_audio() -> bool {
     if fs_mkdir_p("/tmp/home/.config/pipewire/pipewire.conf.d",448) != 0 { return false }
@@ -20,11 +27,26 @@ fn virtual_audio() -> bool {
     return false
 }
 fn capture() -> bool {
+    // Flat regions test luma and chroma. The pointer crosses the diagonal
+    // and the bottom band changes partway through a predictive sequence.
+    let d = &desk.d
+    let id = x.window(d,d.screen.root,0,0,480,270,0,0,true)
+    if id == 0 || !x.map_window(d,id) { return false }
+    defer x.destroy(d,id)
+    let gc = draw.shm_gc(d,id)
+    draw.fill_box(d,id,gc,0xcc3030,0,0,160,270)
+    draw.fill_box(d,id,gc,0x30cc30,160,0,160,270)
+    draw.fill_box(d,id,gc,0x3030cc,320,0,160,270)
+    x.xcb_flush(d.conn)
     let args = ["/recorder","--region","0,0,480,270","--out-dir","/tmp/home","--filename","recording.mp4","--quiet","--sound"]
     let p = desk.run(args[..])
     if p == null { return false }
     defer proc_close(p)
-    for i in 0..95 { desk.go(i*4+5,40+i*2); os_sleep_ms(22) }
+    for i in 0..95 {
+        if i == 31 { draw.fill_box(d,id,gc,0xe0e0e0,0,192,480,78); x.xcb_flush(d.conn) }
+        desk.go(i*4+5,40+i*2)
+        os_sleep_ms(22)
+    }
     let stop = desk.run(["/recorder","--stop"][..])
     if stop == null { return false }
     defer proc_close(stop)
@@ -58,11 +80,66 @@ fn inspect() -> bool {
     io_print(", audio packets "); io_print_i64(movie.audio.count); io_println("")
     return true
 }
+const PATH = "/tmp/home/recording.mp4"
+fn wait_for(p:*player.Player, at:i64) -> bool {
+    let end = jobs.now_ms()+6000
+    while jobs.now_ms() < end {
+        player.turn(p,jobs.now_ms())
+        if p.error != null { return desk.fail(p.error) }
+        if p.warning != null { return desk.fail(p.warning) }
+        if p.frame > 0 && !p.seeking && p.position >= at { return true }
+        os_sleep_ms(5)
+    }
+    return desk.fail("playback timed out")
+}
+fn playback() -> bool {
+    var p: player.Player
+    defer player.close(&p)
+    player.open(&p,PATH)
+    if !wait_for(&p,200) || !p.audio || p.frame < 2 || p.width != 480 || p.height != 270 ||
+        (p.pixels[220*480+60] & 255) > 100 { return desk.fail("play colored frames with audio") }
+    player.toggle(&p)
+    let paused = p.position
+    player.turn(&p,jobs.now_ms())
+    os_sleep_ms(100)
+    player.turn(&p,jobs.now_ms())
+    if p.position != paused || p.playing { return desk.fail("pause both clocks") }
+    player.seek(&p,500)
+    player.turn(&p,jobs.now_ms())
+    let target = p.duration*3/4
+    player.seek(&p,target)
+    if !wait_for(&p,target) || p.position != target || p.playing ||
+        (p.pixels[220*480+60] & 255) < 150 { return desk.fail("seek to the new band and discard the old reply") }
+    player.volume(&p,35)
+    player.mute(&p,true)
+    player.toggle(&p)
+    if !wait_for(&p,target+150) || !p.muted || p.volume != 35 { return desk.fail("muted progress") }
+    player.mute(&p,false)
+    if !wait_for(&p,p.duration) || !p.ended || p.playing { return desk.fail("end of media") }
+    player.toggle(&p)
+    if !wait_for(&p,100) || p.position >= target || !p.playing { return desk.fail("play again") }
+    io_println("Playback passed with stereo PipeWire output, pause, seek, mute and replay")
+    return true
+}
+fn launch() -> bool {
+    if handlers.open_local(PATH,about.DESKTOP) != handlers.Result.Ok { return desk.fail("open recording with Crisp") }
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,"recording.mp4 — Crisp") { return desk.fail("MP4 window") }
+    desk.shot("crisp-playing")
+    desk.key(' ')
+    desk.key(0xff53)
+    desk.shot("crisp-seek")
+    desk.ctrl('w')
+    return true
+}
 fn main() -> i64 {
+    player.helper()
+    mem_enable_mt()
     if !env_has("LOPIX_ISOLATED") || !desk.open("lopix") { return 1 }
     defer desk.close()
     if !virtual_audio() { desk.fail("virtual sound device"); return 1 }
     if !capture() { desk.fail("private Recorder session"); return 1 }
-    if !inspect() { return 1 }
+    defer jobs.decoder_end()
+    if !inspect() || !playback() || !launch() { return 1 }
     return 0
 }

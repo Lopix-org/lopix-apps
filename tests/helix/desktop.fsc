@@ -3,6 +3,7 @@ import std.io
 import std.os
 import std.process
 import explorer.world as world
+import explorer.archives as archives
 import helix.about as about
 import help.desk as desk
 import help.check as t
@@ -58,6 +59,10 @@ fn use_it() -> bool {
     desk.key(desk.ENTER)
     if !desk.has(RESTORED,NOTE) || !world.has(FILE,NOTE) { return desk.fail("round trip") }
     desk.shot("restored")
+    desk.ctrl('z')
+    if !desk.has("/tmp/home/.local/share/Trash/files/Trip notes/Trip notes.txt",NOTE) ||
+        world.there(RESTORED) || !world.there(ARCHIVE) || !world.has(FILE,NOTE) { return desk.fail("undo ZIP extraction") }
+    desk.shot("undo")
     desk.ask_to_close(second)
     if !desk.active(id) { return desk.fail("back after extraction") }
 
@@ -66,8 +71,37 @@ fn use_it() -> bool {
     if third == 0 || !desk.active(third) || !desk.titled(third,TITLE) { return desk.fail("open ZIP by MIME type") }
     desk.ask_to_close(third)
     if !desk.active(id) { return desk.fail("return from Helix") }
+    if !tar(id,"tar","/tmp/home/Tide.txt","/tmp/home/Tide.tar","Tide.tar – Helix","/tmp/home/Tide/Tide.txt") ||
+        !tar(id,"tar.gz","/tmp/home/Map.txt","/tmp/home/Map.tar.gz","Map.tar.gz – Helix","/tmp/home/Map/Map.txt") { return false }
     desk.ask_to_close(id)
     return desk.ended(p) || desk.fail("close Explorer")
+}
+fn tar(parent: u32, format: *const u8, source: *const u8, path: *const u8, title: *const u8, result: *const u8) -> bool {
+    world.file(source,NOTE)
+    let args = ["/apps/helix","--create","--format",format,"--",source]
+    let proc = desk.run(args[..])
+    if proc == null { return desk.fail("start Helix for TAR") }
+    defer proc_close(proc)
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,"New archive – Helix") { return desk.fail("TAR review") }
+    desk.shot(format)
+    desk.key(desk.ENTER)
+    if !desk.titled(id,title) || !world.there(path) { return desk.fail("create TAR") }
+    desk.ask_to_close(id)
+    if !desk.ended(proc) || !desk.active(parent) { return desk.fail("close TAR") }
+    if handlers.open_local(path,about.DESKTOP) != handlers.Result.Ok { return desk.fail("registered TAR handler") }
+    let opened = desk.window(about.ID,0)
+    if opened == 0 || !desk.active(opened) || !desk.titled(opened,title) { return desk.fail("browse TAR") }
+    desk.ask_to_close(opened)
+    if !desk.active(parent) { return desk.fail("switch to Explorer") }
+    let paths = [path]
+    if archives.launch(paths[..],true) != handlers.Result.Ok { return desk.fail("extract TAR from Explorer") }
+    let extract = desk.window(about.ID,0)
+    if extract == 0 || !desk.active(extract) || !desk.titled(extract,title) || world.there(result) { return desk.fail("extract TAR review") }
+    desk.key(desk.ENTER)
+    if !desk.has(result,NOTE) || !world.has(source,NOTE) { return desk.fail("TAR round trip") }
+    desk.ask_to_close(extract)
+    return desk.active(parent) || desk.fail("back to Explorer after TAR")
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc < 2 { return 2 }

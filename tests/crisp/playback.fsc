@@ -1,0 +1,61 @@
+// No display, hardware or system codecs required for these cases.
+import std.env
+import std.mem
+import std.os
+import crisp.player as player
+import explorer.world as world
+import help.check as t
+import lopix.media.channel as ch
+import lopix.pictures.decoder as jobs
+
+fn clock() {
+    var p = player.Player { duration:10000,playing:true,frame:1,volume:100 }
+    player.clock(&p,5000)
+    player.clock(&p,5250)
+    t.check(p.position == 250,"first frame starts the clock")
+    player.toggle(&p)
+    player.clock(&p,6250)
+    t.check(!p.playing && p.position == 250,"pause freezes the clock")
+    player.seek(&p,9500)
+    player.seek(&p,8000)
+    p.session.order = ch.Order { generation:p.generation-1,video:true }
+    let old = ch.Reply { width:80,height:50,duration:10000000,generation:p.generation-1 }
+    t.check(player.accept(&p,&old) && p.position == 8000 && p.frame == 1 && p.seeking,"discard superseded frame")
+    p.seeking = false
+    player.toggle(&p)
+    player.clock(&p,10000)
+    player.clock(&p,12001)
+    t.check(p.ended && !p.playing && p.position == 10000,"stop on the final timestamp")
+    player.toggle(&p)
+    t.check(p.playing && p.seeking && p.position == 0,"restart after the last frame")
+    player.mute(&p,true)
+    player.volume(&p,165)
+    t.check(p.volume == 100 && !p.muted,"volume adjustment unmutes")
+    player.close(&p)
+}
+// This directory exists only inside the test's private home. The invalid
+// library shadows the system copy only in the newly executed worker.
+fn unavailable() {
+    world.folder("/tmp/home/without-codecs")
+    world.file("/tmp/home/without-codecs/libavformat.so.63","not a shared object")
+    world.file("/tmp/home/clip.mp4","sample")
+    let _ = env_set("LD_LIBRARY_PATH","/tmp/home/without-codecs")
+    var p: player.Player
+    defer player.close(&p)
+    player.open(&p,"/tmp/home/clip.mp4")
+    let until = jobs.now_ms()+3000
+    while p.error == null && jobs.now_ms() < until {
+        player.turn(&p,jobs.now_ms())
+        os_sleep_ms(5)
+    }
+    t.check(p.error != null && str_equal(p.error,ch.error_text(ch.MISSING)),"identify unavailable optional FFmpeg libraries")
+    t.check(p.session.child == null && p.pixels == null && !p.playing,"worker is released on failure")
+}
+fn main() -> i64 {
+    player.helper()
+    world.safe()
+    defer jobs.decoder_end()
+    clock()
+    unavailable()
+    return t.result()
+}

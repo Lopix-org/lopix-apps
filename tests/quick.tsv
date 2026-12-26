@@ -17,6 +17,9 @@ lopad/document
 lopad/window
 lopad/keeper
 crisp/sequence
+crisp/playback
 crisp/window
 helix/archive
+helix/tar
+helix/undo
 helix/window

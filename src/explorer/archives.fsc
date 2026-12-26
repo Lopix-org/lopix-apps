@@ -3,6 +3,7 @@ import std.mem
 import explorer.listing as listing
 import explorer.pane as pn
 import lopix.files.handlers as handlers
+import lopix.files.kinds as kinds
 import lopix.ui.long_rows
 import shared.disk as disk
 
@@ -10,10 +11,10 @@ const ENTRY = "org.lopix.Helix.desktop"
 const PROGRAM = "helix"
 struct Offer { create: bool, extract: bool }
 
-fn zip(name: *const u8) -> bool {
+fn supported(name: *const u8) -> bool {
     let n = str_len(name)
-    return n >= 4 && name[n-4] == '.' && (name[n-3] | 32) == 'z' &&
-        (name[n-2] | 32) == 'i' && (name[n-1] | 32) == 'p'
+    return (n >= 4 && kinds.is_one_of(".zip .tar .tgz",name[n-4..n])) ||
+        (n >= 7 && kinds.is_one_of(".tar.gz",name[n-7..n]))
 }
 fn offer(p: *pn.Pane, administrator: bool) -> Offer {
     if administrator || p.show == pn.Show.Trash || p.state != pn.State.Ready || p.chosen < 1 { return Offer {} }
@@ -24,7 +25,7 @@ fn offer(p: *pn.Pane, administrator: bool) -> Offer {
         if at >= p.l.row_count { return Offer {} }
         let e = listing.row(&p.l,at)
         if e.kind != disk.Kind.File && e.kind != disk.Kind.Folder { return Offer {} }
-        if p.chosen == 1 && e.kind == disk.Kind.File { extract = zip(e.name) }
+        if p.chosen == 1 && e.kind == disk.Kind.File { extract = supported(e.name) }
         n += 1
         at = long_next_selected(&p.rows,at+1)
     }
@@ -35,7 +36,7 @@ fn installed() -> bool { return handlers.direct(ENTRY,PROGRAM) }
 fn launch(paths: []const *const u8, extract: bool) -> handlers.Result {
     var mode = "--create"
     if extract {
-        if paths.len != 1 || !zip(paths[0]) { return handlers.Result.Invalid }
+        if paths.len != 1 || !supported(paths[0]) { return handlers.Result.Invalid }
         mode = "--extract"
     }
     return handlers.launch_mode(ENTRY,PROGRAM,mode,paths)
