@@ -1,11 +1,12 @@
 // The window of Lopad: tabs, find bar, messages, menus and questions. Files are
-// lopad.document, copies of unsaved text lopad.rescue.
+// lopad.document, copies of unsaved text lopad.keeper and lopad.rescue.
 import std.math
 import std.mem
 import std.env
 import lopad.about as about
 import lopad.codec as codec
 import lopad.document as doc
+import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopad.says as says
 import lopad.settings as settings
@@ -49,7 +50,7 @@ enum State { Text, Failed }
 enum Ban { None, Changed, Gone, Failed, Back }
 struct Tab {
     row: i64, state: State, error: i64, ban: Ban,
-    d: doc.Document, text: TextState, copy: rescue.Copy,
+    d: doc.Document, text: TextState, copy: *keeper.Seat,
     name: [1024]u8,
     // Since when it has changes, in seconds, and whether the copy is older than they are.
     since: i64, fresh: bool,
@@ -68,7 +69,7 @@ struct Model {
     // Which tabs are about to close, and the tab a file window or a question is about.
     leaving: Leave, leave_row: i64, about: i64, target: [doc.PATH]u8,
     // Everything was saved or given up, so no copy is needed any more.
-    over: bool, told: bool,
+    over: bool, told: bool, keep: keeper.Keeper,
     watch: watch.Watch, watched: [doc.PATH]u8,
     title: [1100]u8, app: apps.App, app_for: i64,
 }
@@ -312,6 +313,7 @@ fn new_tab(m: *Model, w: *kit.Window) -> *Tab {
     if m.count == TABS { kit.notice(w,Id.Tabs,"There is no room for more tabs in this window",null); return null }
     let t = heap_alloc_zeroed(sizeof(Tab)) as *Tab
     if t == null { kit.notice(w,Id.Tabs,"There is not enough memory for another tab",null); return null }
+    if !keeper.new_seat(&t.copy) { heap_free(t as *u8); kit.notice(w,Id.Tabs,"There is not enough memory for another tab",null); return null }
     m.last_row += 1
     t.row = m.last_row
     t.d.wrong = -1
@@ -334,14 +336,14 @@ fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
     let i = at(m,row)
     if i < 0 { return }
     let t = m.tabs[i]
-    rescue.drop(&t.copy)
+    keeper.drop(&m.keep,t.copy)
     for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
     m.count -= 1
-    free_tab(t)
+    free_tab(m,t)
     if m.count == 0 { m.over = true; kit.close_now(w); return }
     if m.now > i || m.now == m.count { select(m,w,m.now-1) } else if m.now == i { select(m,w,i) }
 }
-fn free_tab(t: *Tab) { text_close(&t.text); heap_free(t as *u8) }
+fn free_tab(m: *Model, t: *Tab) { keeper.retire(&m.keep,t.copy); text_close(&t.text); heap_free(t as *u8) }
 fn add_untitled(m: *Model, w: *kit.Window) { if new_tab(m,w) != null { select(m,w,m.count-1) } }
 
 // ---- Opening ----
@@ -395,7 +397,7 @@ fn save(m: *Model, w: *kit.Window, t: *Tab, over: bool) -> bool {
     if t.state != State.Text { return false }
     if !doc.has_file(&t.d) { ask_save_as(m,w,t); return false }
     // For a power cut while the old file itself is written.
-    let _ = rescue.keep(&t.copy,&t.d,&t.text)
+    let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true)
     return saved(m,w,t,doc.save(&t.d,&t.text,over))
 }
 fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {
@@ -404,7 +406,7 @@ fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {
     t.ban = Ban.None
     t.since = 0
     t.fresh = false
-    rescue.drop(&t.copy)
+    keeper.drop(&m.keep,t.copy)
     rename(t)
     settings.opened(&t.d.path)
     follow(m,w)
@@ -429,6 +431,8 @@ fn save_to(m: *Model, w: *kit.Window, path: *const u8, replace: bool) {
     let t = m.tabs[i]
     // Its own file is not another one.
     if str_equal(&t.d.path,path) { if save(m,w,t,false) { go_on(m,w) } else { stop_leaving(m) }; return }
+    // A copy that waits is on the drive first, as in save.
+    if keeper.settle(&m.keep,t.copy) != 0 { warn(m,w) }
     let e = doc.save_as(&t.d,&t.text,path,replace)
     if e == disk.THERE {
         doc.set_path(&m.target,path)
@@ -500,7 +504,7 @@ fn stirred(m: *Model, w: *kit.Window) {
         // Undone, so that it is the file again.
         t.since = 0
         t.fresh = false
-        if t.ban != Ban.Changed { rescue.drop(&t.copy); if t.ban == Ban.Failed || t.ban == Ban.Back { t.ban = Ban.None } }
+        if t.ban != Ban.Changed { keeper.drop(&m.keep,t.copy); if t.ban == Ban.Failed || t.ban == Ban.Back { t.ban = Ban.None } }
         return
     }
     if t.since == 0 { t.since = seconds() }
@@ -511,11 +515,20 @@ fn keep_copies(m: *Model, w: *kit.Window) {
         if !t.fresh { continue }
         t.fresh = false
         if !must_ask(t) { continue }
-        if rescue.keep(&t.copy,&t.d,&t.text) != 0 && !m.told {
-            m.told = true
-            kit.notice(w,Id.KeepCopies,"Unsaved text cannot be kept for after a crash. Save soon.",null)
-        }
+        if keeper.keep(&m.keep,t.copy,&t.d,&t.text,false) != 0 { warn(m,w) }
     }
+    // When the message of the thread did not get through.
+    if keeper.failed(&m.keep) != 0 { warn(m,w) }
+}
+// On the thread that writes.
+fn tell(w: *void) {
+    let a = kit.Message { id:Id.KeepCopies }
+    let _ = kit.post_to(w as *kit.Window,&a)
+}
+fn warn(m: *Model, w: *kit.Window) {
+    if m.told { return }
+    m.told = true
+    kit.notice(w,Id.KeepCopies,"Unsaved text cannot be kept for after a crash. Save soon.",null)
 }
 fn bring_back(m: *Model, w: *kit.Window) {
     var some: [16]rescue.Left
@@ -523,14 +536,14 @@ fn bring_back(m: *Model, w: *kit.Window) {
     for i in 0..n {
         let t = new_tab(m,w)
         if t == null { return }
-        if rescue.bring_back(&some[i],&t.copy,&t.d,&t.text) != 0 { m.count -= 1; free_tab(t); continue }
+        if rescue.bring_back(&some[i],&t.copy.copy,&t.d,&t.text) != 0 { m.count -= 1; free_tab(m,t); continue }
         t.since = some[i].at
         t.ban = Ban.Back
         rename(t)
     }
 }
 fn discard(m: *Model, w: *kit.Window, t: *Tab) {
-    rescue.drop(&t.copy)
+    keeper.drop(&m.keep,t.copy)
     t.since = 0
     if !doc.has_file(&t.d) { drop_tab(m,w,t.row); return }
     var path = t.d.path
@@ -566,12 +579,12 @@ fn hear(m: *Model, w: *kit.Window, t: *Tab) {
         }
         doc.News.Changed => {
             if text_unsaved(&t.text) { t.ban = Ban.Changed; return }
-            if reload(t) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
+            if reload(m,t) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
         }
     }
 }
 // What the file has now, as one step of Undo, so that nothing is lost by it.
-fn reload(t: *Tab) -> bool {
+fn reload(m: *Model, t: *Tab) -> bool {
     let other = heap_alloc_zeroed(sizeof(TextState)) as *TextState
     if other == null { return false }
     var d: doc.Document
@@ -589,7 +602,7 @@ fn reload(t: *Tab) -> bool {
                 text_saved(&t.text)
                 t.ban = Ban.None
                 t.since = 0
-                rescue.drop(&t.copy)
+                keeper.drop(&m.keep,t.copy)
             }
             codec.free_bytes(&s)
         }
@@ -818,6 +831,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Drop => { for path in a.files { open_path(m,w,path) } }
         kit.ActionKind.File => { picked(m,w,a) }
         kit.ActionKind.Ready => { if a.id == Id.Folder && watch.changes(&m.watch) != watch.Change.None { kit.after(w,Id.Look,200) }; kit.still(w); return }
+        kit.ActionKind.Message => { if a.id == Id.KeepCopies && keeper.failed(&m.keep) != 0 { warn(m,w) }; kit.still(w); return }
         kit.ActionKind.Timer => {
             if a.id == Id.KeepCopies { keep_copies(m,w); kit.still(w); return }
             if a.id == Id.Look { let t = current(m); if t != null { hear(m,w,t) }; follow(m,w) }
@@ -828,6 +842,8 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
 }
 fn start(m: *Model, w: *kit.Window) {
     settings.read()
+    m.keep.tell = tell
+    m.keep.with = w as *void
     bring_back(m,w)
     if m.count == 0 { let _ = new_tab(m,w) }
     if m.count == 0 { kit.close_now(w); return }
@@ -835,11 +851,12 @@ fn start(m: *Model, w: *kit.Window) {
 }
 fn stop(m: *Model, w: *kit.Window) {
     // When nobody was asked, as at the end of the session, the copies stay for the next time.
+    keeper.finish(&m.keep)
     for t in m.tabs[..m.count] {
-        if m.over || !must_ask(t) { rescue.drop(&t.copy) } else { let _ = rescue.keep(&t.copy,&t.d,&t.text) }
-        rescue.let_go(&t.copy)
-        free_tab(t)
+        if m.over || !must_ask(t) { keeper.drop(&m.keep,t.copy) } else { let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true) }
+        free_tab(m,t)
     }
+    keeper.empty(&m.keep)
     m.count = 0
     watch.close_watch(&m.watch)
     sweep()
@@ -902,7 +919,7 @@ fn for_text(m: *Model, w: *kit.Window, t: *Tab, id: i64) {
         Id.CloseKey,Id.CloseTab => { leave(m,w,Leave.Tab,t.row) }
         Id.NextKey => { if m.find.edit.line.text.len > 0 { if !m.finding { show_find(m,w,false) } else { text_find_next(&t.text,false) } } }
         Id.BackKey => { if m.finding { text_find_next(&t.text,true) } }
-        Id.Load => { if !reload(t) { kit.notice(w,Id.Load,"The other version could not be read",null) }; kit.focus(w,Id.Text) }
+        Id.Load => { if !reload(m,t) { kit.notice(w,Id.Load,"The other version could not be read",null) }; kit.focus(w,Id.Text) }
         Id.Keep => {
             if doc.accept(&t.d) != 0 { kit.notice(w,Id.Keep,"The file could not be read",null) }
             else { t.ban = Ban.None; t.text.saved = -1 }

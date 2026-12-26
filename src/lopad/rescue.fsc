@@ -20,7 +20,16 @@ struct Head {
     at: i64,
     known: disk.Info, mark: u64, form: codec.Form, path: [doc.PATH]u8,
 }
+// A text as it was at one moment, for put. Without one, text.at is null.
+struct Snap { head: Head, text: codec.Bytes }
 struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8 }
+
+// Tests stop here, or end the program. Called on the thread that writes, before each step.
+enum Step { Write, Settle, Rename, Done, Drop }
+var before: fn(Step)
+// Tests: so many times there is no memory for a text.
+var no_room: i64
+fn at_step(s: Step) { if before != null { before(s) } }
 
 // The folder, made when it is not there. Below 0 is an error.
 fn folder() -> i64 {
@@ -60,8 +69,20 @@ fn take_lock(dir: i64, name: *const u8, make: bool) -> i64 {
     return fd
 }
 
-// Keeps the text as it is now. Replaces the copy of before only when it is complete.
-fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
+// The text as it is now. Touches no file. For codec.free_bytes after put.
+fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
+    *s = Snap {}
+    if no_room > 0 { no_room -= 1; return disk.NO_MEMORY }
+    if text_size(t) > STORE_LIMIT { return disk.TOO_LARGE }
+    s.text = doc.whole(t)
+    if s.text.at == null { return disk.NO_MEMORY }
+    s.head = Head { size:sizeof(Head),len:s.text.len,at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
+    mem_copy_bytes(&s.head.magic,"lopad 1\n",8)
+    return 0
+}
+// Writes it, and waits for the drive. Replaces the copy of before only when it is complete.
+fn put(c: *Copy, s: *Snap) -> i64 {
+    at_step(Step.Write)
     let dir = folder()
     if dir < 0 { return -dir }
     defer { let _ = disk.shut(dir) }
@@ -74,27 +95,32 @@ fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
         if fd < 0 { return -fd }
         c.lock = fd
     }
-    var text = doc.whole(t)
-    if text.at == null { return disk.NO_MEMORY }
-    var h = Head { size:sizeof(Head),len:text.len,sum:codec.mark_of(text.at[..text.len]),at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
-    mem_copy_bytes(&h.magic,"lopad 1\n",8)
+    let text = s.text.at[..s.text.len]
+    s.head.sum = codec.mark_of(text)
     var part: [48]u8
     var name: [48]u8
     file_name(&c.name,".part",&part)
     file_name(&c.name,".copy",&name)
     disk.remove(dir,&part,false)
     let fd = disk.new_file(dir,&part,0x180)
-    var e = 0
-    if fd < 0 { e = -fd }
-    else {
-        e = whole_write(fd,((&h) as *const u8)[..sizeof(Head)])
-        if e == 0 { e = whole_write(fd,text.at[..text.len]) }
-        if e == 0 { e = -disk.settle_file(fd) }
-        disk.shut(fd)
-        if e == 0 { e = -disk.rename_over(dir,&part,dir,&name) }
-        if e != 0 { disk.remove(dir,&part,false) }
-    }
-    codec.free_bytes(&text)
+    if fd < 0 { return -fd }
+    var e = whole_write(fd,((&s.head) as *const u8)[..sizeof(Head)])
+    if e == 0 { e = whole_write(fd,text) }
+    at_step(Step.Settle)
+    if e == 0 { e = -disk.settle_file(fd) }
+    disk.shut(fd)
+    at_step(Step.Rename)
+    if e == 0 { e = -disk.rename_over(dir,&part,dir,&name) }
+    if e != 0 { disk.remove(dir,&part,false) }
+    at_step(Step.Done)
+    return e
+}
+// Both at once.
+fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
+    var s: Snap
+    var e = take(d,t,&s)
+    if e == 0 { e = put(c,&s) }
+    codec.free_bytes(&s.text)
     return e
 }
 fn now() -> i64 { var p: disk.Pair; @syscall(228,0,&p); return p.sec }
@@ -111,6 +137,7 @@ fn whole_write(fd: i64, s: []const u8) -> i64 {
 // After saving, or when the person does not want it any more.
 fn drop(c: *Copy) {
     if c.lock == 0 { return }
+    at_step(Step.Drop)
     let dir = folder()
     if dir >= 0 {
         for end in [".copy",".part",".lock"] {

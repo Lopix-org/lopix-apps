@@ -1,0 +1,190 @@
+// One thread that writes the copies of rescue, so that typing never waits for the
+// drive. Every tab has a seat. A newer text takes the place of one that waits there.
+// A drop comes before the text that waits and after the one that is being written, so
+// that nothing brings back what was dropped.
+// Whoever has to wait, as saving does, writes itself what is still waiting. The same
+// happens when there is no thread or no memory for the text.
+import std.mem
+import std.sync
+import lopad.codec as codec
+import lopad.document as doc
+import lopad.rescue as rescue
+import lopix.ui.text_edit
+import shared.disk as disk
+
+struct Seat {
+    // Belongs to whoever set running. While neither running nor queued: to the window.
+    copy: rescue.Copy,
+    // The rest is under the lock. What waits: first the drop, then the text.
+    next: *Seat, queued: bool, running: bool, drop: bool, snap: rescue.Snap,
+    // The tab is closed. Whoever does the last of it frees the seat.
+    gone: bool,
+}
+struct Keeper {
+    // Called on the thread after a text could not be written. Then ask failed.
+    tell: fn(*void), with: *void,
+    runs: bool, thread: Thread,
+    // Shared by both threads, under the lock.
+    lock: Mutex, wake: CondVar, idle: CondVar, first: *Seat, last: *Seat, ending: bool, bad: i64,
+}
+// Tests switch this on, for a computer that gives no more threads.
+var no_thread: bool
+
+// ---- The window's side ----
+
+fn new_seat(to: **Seat) -> bool { *to = heap_alloc_zeroed(sizeof(Seat)) as *Seat; return *to != null }
+// Keeps the text as it is now. With now it is on the drive, or failed, when this returns.
+// Else only an error that is known at once, later ones go to tell.
+fn keep(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState, now: bool) -> i64 {
+    var s: rescue.Snap
+    var direct = now
+    if rescue.take(d,t,&s) != 0 {
+        // Writing what waits gives its memory back, and is better than no copy at all.
+        let _ = settle(k,p)
+        let e = rescue.take(d,t,&s)
+        if e != 0 { return e }
+        direct = true
+    }
+    mutex_lock(&k.lock)
+    var old = p.snap
+    p.snap = s
+    enqueue(k,p)
+    mutex_unlock(&k.lock)
+    codec.free_bytes(&old.text)
+    if direct || !start(k) { return settle(k,p) }
+    return 0
+}
+// After saving, or when the person does not want it any more.
+fn drop(k: *Keeper, p: *Seat) {
+    mutex_lock(&k.lock)
+    let any = p.running || p.queued || p.copy.lock != 0
+    var old = p.snap
+    p.snap = rescue.Snap {}
+    if any { p.drop = true; enqueue(k,p) }
+    mutex_unlock(&k.lock)
+    codec.free_bytes(&old.text)
+    if any && !start(k) { let _ = settle(k,p) }
+}
+// Returns when nothing of this seat waits or is being written. The result is that of
+// what was still waiting.
+fn settle(k: *Keeper, p: *Seat) -> i64 {
+    mutex_lock(&k.lock)
+    while p.running { cond_wait(&k.idle,&k.lock) }
+    let waits = p.queued
+    if waits { unlink(k,p); p.running = true }
+    mutex_unlock(&k.lock)
+    if !waits { return 0 }
+    return run(k,p)
+}
+// The tab is gone. What waits is still done, and a copy that is there stays for the next start.
+fn retire(k: *Keeper, p: *Seat) {
+    mutex_lock(&k.lock)
+    p.gone = true
+    let free = !p.running && !p.queued
+    mutex_unlock(&k.lock)
+    if free { free_seat(p) }
+}
+// The error of a text that the thread could not write, once.
+fn failed(k: *Keeper) -> i64 {
+    mutex_lock(&k.lock)
+    let e = k.bad
+    k.bad = 0
+    mutex_unlock(&k.lock)
+    return e
+}
+// Ends the thread after what it is writing now. From then on keep and drop work at once,
+// so that the newest texts go first and what they replace is not written any more.
+fn finish(k: *Keeper) {
+    mutex_lock(&k.lock)
+    k.ending = true
+    cond_notify_all(&k.wake)
+    mutex_unlock(&k.lock)
+    if k.runs { let _ = thread_join(&k.thread) }
+    k.runs = false
+}
+// Does all that still waits, after finish.
+fn empty(k: *Keeper) {
+    loop { let p = next(k,false); if p == null { return }; let _ = run(k,p) }
+}
+// With the first text, not before. When it fails, the next text tries again.
+fn start(k: *Keeper) -> bool {
+    if k.runs { return true }
+    if k.ending || no_thread { return false }
+    k.thread = thread_spawn(work,k)
+    k.runs = thread_valid(k.thread)
+    return k.runs
+}
+
+// ---- Under the lock ----
+
+fn enqueue(k: *Keeper, p: *Seat) {
+    if p.queued { return }
+    p.queued = true
+    p.next = null
+    if k.last != null { k.last.next = p } else { k.first = p }
+    k.last = p
+    cond_notify_one(&k.wake)
+}
+fn unlink(k: *Keeper, p: *Seat) {
+    var before: *Seat
+    var q = k.first
+    while q != null && q != p { before = q; q = q.next }
+    if q == null { return }
+    if before != null { before.next = p.next } else { k.first = p.next }
+    if k.last == p { k.last = before }
+    p.next = null
+    p.queued = false
+}
+
+// ---- Whoever writes ----
+
+fn work(k: *Keeper) {
+    loop {
+        let p = next(k,true)
+        if p == null { return }
+        let e = run(k,p)
+        if e == 0 { continue }
+        mutex_lock(&k.lock)
+        k.bad = e
+        mutex_unlock(&k.lock)
+        if k.tell != null { k.tell(k.with) }
+    }
+}
+// The seat that waited longest, now running. Null when there is none, or for the thread
+// when it should end. One that is running never waits here for the window: settle takes it out.
+fn next(k: *Keeper, thread: bool) -> *Seat {
+    mutex_lock(&k.lock)
+    while thread && k.first == null && !k.ending { cond_wait(&k.wake,&k.lock) }
+    var p = k.first
+    if thread && k.ending { p = null }
+    if p != null { unlink(k,p); p.running = true }
+    mutex_unlock(&k.lock)
+    return p
+}
+// What waits in a seat that is marked as running. The seat may be gone after it.
+fn run(k: *Keeper, p: *Seat) -> i64 {
+    mutex_lock(&k.lock)
+    let away = p.drop
+    var s = p.snap
+    p.drop = false
+    p.snap = rescue.Snap {}
+    mutex_unlock(&k.lock)
+    var e = 0
+    if away { rescue.drop(&p.copy) }
+    if s.text.at != null { e = rescue.put(&p.copy,&s) }
+    codec.free_bytes(&s.text)
+    mutex_lock(&k.lock)
+    p.running = false
+    // Nobody wants that text any more.
+    if p.drop { e = 0 }
+    let free = p.gone && !p.queued
+    cond_notify_all(&k.idle)
+    mutex_unlock(&k.lock)
+    if free { free_seat(p) }
+    return e
+}
+fn free_seat(@consume p: *Seat) {
+    rescue.let_go(&p.copy)
+    codec.free_bytes(&p.snap.text)
+    heap_free(p as *u8)
+}

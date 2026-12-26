@@ -1,11 +1,14 @@
 // The window of Lopad without a display. With a folder, percent and light or
 // dark it also writes pictures there: make -f quick.mk pictures WINDOWS=lopad
+import std.env
 import std.math
 import std.mem
 import std.os
+import std.sync
 import explorer.world as world
 import help.check as t
 import lopad.document as doc
+import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopad.settings as settings
 import lopad.window as window
@@ -131,7 +134,7 @@ fn finding() {
     t.check(trial.undo(w),"undo of all"); note("2 of 4")
     trial.key(w,ESCAPE,0)
     t.check(!m.finding,"the bar is closed")
-    window.reload(tab()); again()
+    window.reload(m,tab()); again()
 }
 // Two programs and one file: nothing is lost without a choice.
 fn others() {
@@ -277,6 +280,92 @@ fn crash() {
     if !open() { return }
     t.check(m.count == 1 && window.untouched(tab()),"what was given up does not come back")
 }
+// A drive that does not answer until the test lets it.
+var here: u64
+var shut: bool
+var held: bool
+var mine: i64
+var safe: bool
+fn drive(s: rescue.Step) {
+    // Else a window that writes itself would never end.
+    if thread_id() == here { mine += 1; return }
+    if s != rescue.Step.Settle || !@atomic_load(&shut,seq_cst) { return }
+    @atomic_store(&held,true,seq_cst)
+    while @atomic_load(&shut,seq_cst) { os_sleep_ms(1) }
+    @atomic_store(&held,false,seq_cst)
+}
+fn hangs() {
+    for i in 0..5000 { if @atomic_load(&held,seq_cst) { return }; os_sleep_ms(1) }
+    t.check(false,"the drive hangs")
+}
+fn let_go(x: *void) -> *void { os_sleep_ms(50); @atomic_store(&shut,false,seq_cst); return null }
+// Just before the old file goes: is the whole new text in a copy on the drive?
+fn before_file() {
+    var path: [200]u8
+    var p = txt.Text { at:&path,room:200 }
+    txt.add(&p,"/tmp/home/.local/state/org.lopix.Lopad/unsaved/"); txt.add(&p,&tab().copy.copy.name); txt.add(&p,".copy")
+    let a = t.whole_file(&path)
+    let want = "abc"
+    safe = !@atomic_load(&shut,seq_cst) && a.len == sizeof(rescue.Head)+3 && mem_cmp_bytes(a.ptr+sizeof(rescue.Head),want,3) == 0
+    if a.ptr != null { heap_free(a.ptr) }
+}
+fn slow_drive() {
+    let path = "/tmp/home/Documents/slow.txt"
+    world.file(path,"")
+    show(path)
+    here = thread_id()
+    rescue.before = drive
+    // Typing goes on while a copy is written.
+    mine = 0
+    @atomic_store(&shut,true,seq_cst)
+    trial.type_text(w,"a"[..])
+    t.check(trial.ring(w,window.Id.KeepCopies),"time for a copy")
+    t.check(mine == 0,"the window does not write")
+    hangs()
+    trial.type_text(w,"b"[..])
+    t.check(trial.ring(w,window.Id.KeepCopies),"time for the next one")
+    trial.type_text(w,"c"[..])
+    holds("abc","typed while the drive hangs")
+    t.check(mine == 0 && @atomic_load(&shut,seq_cst),"and nothing waited")
+    // Saving waits, then the old file goes.
+    doc.before_rename = before_file
+    var other = thread_spawn_raw(let_go,null)
+    trial.key(w,'s',CTRL)
+    let _ = thread_join(&other)
+    doc.before_rename = null
+    t.check(safe,"the text was in a copy before the file was touched")
+    t.check(world.has(path,"abc") && !window.changed(tab()),"saved")
+    // Undone to what is saved, while a copy is written.
+    @atomic_store(&shut,true,seq_cst)
+    trial.type_text(w,"d"[..]); trial.ring(w,window.Id.KeepCopies); hangs()
+    trial.key(w,'z',CTRL)
+    t.check(!window.changed(tab()) && @atomic_load(&shut,seq_cst),"undone, and nothing waited")
+    @atomic_store(&shut,false,seq_cst)
+    // A copy that cannot be written. The thread says so.
+    t.check(keeper.settle(&m.keep,tab().copy) == 0 && !m.told,"no trouble until now")
+    let _ = env_set("XDG_STATE_HOME","/proc")
+    trial.type_text(w,"e"[..]); trial.ring(w,window.Id.KeepCopies)
+    for i in 0..5000 { if m.told { break }; rounds.messages(&app); os_sleep_ms(1) }
+    let _ = trial.settle(w)
+    let says = trial.message(w)
+    t.check(m.told && says != null && str_equal(says,"Unsaved text cannot be kept for after a crash. Save soon."),"the warning")
+    let _ = env_set("XDG_STATE_HOME","/tmp/home/.local/state")
+    // The program ends while a copy is written: the newest text is there after it.
+    @atomic_store(&shut,true,seq_cst)
+    trial.type_text(w,"f"[..]); trial.ring(w,window.Id.KeepCopies); hangs()
+    trial.type_text(w,"g"[..])
+    let last = doc.whole(&tab().text)
+    last.at[last.len] = 0
+    other = thread_spawn_raw(let_go,null)
+    close()
+    let _ = thread_join(&other)
+    rescue.before = null
+    if !open() { return }
+    t.check(m.count == 1,"it is back")
+    holds(last.at,"with the last letter")
+    heap_free(last.at)
+    trial.click(w,window.Id.Discard,1)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     var light = false
     scale = 100
@@ -292,6 +381,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     trouble()
     saving_as()
     crash()
+    slow_drive()
     close()
     return t.result()
 }

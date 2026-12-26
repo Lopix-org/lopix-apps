@@ -1,0 +1,241 @@
+// The thread that writes copies of unsaved text, with a drive that answers when the
+// test says so, and with crashes between the steps.
+import std.env
+import std.mem
+import std.os
+import std.sync
+import explorer.world as world
+import help.check as t
+import lopad.document as doc
+import lopad.keeper as keeper
+import lopad.rescue as rescue
+import lopix.ui.text_edit
+import shared.disk as disk
+
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, flags: i32) -> i32
+const FOLDER = "/tmp/w/state/org.lopix.Lopad/unsaved"
+var d: doc.Document
+var s: TextState
+var k: keeper.Keeper
+var p: *keeper.Seat
+var here: u64
+// The drive. While shut, the thread stays in the step hold.
+var shut: bool
+var hold: rescue.Step
+var held: i64
+// How often each step was done, and by the window's thread.
+var steps: [5]i64
+var mine: i64
+var told: i64
+// Of a crash.
+var die_at: i64 = -1
+
+fn drive(q: rescue.Step) {
+    let _ = @atomic_fetch_add(&steps[q as i64],1,seq_cst)
+    if die_at == q as i64 { @syscall(231,0) }
+    // Else a test without the thread would never end.
+    if thread_id() == here { mine += 1; return }
+    if q != hold || !@atomic_load(&shut,seq_cst) { return }
+    let _ = @atomic_fetch_add(&held,1,seq_cst)
+    while @atomic_load(&shut,seq_cst) { os_sleep_ms(1) }
+    let _ = @atomic_fetch_sub(&held,1,seq_cst)
+}
+fn did(q: rescue.Step) -> i64 { return @atomic_load(&steps[q as i64],seq_cst) }
+fn close_drive(q: rescue.Step) { hold = q; @atomic_store(&shut,true,seq_cst) }
+fn open_drive() { @atomic_store(&shut,false,seq_cst) }
+// Until the thread hangs.
+fn hangs() -> bool {
+    for i in 0..5000 { if @atomic_load(&held,seq_cst) > 0 { return true }; os_sleep_ms(1) }
+    return false
+}
+fn heard(x: *void) { let _ = @atomic_fetch_add(&told,1,seq_cst) }
+fn later(x: *void) { os_sleep_ms(50); open_drive() }
+// Until nothing waits and nothing is being written.
+fn calm() {
+    for i in 0..5000 {
+        mutex_lock(&k.lock)
+        let ok = k.first == null && !p.running
+        mutex_unlock(&k.lock)
+        if ok { return }
+        os_sleep_ms(1)
+    }
+    t.check(false,"the thread becomes calm")
+}
+fn say(text: *const u8) { text_select_all(&s); t.check(text_type(&s,text[..str_len(text)]),"typed") }
+fn write_down(text: *const u8) -> i64 { say(text); return keeper.keep(&k,p,&d,&s,false) }
+fn fresh() {
+    world.fresh()
+    let _ = env_set("XDG_STATE_HOME","/tmp/w/state")
+    k = keeper.Keeper { tell:heard }
+    for &n in steps { *n = 0 }
+    mine = 0
+    told = 0
+    t.check(keeper.new_seat(&p),"a seat")
+}
+fn over() { open_drive(); keeper.retire(&k,p); keeper.finish(&k); keeper.empty(&k) }
+// What the next start finds: null when there is nothing.
+fn finds(want: *const u8, what: *const u8) {
+    var all: [8]rescue.Left
+    var c: rescue.Copy
+    let n = rescue.left(all[..])
+    if want == null { t.check(n == 0,what); return }
+    t.check(n == 1,what)
+    if n == 0 { return }
+    t.check(rescue.bring_back(&all[0],&c,&d,&s) == 0,what)
+    var a = doc.whole(&s)
+    t.same(a.at[..a.len],want,what)
+    if a.at != null { heap_free(a.at) }
+    rescue.drop(&c)
+    t.check(rescue.left(all[..]) == 0,"and then there is none")
+}
+
+fn typing() {
+    fresh()
+    close_drive(rescue.Step.Settle)
+    t.check(write_down("one") == 0 && hangs(),"the drive hangs")
+    // All of this returns while it does.
+    t.check(write_down("two") == 0 && write_down("three") == 0,"typing goes on")
+    t.check(did(rescue.Step.Write) == 1 && mine == 0,"nothing was written here")
+    open_drive(); calm()
+    t.check(did(rescue.Step.Done) == 2,"a newer text takes the place of the one that waits")
+    over()
+    finds("three","the newest is there")
+}
+fn dropping() {
+    // While it is written, with one more waiting.
+    fresh()
+    close_drive(rescue.Step.Rename)
+    let _ = write_down("one"); t.check(hangs(),"hangs before the name")
+    let _ = write_down("two")
+    keeper.drop(&k,p)
+    t.check(did(rescue.Step.Drop) == 0 && mine == 0,"dropping does not wait")
+    open_drive(); calm()
+    t.check(did(rescue.Step.Done) == 1 && did(rescue.Step.Drop) == 1,"the text that waited is never written")
+    over()
+    finds(null,"dropped after the older one was written")
+    // The very first copy, before it has even a lock.
+    fresh()
+    close_drive(rescue.Step.Write)
+    let _ = write_down("one"); t.check(hangs(),"hangs at the start")
+    keeper.drop(&k,p)
+    open_drive(); calm()
+    over()
+    finds(null,"dropped before the first one was begun")
+    // Dropped, and then a new text: the drop still comes first.
+    fresh()
+    close_drive(rescue.Step.Rename)
+    let _ = write_down("one"); t.check(hangs(),"hangs")
+    keeper.drop(&k,p)
+    let _ = write_down("two")
+    open_drive(); calm()
+    t.check(did(rescue.Step.Drop) == 1,"dropped in between")
+    over()
+    finds("two","only the new one")
+    // The tab closes meanwhile.
+    fresh()
+    close_drive(rescue.Step.Settle)
+    let _ = write_down("one"); t.check(hangs(),"hangs")
+    keeper.drop(&k,p); keeper.retire(&k,p)
+    open_drive(); keeper.finish(&k); keeper.empty(&k)
+    finds(null,"a closed tab leaves nothing")
+}
+fn waiting() {
+    // Saving: the thread hangs, somebody else lets it go.
+    fresh()
+    close_drive(rescue.Step.Settle)
+    let _ = write_down("one"); t.check(hangs(),"hangs")
+    var other = thread_spawn_raw(let_go,null)
+    say("two")
+    t.check(keeper.keep(&k,p,&d,&s,true) == 0,"kept")
+    t.check(!@atomic_load(&shut,seq_cst) && did(rescue.Step.Done) == 2,"saving waits until its text is there")
+    let _ = thread_join(&other)
+    // The same at the end. What waits is done by whoever ends it.
+    close_drive(rescue.Step.Settle)
+    let _ = write_down("three"); t.check(hangs(),"hangs")
+    let _ = write_down("four")
+    other = thread_spawn_raw(let_go,null)
+    keeper.retire(&k,p); keeper.finish(&k); keeper.empty(&k)
+    t.check(!@atomic_load(&shut,seq_cst) && did(rescue.Step.Done) == 4,"the end waits")
+    let _ = thread_join(&other)
+    finds("four","the last text")
+    // Another text does not hold this one up.
+    fresh()
+    var q: *keeper.Seat
+    t.check(keeper.new_seat(&q),"a second seat")
+    close_drive(rescue.Step.Settle)
+    let _ = write_down("one"); t.check(hangs(),"hangs")
+    say("two")
+    t.check(keeper.keep(&k,q,&d,&s,true) == 0 && @atomic_load(&shut,seq_cst),"saving waits only for its own text")
+    keeper.drop(&k,q); keeper.retire(&k,q)
+    over()
+    finds("one","the other one")
+}
+fn let_go(x: *void) -> *void { later(x); return null }
+fn trouble() {
+    // No thread, and no memory while one hangs: as if there was no thread.
+    fresh()
+    keeper.no_thread = true
+    t.check(write_down("one") == 0 && mine > 0 && did(rescue.Step.Done) == 1,"without a thread it is written at once")
+    keeper.drop(&k,p)
+    t.check(did(rescue.Step.Drop) == 1,"and dropped")
+    keeper.no_thread = false
+    t.check(write_down("two") == 0,"the thread is there now"); calm()
+    t.check(k.runs,"it runs")
+    let before = mine
+    rescue.no_room = 1
+    t.check(write_down("three") == 0 && mine > before && did(rescue.Step.Done) == 3,"short of memory it is written at once")
+    // A text that waits is not lost when there is no memory for the newer one.
+    close_drive(rescue.Step.Settle)
+    let _ = write_down("four"); t.check(hangs(),"hangs")
+    let _ = write_down("five")
+    var other = thread_spawn_raw(let_go,null)
+    rescue.no_room = 2
+    t.check(write_down("six") == disk.NO_MEMORY,"no memory at all is an error")
+    let _ = thread_join(&other)
+    over()
+    finds("five","the last one there was memory for")
+    // The drive fails.
+    fresh()
+    t.check(write_down("good") == 0,"a copy"); calm()
+    let _ = env_set("XDG_STATE_HOME","/proc")
+    t.check(write_down("bad") == 0,"not known yet")
+    for i in 0..5000 { if @atomic_load(&told,seq_cst) > 0 { break }; os_sleep_ms(1) }
+    t.check(@atomic_load(&told,seq_cst) == 1 && keeper.failed(&k) != 0 && keeper.failed(&k) == 0,"the window hears of it, once")
+    say("worse"); t.check(keeper.keep(&k,p,&d,&s,true) != 0,"whoever waits is told")
+    let _ = env_set("XDG_STATE_HOME","/tmp/w/state")
+    over()
+    finds("good","the older copy is whole")
+}
+// The program ends at this step, for real: a second process.
+fn crash(at: i64, dropping_: bool, want: *const u8, what: *const u8) {
+    fresh()
+    say("older")
+    let pid = fork()
+    if pid == 0 {
+        here = 0
+        if keeper.keep(&k,p,&d,&s,true) != 0 { @syscall(231,1) }
+        die_at = at
+        if dropping_ { keeper.drop(&k,p) } else { let _ = write_down("newer") }
+        // The thread ends the program.
+        os_sleep_ms(10000)
+        @syscall(231,2)
+    }
+    var status: i32
+    t.check(pid > 0 && waitpid(pid,&status,0) == pid && status == 0,"the other process")
+    finds(want,what)
+    keeper.retire(&k,p)
+}
+fn main() -> i64 {
+    here = thread_id()
+    rescue.before = drive
+    // First, while this process has only one thread.
+    crash(rescue.Step.Write as i64,false,"older","a crash before writing")
+    crash(rescue.Step.Settle as i64,false,"older","a crash before the drive has it")
+    crash(rescue.Step.Rename as i64,false,"older","a crash before the name")
+    crash(rescue.Step.Done as i64,false,"newer","a crash after it")
+    crash(rescue.Step.Drop as i64,true,"older","a crash before dropping")
+    typing(); dropping(); waiting(); trouble()
+    text_close(&s)
+    return t.result()
+}
