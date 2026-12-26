@@ -210,7 +210,8 @@ fn trouble() {
 // Saving needs no second copy of what is on the drive already, but only when that is sure.
 fn known() {
     fresh()
-    d = doc.Document { path:"/tmp/w/a/x",mark:5,wrong:-1 }
+    d = doc.Document { mark:5,wrong:-1 }
+    doc.set_path(&d.path,"/tmp/w/a/x")
     say("")
     text_type(&s,"one"[..])
     t.check(!keeper.holds(&k,p,&d,&s),"nothing yet")
