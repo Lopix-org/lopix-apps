@@ -26,7 +26,8 @@ const BYTES = 64000000
 // Longer than this no picture may take.
 const PATIENCE = 6000
 enum Stage { Free, Asked, Ready, None }
-struct View { key: u64, px: i64, stage: Stage, surface: *void, wide: i64, high: i64, used: i64, bytes: i64 }
+// Alone: the large one beside the files. Only the last of those is of use.
+struct View { alone: bool, key: u64, px: i64, stage: Stage, surface: *void, wide: i64, high: i64, used: i64, bytes: i64 }
 struct Request { key: u64, px: i64, path: *u8 }
 struct Answer { key: u64, px: i64, dots: *u8, head: painter.Head }
 struct Helper { thread: Thread, runs: bool, pid: i64, m: *Pool }
@@ -56,18 +57,21 @@ fn find(p: *Pool, key: u64, px: i64) -> *View {
     return null
 }
 // The view, square, of so many dots. Null: there is none, or none yet.
-fn picture(w: *kit.Window, path: *const u8, changed: i64, size: i64, px: i64) -> *void {
+fn picture(w: *kit.Window, path: *const u8, changed: i64, size: i64, px: i64) -> *void { return find_picture(w,path,changed,size,px,false) }
+// The one beside the files. The ones before it give their room back first.
+fn large_picture(w: *kit.Window, path: *const u8, changed: i64, size: i64, px: i64) -> *void { return find_picture(w,path,changed,size,px,true) }
+fn find_picture(w: *kit.Window, path: *const u8, changed: i64, size: i64, px: i64, alone: bool) -> *void {
     if pool == null { pool = new_pool(w) }
     let p = pool
     if p == null || px < 1 || px > painter.SIDE_MOST { return null }
     let key = key_of(path,changed,size)
     let now = kit.now()
-    if px > 200 { p.large = key }
+    if alone { p.large = key }
     var v = find(p,key,px)
     if v == null {
         v = free_view(p,now)
         if v != null {
-            *v = View { key:key,px:px,stage:Stage.Asked,used:now }
+            *v = View { alone:alone,key:key,px:px,stage:Stage.Asked,used:now }
             if !request(p,key,px,path) { v.stage = Stage.Free }
         }
     }
@@ -93,22 +97,26 @@ fn drop_view(p: *Pool, v: *View) {
     if v.surface != null { cairo_surface_destroy(v.surface); p.bytes -= v.bytes }
     *v = View {}
 }
-fn oldest(p: *Pool, now: i64) -> *View {
+// Alone: only those that were beside the files. Their time does not matter.
+fn oldest(p: *Pool, now: i64, alone: bool) -> *View {
     var old: *View
     for i in 0..VIEWS {
         let v = &p.views[i]
-        if (v.stage == Stage.Ready || v.stage == Stage.None) && v.used < now-3000 && !(v.px > 200 && v.key == p.large) && (old == null || v.used < old.used) { old = v }
+        if (v.stage == Stage.Ready || v.stage == Stage.None) && (v.alone || (!alone && v.used < now-3000)) && !(v.alone && v.key == p.large) && (old == null || v.used < old.used) { old = v }
     }
     return old
 }
-fn free_view(p: *Pool, now: i64) -> *View {
+fn trim(p: *Pool, now: i64, alone: bool) {
     while p.bytes > BYTES {
-        let old = oldest(p,now)
+        let old = oldest(p,now,alone)
         if old == null { break }
         drop_view(p,old)
     }
+}
+fn free_view(p: *Pool, now: i64) -> *View {
+    trim(p,now,false)
     for i in 0..VIEWS { if p.views[i].stage == Stage.Free { return &p.views[i] } }
-    let old = oldest(p,now)
+    let old = oldest(p,now,false)
     if old != null { drop_view(p,old) }
     return old
 }
@@ -168,6 +176,8 @@ fn settle() {
     p.done_count = 0
     cond_notify_all(&p.turn)
     mutex_unlock(&p.lock)
+    // No later request may come that would do it.
+    trim(p,kit.now(),true)
 }
 // In the middle of a clear square.
 fn square(a: *const Answer) -> *void {

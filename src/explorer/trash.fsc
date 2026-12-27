@@ -414,11 +414,16 @@ fn forget_note(c: *const Can, file: *const u8) {
 // Tells every file in the trash of the account and in those of all drives. Note
 // is the path for restoring. It may take long, so never in the thread of a window.
 type Tell = fn(*void, *const u8, *const Note, *const disk.Info, []const u8) -> bool
-fn each(tell: Tell, data: *void) {
+fn each(tell: Tell, data: *void) { each_with(tell,data,true) }
+// The same without reading the notes, which stay empty: for work with all of them.
+fn each_name(tell: Tell, data: *void) { each_with(tell,data,false) }
+// How many notes were read. For the tests.
+var notes_read: i64
+fn each_with(tell: Tell, data: *void, read: bool) {
     let c = heap_alloc_zeroed(sizeof(Can)) as *Can
     if c == null { return }
     defer heap_free(c as *u8)
-    if home_can(c,false) == 0 { let on = each_in(c,tell,data); close_can(c); if !on { return } }
+    if home_can(c,false) == 0 { let on = each_in(c,tell,data,read); close_can(c); if !on { return } }
     var tops: Tops
     if !read_tops(&tops) { return }
     defer heap_free(tops.text)
@@ -426,13 +431,13 @@ fn each(tell: Tell, data: *void) {
     while next_top(&tops,&top) {
         for i in 0..2 {
             if drive_can(c,top.text[..top.len],i == 0,false) < 0 { continue }
-            let on = each_in(c,tell,data)
+            let on = each_in(c,tell,data,read)
             close_can(c)
             if !on { return }
         }
     }
 }
-fn each_in(c: *Can, tell: Tell, data: *void) -> bool {
+fn each_in(c: *Can, tell: Tell, data: *void, read: bool) -> bool {
     var r: disk.Reader
     var on = true
     if !disk.start_reading(&r,c.files) { return true }
@@ -442,7 +447,7 @@ fn each_in(c: *Can, tell: Tell, data: *void) -> bool {
         if name == null { break }
         var info: disk.Info
         if disk.look(c.files,name,false,&info) < 0 { continue }
-        read_note(c,name,&n)
+        if read { notes_read += 1; read_note(c,name,&n) }
         var note: names.Path
         names.path_set(&note,c.root.text[..c.root.len])
         names.path_put(&note,"/info/"[..])

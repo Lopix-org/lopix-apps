@@ -1,0 +1,26 @@
+// Folders for a path that is being typed, looked up in a thread. One at a time: what is
+// typed meanwhile stops it, and the window starts the next one after its message.
+import std.mem
+import explorer.errand as errand
+import explorer.places as places
+import explorer.window as window
+import lopix.app.kit as kit
+import shared.names as names
+
+const MOST = 8
+struct Guesser { e: errand.Errand, path: names.Path, slash: bool, out: [MOST]names.Path, count: i64 }
+// Null without memory. Slash: everything in path, else what begins like it.
+fn start(w: *kit.Window, path: *const names.Path, slash: bool) -> *Guesser {
+    let g = heap_alloc_zeroed(sizeof(Guesser)) as *Guesser
+    if g == null { return null }
+    g.path = *path
+    g.slash = slash
+    if !errand.start(&g.e,w,window.Id.Guessed,0,look,drop,g as *void) { heap_free(g as *u8); return null }
+    return g
+}
+fn look(data: *void) { let g = data as *Guesser; g.count = places.guesses(&g.path,g.slash,&g.e.stop,g.out[..]) }
+fn drop(data: *void) { heap_free(data as *u8) }
+fn is_for(g: *const Guesser, path: *const names.Path, slash: bool) -> bool {
+    // A stopped one may have missed some.
+    return !errand.is_stopped(&g.e) && g.slash == slash && str_equal(&g.path.text,&path.text)
+}

@@ -285,8 +285,37 @@ fn new_places_of(old: *const Listing, new: *const Listing, out: *i64) -> bool {
     return true
 }
 fn hash(s: *const u8) -> i64 { return (hash_fnv1a(s,str_len(s)) >> 8) as i64 }
+// How many rows were looked at for a name. For the tests.
+var looked: i64
 // The row with this name, or -1.
 fn row_of(l: *const Listing, name: *const u8) -> i64 {
-    for i in 0..l.row_count { if str_equal(row(l,i).name,name) { return i } }
+    for i in 0..l.row_count { looked += 1; if str_equal(row(l,i).name,name) { return i } }
     return -1
+}
+const FEW = 8
+// The rows of these names, or -1. Many names are found in one walk through the rows.
+fn rows_of(l: *const Listing, wanted: []const *const u8, out: *i64) {
+    var room = 16
+    while room < wanted.len*2 { room *= 2 }
+    var table: *i32
+    if wanted.len > FEW { table = new_rows(room) }
+    if table == null { for i in 0..wanted.len { out[i] = row_of(l,wanted[i]) }; return }
+    for i in 0..wanted.len {
+        out[i] = -1
+        var h = hash(wanted[i]) & (room-1)
+        while table[h] != 0 { h = (h+1) & (room-1) }
+        table[h] = (i+1) as i32
+    }
+    for i in 0..l.row_count {
+        let name = row(l,i).name
+        looked += 1
+        var h = hash(name) & (room-1)
+        // To the end, as a name may be wanted twice.
+        while table[h] != 0 {
+            let k = table[h] as i64-1
+            if out[k] < 0 && str_equal(wanted[k],name) { out[k] = i }
+            h = (h+1) & (room-1)
+        }
+    }
+    heap_free(table as *u8)
 }

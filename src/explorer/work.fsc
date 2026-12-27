@@ -115,6 +115,12 @@ fn end_job(j: *Job) {
     bag_close(&j.keep)
     mem_set_bytes(j as *u8,0,sizeof(Job))
 }
+// After Done, when only Undo can still need it: its thread ends, and what it was asked to
+// do is not kept. The steps have their own texts.
+fn rest(j: *Job) {
+    if thread_valid(j.thread) { let _ = thread_join(&j.thread) }
+    bag_close(&j.items)
+}
 fn can_undo(j: *const Job) -> bool {
     if j.office != null { return j.back }
     var s = j.steps

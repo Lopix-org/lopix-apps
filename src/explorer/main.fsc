@@ -2,6 +2,8 @@
 import std.io
 import std.mem
 import explorer.about as about
+import explorer.drives as drives
+import explorer.errand as errand
 import explorer.painter as painter
 import explorer.places as places
 import explorer.window as window
@@ -52,5 +54,8 @@ fn open(paths: *const names.Path, n: i64) -> i64 {
     if !window.root_stopped { window.forget(m) }
     window.root_model = null
     window.sweep()
+    drives.wait_for_all()
+    // One that hangs in a drive that does not answer ends with the program.
+    if !errand.wait_for_all(2000) { @syscall(231,code) }
     return code
 }

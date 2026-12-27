@@ -6,6 +6,7 @@ import std.sync
 import shared.disk as disk
 import shared.names as names
 import explorer.trash as trash
+import explorer.tasks as tasks
 import explorer.work as work
 import help.check as t
 import explorer.world as w
@@ -350,7 +351,35 @@ fn simple_drives() {
     disk.plain_rename = false
     disk.shut(a); disk.shut(b)
 }
+// What waits for Undo keeps its steps, but no thread and no list of what was asked.
+fn ended(s: *tasks.Tasks, @consume one: *tasks.Task) -> bool { w.finish(one.job); return tasks.keep(s,one) }
+fn resting() {
+    w.fresh()
+    w.file("/tmp/w/a/x0","x")
+    var all: tasks.Tasks
+    let names_ = ["/tmp/w/a/x0","/tmp/w/a/x1","/tmp/w/a/x2","/tmp/w/a/x3"]
+    for i in 0..3 {
+        let one = tasks.new_task(work.Work.Rename)
+        if one == null { t.check(false,"a task"); return }
+        t.check(tasks.add(one,names_[i]) && work.set_name(one.job,names_[i+1]+9),"a rename")
+        t.check(ended(&all,one),"kept for Undo")
+    }
+    var bytes = 0
+    for q in all.done[..all.done_count] {
+        t.check(!thread_valid(q.job.thread) && q.job.items.blocks == null && q.job.items.at == null,"finished for good")
+        var b = q.job.keep.blocks
+        while b != null { b = b.next; bytes += q.job.keep.size }
+    }
+    t.check(bytes <= 3*4096,"small")
+    for i in 0..3 {
+        let u = tasks.undo_of(&all,0)
+        if u == null { t.check(false,"an undo"); return }
+        t.check(!ended(&all,u),"undone")
+    }
+    t.check(w.has("/tmp/w/a/x0","x") && all.done_count == 0,"every step back")
+}
 fn main() -> i64 {
+    resting()
     copying()
     moving()
     taken()

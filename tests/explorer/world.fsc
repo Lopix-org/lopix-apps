@@ -113,6 +113,12 @@ fn rest(path: *const u8) -> i64 {
     return n
 }
 
+fn svg() -> *const u8 {
+    let path = "/tmp/w/sun.svg"
+    file(path,"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"900\"><circle cx=\"450\" cy=\"450\" r=\"400\" fill=\"#fa0\"/></svg>")
+    return path
+}
+
 // ---- Jobs ----
 
 var asked: i64

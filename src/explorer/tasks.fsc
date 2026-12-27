@@ -75,6 +75,7 @@ fn keep(s: *Tasks, t: *Task) -> bool {
         return false
     }
     if !work.can_undo(t.job) { drop_task(t); return false }
+    work.rest(t.job)
     return push(s,t)
 }
 fn push(s: *Tasks, t: *Task) -> bool {
