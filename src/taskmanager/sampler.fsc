@@ -223,6 +223,23 @@ fn cards(s: *Sampler) {
         for &q in a.list[..a.count] { ledger.told(&s.book,q.pid,q.draw,q.video,q.memory) }
     }
 }
+// A card that is awake and does not say how busy it is.
+fn silent(pc: *const computer.Computer) -> bool {
+    for &c in pc.cards[..pc.card_count] { if !c.load.sleeping && c.load.busy < 0 && c.maker != graphics.Maker.Nvidia { return true } }
+    return false
+}
+fn counted(s: *const Sampler, pc: *computer.Computer) {
+    for &c in pc.cards[..pc.card_count] {
+        if c.load.sleeping || c.load.busy >= 0 { continue }
+        for &u in s.book.uses[..s.book.use_count] {
+            if u.draw < 0 || !str_equal(&u.slot,&c.slot) { continue }
+            c.counted = true
+            // Several parts of the card can be busy at once, but no more than all of it.
+            c.load.busy = min_i64(1000,u.draw/1000)
+            if c.load.video < 0 { c.load.video = min_i64(1000,u.video/1000) }
+        }
+    }
+}
 struct Time { s: i64, ns: i64 }
 fn round(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot) {
     // Rates of drives and so on are kept in place, so begin with the last picture.
@@ -235,13 +252,18 @@ fn round(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot) 
     computer.step(&s.meter,now,computer.Want { cores:want.cores,heat:want.heat },&out.pc)
     out.listed = false
     out.rest = UNKNOWN
+    let count = silent(&out.pc)
     if want.list {
         for &c in s.meter.cards.list[..s.meter.cards.count] {
             if c.maker == graphics.Maker.Nvidia && s.meter.nvidia.ready { ledger.others(&s.book,&c.slot) }
         }
-        out.listed = ledger.step(&s.book,now,ledger.Want { memory:true,traffic:want.traffic,graphics:want.graphics,kernel:want.kernel,swap:want.swap })
-        if out.listed && want.graphics { cards(s) }
+        out.listed = ledger.step(&s.book,now,ledger.Want { memory:true,traffic:want.traffic,graphics:want.graphics || count,kernel:want.kernel,swap:want.swap })
+        if out.listed && (want.graphics || count) { cards(s); counted(s,&out.pc) }
         if out.listed { listed(s,want,now,rates && now > old_at && s.book.rounds > 1,out) }
+    } else if count {
+        // Only the programs that have the card open, and no apps.
+        quiet(s)
+        if ledger.step(&s.book,now,ledger.Want { graphics:true }) { counted(s,&out.pc) }
     } else { ledger.rest(&s.book); quiet(s) }
     if !out.listed { out.row_count = 0; out.app_count = 0 }
     // What it costs itself, over some seconds.

@@ -5,9 +5,11 @@ import std.io
 import std.mem
 import std.os
 import shared.text as txt
+import lopix.system.graphics as graphics
 import lopix.system.nvidia as nvidia
 import taskmanager.computer as computer
 import taskmanager.ledger as ledger
+import taskmanager.sampler as sampler
 
 const S = 1000000000
 var failed: bool
@@ -123,6 +125,41 @@ fn many() {
     for i in 0..1500 { gone(2000+i) }
     step(503*S)
 }
+var s: sampler.Sampler
+// Intel's old driver: time of each program, and nothing in /sys.
+fn intel(want: ledger.Want) {
+    program(91,1,9001,0,0,0)
+    check(fs_mkdir_p("/tmp/proc/91/fd",493) >= 0 && fs_mkdir_p("/tmp/proc/91/fdinfo",493) >= 0,"folders")
+    check(@syscall(88,"/dev/dri/renderD129","/tmp/proc/91/fd/3") == 0,"door")
+    write("/tmp/proc/91/fdinfo/3","drm-driver: i915\ndrm-client-id: 4\ndrm-pdev: 0000:00:02.0\ndrm-engine-render: 100 ns\ndrm-engine-copy: 0 ns\ndrm-engine-video: 0 ns\ndrm-engine-capacity-video: 2\ndrm-engine-video-enhance: 0 ns\n")
+    check(ledger.step(&l,505*S+S/2,want),"intel")
+    write("/tmp/proc/91/fdinfo/3","drm-driver: i915\ndrm-client-id: 4\ndrm-pdev: 0000:00:02.0\ndrm-engine-render: 100000100 ns\ndrm-engine-copy: 50000000 ns\ndrm-engine-video: 200000000 ns\ndrm-engine-capacity-video: 2\ndrm-engine-video-enhance: 0 ns\n")
+    check(ledger.step(&l,506*S,want),"intel again")
+    check(l.use_count == 2 && str_equal(&l.uses[1].slot,"0000:00:02.0") && l.uses[1].draw == 300000 && l.uses[1].video == 200000,"counted from its programs")
+    // From there to the graph.
+    var pc: computer.Computer
+    pc.card_count = 2
+    for &c in pc.cards[..2] { c.load = graphics.nothing() }
+    mem_copy_bytes(&pc.cards[0].slot,"0000:00:02.0",13)
+    mem_copy_bytes(&pc.cards[1].slot,"0000:03:00.0",13)
+    pc.cards[1].load.busy = 70
+    s.book = l
+    check(sampler.silent(&pc),"one does not say it")
+    sampler.counted(&s,&pc)
+    check(pc.cards[0].counted && pc.cards[0].load.busy == 300 && pc.cards[0].load.video == 200,"the graph gets it")
+    check(!pc.cards[1].counted && pc.cards[1].load.busy == 70 && !sampler.silent(&pc),"a driver that says it is believed")
+    pc.cards[0].load = graphics.nothing(); pc.cards[0].load.sleeping = true
+    check(!sampler.silent(&pc),"asleep stays asleep")
+    gone(91)
+    check(ledger.step(&l,507*S,want) && l.uses[1].draw == 0,"nobody uses it")
+    // A driver that tells nothing is not idle.
+    program(92,1,9002,0,0,0)
+    check(fs_mkdir_p("/tmp/proc/92/fd",493) >= 0 && fs_mkdir_p("/tmp/proc/92/fdinfo",493) >= 0 && @syscall(88,"/dev/dri/renderD130","/tmp/proc/92/fd/3") == 0,"door")
+    write("/tmp/proc/92/fdinfo/3","drm-driver: other\ndrm-client-id: 5\ndrm-pdev: 0000:07:00.0\n")
+    check(ledger.step(&l,508*S,want) && ledger.step(&l,509*S,want) && l.uses[2].draw == ledger.UNKNOWN,"not said is not known")
+    gone(92)
+    check(ledger.step(&l,510*S,want),"after it")
+}
 fn cards() {
     program(90,1,9000,0,0,0)
     check(fs_mkdir_p("/tmp/proc/90/fd",493) >= 0 && fs_mkdir_p("/tmp/proc/90/fdinfo",493) >= 0,"folders")
@@ -137,9 +174,11 @@ fn cards() {
     check(ledger.step(&l,505*S,want),"cards again")
     check(of(90).draw == 250000 && of(90).video == 500000,"drawing and video, counted once")
     check(of(1).draw == ledger.UNKNOWN,"no connection")
+    check(l.use_count == 1 && l.uses[0].draw == 250000 && l.uses[0].video == 500000,"the card, from its programs")
+    intel(want)
     // A card that tells of all programs itself.
     ledger.others(&l,"0000:03:00.0")
-    check(ledger.step(&l,506*S,want) && of(90).draw == ledger.UNKNOWN && of(90).card_memory == ledger.UNKNOWN,"its files are not counted")
+    check(ledger.step(&l,511*S,want) && of(90).draw == ledger.UNKNOWN && of(90).card_memory == ledger.UNKNOWN,"its files are not counted")
     var a: computer.Asked
     let used = [nvidia.Sample { pid:90,card:30,encoder:80,decoder:40 },nvidia.Sample { pid:90,card:20 },nvidia.Sample { pid:1,card:4000000000 },nvidia.Sample {}]
     computer.use_of(&a,used[..])

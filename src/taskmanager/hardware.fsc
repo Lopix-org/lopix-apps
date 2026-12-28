@@ -214,7 +214,9 @@ fn graphics_page(p: *page.Put) {
         page.say(p,b,words_,at.NativeRole.Label)
         return
     }
-    page.head(p,&c.name,&c.driver,facts.percent(w,l.busy))
+    var from = &c.driver[0]
+    if c.counted { from = joined(w,from,", counted from your programs","") }
+    page.head(p,&c.name,from,facts.percent(w,l.busy))
     page.chart_card(p,page.Line { id:Id.Chart,name:"Graphics",said:facts.percent(w,l.busy),first:page.series(p,&m.past.cards[i].busy),most:1000,high:140 })
     var r: page.Rows
     users(p,facts.Of.Graphics,&r)

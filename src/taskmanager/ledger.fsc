@@ -56,6 +56,9 @@ struct Program {
     seen: bool, shown_ticks: i64, shown_io: programs.Traffic, odd_io: bool,
 }
 struct Door { pid: i64, start: i64, fd: i64 }
+// What the programs did with one card together. Some drivers, as Intel's, say it of each program
+// and never of the card.
+struct Use { slot: [16]u8, says: bool, draw: i64, video: i64 }
 struct Bank { list: *Program, count: i64, room: i64, at: i64 }
 struct Ledger {
     proc: [256]u8,
@@ -66,6 +69,8 @@ struct Ledger {
     page: r.Page,
     // Cards that somebody else asks, see told(). Their files are not counted as well.
     others: [graphics.MOST][16]u8, other_count: i64,
+    // One for each card that a program had open since the ledger was opened.
+    uses: [graphics.MOST]Use, use_count: i64,
     // How many files are open and may be. Zero: each one is opened each time.
     open: i64, may_open: i64,
     // Called for a note whose program has ended.
@@ -324,6 +329,7 @@ fn cards(l: *Ledger, now: i64) {
     let ns = now-l.clients_at
     let again = l.clients_at != 0 && ns > 0
     l.clients_at = now
+    for &u in l.uses[..l.use_count] { u.draw = UNKNOWN; u.video = UNKNOWN; if again && u.says { u.draw = 0; u.video = 0 } }
     var open = 0
     for i in 0..l.door_count {
         let d = l.doors[i]
@@ -336,6 +342,8 @@ fn cards(l: *Ledger, now: i64) {
         l.client_count += 1
         let k = place(new,d.pid)
         if k < 0 { continue }
+        let u = use_at(l,&c.slot)
+        if u != null && c.says && !u.says { u.says = true; if again { u.draw = 0; u.video = 0 } }
         if elsewhere(l,&c.slot) { continue }
         let q = &new.list[k]
         q.card_memory = max_i64(0,q.card_memory)+c.memory
@@ -346,13 +354,25 @@ fn cards(l: *Ledger, now: i64) {
         var before: *const graphics.Client
         if o >= 0 { before = &l.clients_old[o] }
         var draw = 0
+        var video = 0
         for e in 0..graphics.ENGINES {
             let v = engine(before,c,e,ns)
-            if e == graphics.Engine.Video { q.video = max_i64(0,q.video)+v } else { draw += v }
+            if e == graphics.Engine.Video { video += v } else { draw += v }
         }
+        q.video = max_i64(0,q.video)+video
         q.draw = max_i64(0,q.draw)+draw
+        if u != null && u.says { u.draw += draw; u.video += video }
     }
     l.door_count = open
+}
+fn use_at(l: *Ledger, slot: *const u8) -> *Use {
+    for &u in l.uses[..l.use_count] { if str_equal(&u.slot,slot) { return u } }
+    if l.use_count == graphics.MOST { return null }
+    let u = &l.uses[l.use_count]
+    l.use_count += 1
+    *u = Use { draw:UNKNOWN,video:UNKNOWN }
+    mem_copy_bytes(&u.slot,slot,16)
+    return u
 }
 fn elsewhere(l: *const Ledger, slot: *const u8) -> bool {
     for i in 0..l.other_count { if str_equal(&l.others[i],slot) { return true } }

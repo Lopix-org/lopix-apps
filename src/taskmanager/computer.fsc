@@ -26,7 +26,8 @@ struct Drive {
     total: i64, free: i64, main: bool,
 }
 struct Device { name: [32]u8, facts: network.Facts, counts: bool, received: i64, sent: i64, all_received: i64, all_sent: i64 }
-struct Card { slot: [16]u8, name: [96]u8, driver: [24]u8, maker: graphics.Maker, load: graphics.Load }
+// Counted: the driver does not say how busy the card is, so its programs were added up.
+struct Card { counted: bool, slot: [16]u8, name: [96]u8, driver: [24]u8, maker: graphics.Maker, load: graphics.Load }
 struct Computer {
     // Thousandths of all processors.
     busy: i64, kernel: i64,
@@ -188,6 +189,7 @@ fn all_cards(m: *Meter, out: *Computer) {
         mem_copy_bytes(&q.name,&c.name,96)
         mem_copy_bytes(&q.driver,&c.driver,24)
         q.maker = c.maker
+        q.counted = false
         if c.maker == graphics.Maker.Nvidia {
             // The library would wake the card, so it waits until somebody else has.
             if !m.tried && !graphics.sleeps(&m.sys,c) { m.tried = true; let _ = nvidia.open(&m.nvidia) }
