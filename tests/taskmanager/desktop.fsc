@@ -1,0 +1,189 @@
+// The Task Manager on the private desktop of desktop.mk, beside 400 other programs: that it finds Lopad,
+// ends it through its window, what it needs itself with reading and drawing, and nothing while hidden.
+import std.io
+import std.mem
+import std.os
+import std.process
+import explorer.world as world
+import help.check as t
+import help.desk as desk
+import lopix.x11.clients as clients
+import lopix.x11.core as x
+import lopix.x11.properties as prop
+import taskmanager.about as about
+
+extern "libX11.so.6" fn XIconifyWindow(d: *void, w: u64, screen: i32) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+const NOTE = "/tmp/home/Documents/Note.txt"
+const CROWD = 400
+
+// What a program used until now, in ns: the clock that Linux keeps for each process.
+fn used(pid: i64) -> i64 {
+    var now: [2]i64
+    if @syscall(228,((0-pid-1)<<3)|2,&now) != 0 { return 0 }
+    return now[0]*1000000000+now[1]
+}
+// Hundredths of a percent of one core in this time.
+fn cost(pid: i64, name: *const u8) -> i64 {
+    os_sleep_ms(1500)
+    let a = used(pid)
+    let from = os_clock_ns()
+    os_sleep_ms(4000)
+    let n = (used(pid)-a)*10000/(os_clock_ns()-from)
+    io_print(name); io_print(": "); io_print_i64(n/100); io_print("."); io_print_i64(n/10%10); io_print_i64(n%10); io_println("% of one core")
+    return n
+}
+// 3 is minimized, 1 is shown.
+fn state(id: u32, want: u32) -> bool {
+    for i in 0..300 {
+        var now: [2]u32
+        let name = prop.atom(&desk.d,"WM_STATE"[..])
+        if prop.get32(&desk.d,id,name,name,now[..]) > 0 && now[0] == want { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn gone(class: *const u8) -> bool {
+    let k = str_len(class)+1
+    for i in 0..400 {
+        var ids: [32]u32
+        let n = prop.get32(&desk.d,desk.d.screen.root,prop.atom(&desk.d,"_NET_CLIENT_LIST"[..]),33,ids[..])
+        var there = false
+        for j in 0..n { var bytes: [200]u8; if prop.get8(&desk.d,ids[j],67,31,bytes[..]) == 2*k && str_equal(&bytes,class) { there = true } }
+        if !there { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+// Whether a program may ask windows if they still listen, beside the window manager. Our own window
+// says that it knows the question and never answers. Lopad answers.
+var pulse: clients.Pulse
+var all: clients.Clients
+fn quiet_ones() -> bool {
+    var words: clients.Names
+    if !clients.names(&desk.d,&words) { return desk.fail("names") }
+    let own = x.window(&desk.d,desk.d.screen.root,40,40,300,200,0,0,false)
+    let knows = [words.ping]
+    if own == 0 || !prop.put32(&desk.d,own,words.protocols,4,knows[..]) || !x.map_window(&desk.d,own) { return desk.fail("a window that does not answer") }
+    var mute = false
+    var pad = true
+    var there = false
+    for i in 0..70 {
+        if !clients.read(&desk.d,&words,&all) { return desk.fail("clients") }
+        clients.feel(&desk.d,&words,&pulse,&all,os_clock_ns())
+        for &c in all.list[..all.count] {
+            if c.window == own { mute = c.quiet }
+            if str_equal(&c.class,"org.lopix.Lopad") { there = true; pad = c.quiet }
+        }
+        if mute { break }
+        os_sleep_ms(100)
+    }
+    desk.shot("taskmanager-real-silent")
+    clients.rest(&desk.d,&words,&pulse)
+    let _ = x.destroy(&desk.d,own)
+    t.check(mute,"a window that does not answer is found")
+    t.check(there && !pad,"Lopad answers")
+    return true
+}
+fn drag(ax: i64, ay: i64, bx: i64, by: i64) {
+    desk.go(ax,ay)
+    desk.button(1,true)
+    for i in 1..11 { desk.go(ax+(bx-ax)*i/10,ay+(by-ay)*i/10) }
+    os_sleep_ms(200)
+    desk.shot("taskmanager-real-drag")
+    desk.button(1,false)
+    os_sleep_ms(200)
+}
+fn in_front(id: u32) -> bool {
+    let above = prop.atom(&desk.d,"_NET_WM_STATE_ABOVE"[..])
+    for i in 0..200 {
+        var now: [16]u32
+        let n = prop.get32(&desk.d,id,prop.atom(&desk.d,"_NET_WM_STATE"[..]),4,now[..])
+        for j in 0..n { if now[j] == above { return true } }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn use_it() -> bool {
+    let crowd = ["/usr/bin/bash","-c","for i in {1..400}; do sleep 300 & done; wait"]
+    let c = desk.run(crowd[..])
+    if c == null { return desk.fail("many programs") }
+    defer { proc_kill(c); proc_close(c) }
+    let args = ["/apps/lopad",NOTE]
+    let q = desk.run(args[..])
+    if q == null { return desk.fail("start Lopad") }
+    defer proc_close(q)
+    if desk.window("org.lopix.Lopad",0) == 0 { return desk.fail("Lopad") }
+    let own = ["/apps/taskmanager"]
+    let p = desk.run(own[..])
+    if p == null { return desk.fail("start") }
+    defer proc_close(p)
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,"Task Manager") || !desk.place(id,430,96,1060,760) { return desk.fail("its window") }
+    if !quiet_ones() { return false }
+    desk.shot("taskmanager-real")
+    let pid = proc_pid(p)
+    // The limit of the proposal is 1%. This server draws in software, as the program does.
+    let list = cost(pid,"the list")
+    var x: i64
+    var y: i64
+    desk.origin(id,&x,&y)
+    desk.click(x+80,y+167,1)
+    let one = cost(pid,"the processor page")
+    desk.shot("taskmanager-real-processor")
+    desk.click(x+80,y+103,1)
+    let two = cost(pid,"the overview")
+    desk.shot("taskmanager-real-overview")
+    // The processor goes to the place of the memory. Cancel gives all of it up.
+    desk.click(x+926,y+24,1)
+    os_sleep_ms(300)
+    desk.shot("taskmanager-real-edit")
+    drag(x+400,y+150,x+378,y+370)
+    desk.shot("taskmanager-real-moved")
+    desk.click(x+924,y+23,1)
+    os_sleep_ms(300)
+    // The small one, above all others.
+    desk.click(x+996,y+24,1)
+    let tiny = desk.window(about.ID,id)
+    if tiny == 0 { return desk.fail("the small window") }
+    t.check(in_front(tiny),"it stays in front")
+    os_sleep_ms(1200)
+    desk.shot("taskmanager-real-small")
+    desk.ask_to_close(tiny)
+    os_sleep_ms(300)
+    XIconifyWindow(desk.keys,id as u64,0)
+    XSync(desk.keys,0)
+    if !state(id,3) { return desk.fail("minimize") }
+    let less = cost(pid,"minimized")
+    t.check(less <= 10,"it rests while nobody sees it")
+    var words: clients.Names
+    if !clients.names(&desk.d,&words) || !clients.show(&desk.d,&words,id) || !state(id,1) || !desk.active(id) { return desk.fail("back again") }
+    t.check(list <= 100 && one <= 100 && two <= 100,"cheap")
+    // Ends Lopad through its window.
+    desk.click(x+80,y+70,1)
+    os_sleep_ms(300)
+    desk.ctrl('f')
+    desk.write("lopad")
+    os_sleep_ms(500)
+    desk.click(x+400,y+144,1)
+    os_sleep_ms(200)
+    desk.key(0xffff)
+    os_sleep_ms(400)
+    desk.shot("taskmanager-real-end")
+    desk.key(0xff09)
+    desk.key(desk.ENTER)
+    if !gone("org.lopix.Lopad") { desk.shot("taskmanager-real-failed"); return desk.fail("Lopad was asked to close") }
+    os_sleep_ms(1500)
+    desk.shot("taskmanager-real-after")
+    desk.ask_to_close(id)
+    return desk.ended(p) || desk.fail("close")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 2 }
+    world.folder("/tmp/home/Documents")
+    world.file(NOTE,"A note.\n")
+    let ok = desk.open(argv[1]) && use_it()
+    desk.close()
+    if !ok { return 1 }
+    return t.result()
+}

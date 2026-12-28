@@ -1,0 +1,189 @@
+// The page with your choices, and the panel for the order of the sidebar.
+import std.math
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.metrics
+import lopix.ui.choice
+import lopix.ui.collection
+import lopix.ui.layout
+import lopix.ui.push_button
+import lopix.ui.switch as switches
+import shared.text as txt
+import taskmanager.facts as facts
+import taskmanager.model
+import taskmanager.page as page
+import taskmanager.says as says
+import taskmanager.settings as settings
+
+fn title_of(p: i64) -> *const u8 {
+    let all = ["","Apps","Overview","Processor","Memory","Graphics","Drives","Network","Sensors","Services","Options"]
+    return all[p]
+}
+fn show(m: *Model, w: *kit.Window, room: Box) {
+    page.show(m,w,room,"Options",body)
+    order_panel(m,w)
+}
+fn body(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let s = &m.set
+    group(p,"Reading")
+    var cost = "Shorter costs more."
+    if m.shot != null && m.shot.cost >= 0 { cost = joined(w,"Shorter costs more. The Task Manager now needs ",said(w,says.tenths,max_i64(1,(m.shot.cost+500)/1000))," of one core.") }
+    let every = [one(Id.Every,1,"0.5 s",500,s.every),one(Id.Every,2,"1 s",1000,s.every),one(Id.Every,3,"2 s",2000,s.every),one(Id.Every,4,"5 s",5000,s.every)]
+    choices(p,"Read every",cost,every[..])
+    toggle(p,Id.Background,"Go on in the background","Keeps the lines without a gap while the window is hidden. Apps are not read then.",s.background)
+    group(p,"Showing")
+    let per = [one(Id.Percent,1,"The whole computer",0,s.one_core as i64),one(Id.Percent,2,"One core",1,s.one_core as i64)]
+    choices(p,"100% means","For the processor column of an app",per[..])
+    let heat = [one(Id.Heat,1,"°C",0,s.fahrenheit as i64),one(Id.Heat,2,"°F",1,s.fahrenheit as i64)]
+    choices(p,"Temperature","",heat[..])
+    let r = row(p,"Begin with","",190)
+    if !p.dry {
+        let all = kit.many[CollectionItem](w,settings.PAGES)
+        var n = 0
+        for i in s.order[..settings.PAGES-1] { if i != settings.Page.Services as i64 && !s.hidden[i] { all[n] = CollectionItem { name:title_of(i),checked:i == s.first }; n += 1 } }
+        kit.dropdown(w,Id.First,r,"Begin with",all[..n])
+    }
+    let change = PushButton { name:"Change…" }
+    let q = row(p,"Order of the sidebar and hidden pages","",kit.button_width(w,change))
+    if !p.dry { kit.button(w,Id.Change,q,change,null) }
+    group(p,"Ending apps")
+    toggle(p,Id.Asks,"Ask before ending an app","Always asks when it belongs to the desktop.",s.asks)
+    group(p,"Your corrections")
+    var n = "None. When a program is listed below the wrong app, choose “Belongs to” in its menu."
+    if s.word_count > 0 { n = joined(w,said(w,number,s.word_count)," programs belong to the app that you said.","") }
+    let clear = PushButton { name:"Forget them" }
+    let c = row(p,"Programs that you gave to an app",n,kit.button_width(w,clear))
+    var why: *const u8
+    if s.word_count == 0 { why = "There are none" }
+    if !p.dry { kit.button(w,Id.NewsOne,c,clear,why) }
+}
+fn number(t: *txt.Text, n: i64) { txt.add_number(t,n) }
+fn one(id: Id, row: i64, name: *const u8, value: i64, now: i64) -> Choice { return Choice { key:kit.key(id,row),name:name,value:value,checked:value == now } }
+fn group(p: *page.Put, name: *const u8) {
+    if p.y > p.box.y+18 && p.said > 0 { p.y += 14 }
+    let high = page.line_of(p,TypeRole.Emphasis)
+    let b = Box { x:p.box.x,y:p.y,w:p.box.w,h:high }
+    page.mark(p,b,layouts.Mark { name:name,style:TypeRole.Emphasis })
+    page.say(p,b,name,at.NativeRole.Heading)
+    p.y += high+4
+}
+// The words, and the place for its control at the end.
+fn row(p: *page.Put, name: *const u8, small: *const u8, wide: i64) -> Box {
+    let line = kit.line(p.w)
+    var b = Box { x:p.box.x,y:p.y,w:p.box.w,h:0 }
+    let below = wide > p.box.w-150
+    var words_ = p.box.w-wide-16
+    if below { words_ = p.box.w }
+    let h1 = page.high_of(p,name,TypeRole.Body,words_)
+    var h2 = 0
+    if small[0] != 0 { h2 = page.high_of(p,small,TypeRole.Auxiliary,words_) }
+    var high = max_i64(h1+h2,line)+16
+    if below { high = h1+h2+line+22 }
+    var y = p.y+(high-h1-h2)/2
+    if below { y = p.y+8 }
+    page.mark(p,page.spot(p,b,0,y,words_,h1),layouts.Mark { name:name,style:TypeRole.Body,wrap:true })
+    if h2 > 0 { page.mark(p,page.spot(p,b,0,y+h1,words_,h2),layouts.Mark { name:small,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,wrap:true }); page.say(p,page.spot(p,b,0,y+h1,words_,h2),small,at.NativeRole.Label) }
+    b.h = high
+    if !p.dry { layouts.ground(p.w,Box { x:b.x,y:b.y+high-1,w:b.w,h:1 },layouts.Ground { bottom:true }) }
+    p.y += high
+    if below { return page.spot(p,b,0,b.y+high-line-8,min_i64(wide,b.w),line) }
+    return page.spot(p,b,b.w-wide,b.y+(high-line)/2,wide,line)
+}
+fn choices(p: *page.Put, name: *const u8, small: *const u8, all: []const Choice) {
+    let b = row(p,name,small,kit.options_width(p.w,ChoiceRole.Joined,all))
+    if !p.dry { kit.options(p.w,b,ChoiceRole.Joined,name,all) }
+}
+fn toggle(p: *page.Put, id: Id, name: *const u8, small: *const u8, on: bool) {
+    let b = row(p,name,small,50)
+    if !p.dry { kit.toggle_as(p.w,id,b,switches.SwitchSpec { name:name,checked:on,bare:true }) }
+}
+
+// ---- The order of the sidebar ----
+
+fn order_panel(m: *Model, w: *kit.Window) {
+    let s = &m.set
+    let line = kit.line(w)
+    let n = settings.PAGES-2
+    let wide = min_i64(380,w.area.w-16)
+    let high = min_i64(w.area.h-16,16+26+22+8+n*(line+4)+12+line+16)
+    let box = Box { x:w.area.x+(w.area.w-wide)/2,y:w.area.y+max_i64(8,(w.area.h-high)/2),w:wide,h:high }
+    if !kit.question_panel(w,Id.Order,box) { return }
+    var b = Box { x:box.x+18,y:box.y+16,w:box.w-36,h:box.h-32 }
+    kit.heading(w,Id.SideList,kit.cut_top(w,&b,26),"Sidebar")
+    layouts.mark(w,kit.cut_top(w,&b,22),layouts.Mark { name:"Pages without a tick are not shown.",style:TypeRole.Auxiliary,ink:layouts.Ink.Sub })
+    let _ = kit.cut_top(w,&b,8)
+    let foot = kit.cut_bottom(w,&b,line)
+    let _ = kit.cut_bottom(w,&b,12)
+    let inner = kit.begin_scroll(w,Id.SideList,b,"Pages",n*(line+4)-4,&m.aside)
+    var y = inner.y
+    var at_ = 0
+    for i, p in s.order[..settings.PAGES-1] {
+        if p == settings.Page.Services as i64 { continue }
+        at_ += 1
+        let tick = [Choice { key:kit.key(Id.SideTick,p),name:title_of(p),value:p,checked:!s.hidden[p] }]
+        kit.options(w,layouts.part_at(w,b,0,y,b.w-2*line-24,line),ChoiceRole.Check,title_of(p),tick[..])
+        var up: *const u8
+        var down: *const u8
+        if at_ == 1 { up = "It is the first one" }
+        if at_ == n { down = "It is the last one" }
+        kit.place_button(w,kit.key(Id.SideUp,p),layouts.part_at(w,b,b.w-2*line-16,y,line,line),PushButton { name:joined(w,title_of(p)," up",""),icon:icons.Icon.Upward,symbol:true,plain:true },up)
+        kit.place_button(w,kit.key(Id.SideDown,p),layouts.part_at(w,b,b.w-line-12,y,line,line),PushButton { name:joined(w,title_of(p)," down",""),icon:icons.Icon.Download,symbol:true,plain:true },down)
+        y += line+4
+    }
+    kit.end_scroll(w)
+    let done = PushButton { name:"Done",primary:true }
+    let width = kit.button_width(w,done)
+    kit.button(w,Id.Leave,layouts.part_at(w,foot,foot.w-width,foot.y,width,line),done,null)
+    kit.end_panel(w)
+}
+fn shift(s: *settings.Settings, page_: i64, by: i64) {
+    let n = settings.PAGES-1
+    var i = 0
+    while i < n && s.order[i] != page_ { i += 1 }
+    var j = i+by
+    // Over the one that is not there yet.
+    while j >= 0 && j < n && s.order[j] == settings.Page.Services as i64 { j += by }
+    if i == n || j < 0 || j >= n { return }
+    s.order[i] = s.order[j]
+    s.order[j] = page_
+}
+fn act_on(m: *Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    let s = &m.set
+    if a.kind == kit.ActionKind.Change {
+        match a.id {
+            Id.Every => { s.every = a.value; wish(m) }
+            Id.Background => { s.background = !s.background; wish(m) }
+            Id.Percent => { s.one_core = a.value == 1 }
+            Id.Heat => { s.fahrenheit = a.value == 1 }
+            Id.Asks => { s.asks = !s.asks }
+            Id.First => {
+                var n = 0
+                for i in s.order[..settings.PAGES-1] { if i == settings.Page.Services as i64 || s.hidden[i] { continue }; if n == a.value { s.first = i }; n += 1 }
+            }
+            Id.SideTick => {
+                var shown = 0
+                for i in s.order[..settings.PAGES-1] { if i != settings.Page.Services as i64 && !s.hidden[i] { shown += 1 } }
+                // One has to stay.
+                if s.hidden[a.row] || shown > 1 { s.hidden[a.row] = !s.hidden[a.row] }
+            }
+            _ => { return false }
+        }
+        let _ = settings.save(s)
+        return true
+    }
+    if a.kind != kit.ActionKind.Press { return false }
+    match a.id {
+        Id.Change => { m.aside = 0; kit.open_panel(w,Id.Order,Id.Change,Id.Leave) }
+        Id.SideUp => { shift(s,a.row,-1) }
+        Id.SideDown => { shift(s,a.row,1) }
+        Id.NewsOne => { s.word_count = 0; m.save_words = true }
+        _ => { return false }
+    }
+    let _ = settings.save(s)
+    return true
+}

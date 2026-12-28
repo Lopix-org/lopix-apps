@@ -1,0 +1,227 @@
+// What you chose, in a file that a person can read: ~/.config/org.lopix.TaskManager/settings.
+// One line each. A line that is not understood is passed over.
+import std.fs
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.config.file as file
+import shared.text as txt
+import taskmanager.about as about
+import taskmanager.owner as owner
+import taskmanager.rows as rows
+
+const SIZE = 65536
+const CARDS = 24
+const WORDS = 64
+enum Page { Apps = 1, Overview, Processor, Memory, Graphics, Drives, Network, Sensors, Services, Options }
+const PAGES = 10
+fn page_name(p: i64) -> *const u8 {
+    let all = ["","apps","overview","processor","memory","graphics","drives","network","sensors","services","options"]
+    return all[max_i64(0,min_i64(PAGES,p))]
+}
+fn column_name(c: i64) -> *const u8 {
+    let all = ["name","processor","memory","swapped","graphics","video-memory","video","disk","threads","number","user","priority","app"]
+    return all[max_i64(0,min_i64(rows.COLUMNS-1,c))]
+}
+enum Card { Processor, Cores, Memory, Graphics, CardMemory, Drive, Network, Heat, Power, Busiest, Pressure }
+const CARD_KINDS = 11
+fn card_name(c: i64) -> *const u8 {
+    let all = ["processor","cores","memory","graphics","video-memory","drive","network","temperatures","power","busiest","shortages"]
+    return all[max_i64(0,min_i64(CARD_KINDS-1,c))]
+}
+enum Look { Line, Bars, Number }
+struct Placed { kind: Card, look: Look, span: i64, wide: i64, high: i64 }
+struct Column { kind: rows.Column, width: i64 }
+struct Settings {
+    every: i64, background: bool, one_core: bool, fahrenheit: bool, first: i64, asks: bool,
+    details: bool, colored: bool, all: bool, sort: rows.Column, down: bool, side: i64,
+    columns: [rows.COLUMNS]Column, column_count: i64,
+    // Pages of the sidebar in their order, and those that are not there.
+    order: [PAGES+1]i64, hidden: [PAGES+1]bool,
+    cards: [CARDS]Placed, card_count: i64,
+    words: [WORDS]owner.Word, word_count: i64,
+}
+fn usual_columns(s: *Settings) {
+    s.columns[0] = Column { kind:rows.Column.Processor }
+    s.columns[1] = Column { kind:rows.Column.Memory }
+    s.columns[2] = Column { kind:rows.Column.Graphics }
+    s.columns[3] = Column { kind:rows.Column.Drive }
+    s.column_count = 4
+}
+fn usual_cards(s: *Settings) {
+    let l = Look.Line
+    let all = [Placed { kind:Card.Processor,look:l,wide:4,high:2 },Placed { kind:Card.Memory,look:Look.Bars,wide:2,high:2 },Placed { kind:Card.Graphics,look:l,wide:3,high:2 },
+        Placed { kind:Card.Network,look:l,wide:3,high:2 },Placed { kind:Card.Busiest,look:l,wide:2,high:2 },Placed { kind:Card.Heat,look:l,wide:2,high:2 },Placed { kind:Card.Drive,look:l,wide:2,high:2 }]
+    for i, c in all { s.cards[i] = c }
+    s.card_count = 7
+}
+fn usual_order(s: *Settings) {
+    let all = [Page.Apps,Page.Overview,Page.Processor,Page.Memory,Page.Graphics,Page.Drives,Page.Network,Page.Sensors,Page.Services]
+    for i, p in all { s.order[i] = p as i64; s.hidden[p as i64] = false }
+}
+fn usual(s: *Settings) {
+    *s = Settings { every:1000,first:Page.Apps as i64,colored:true,sort:rows.Column.Processor,down:true,asks:true }
+    usual_columns(s)
+    usual_cards(s)
+    usual_order(s)
+}
+
+// ---- Reading ----
+
+struct Words { line: []const u8, at: i64 }
+fn next(w: *Words) -> []const u8 {
+    while w.at < w.line.len && w.line[w.at] == ' ' { w.at += 1 }
+    let from = w.at
+    while w.at < w.line.len && w.line[w.at] != ' ' { w.at += 1 }
+    return w.line[from..w.at]
+}
+fn is(s: []const u8, with: *const u8) -> bool { return s.len == str_len(with) && mem_cmp_bytes(s.ptr,with,s.len) == 0 }
+fn number(s: []const u8, least: i64, most: i64, or: i64) -> i64 {
+    var n = 0
+    if s.len == 0 || s.len > 9 { return or }
+    for b in s { if b < '0' || b > '9' { return or }; n = n*10+(b-'0') as i64 }
+    if n < least || n > most { return or }
+    return n
+}
+fn which(s: []const u8, names: fn(i64) -> *const u8, count: i64) -> i64 {
+    for i in 0..count { if is(s,names(i)) { return i } }
+    return -1
+}
+fn parse(s: *Settings, b: []const u8) {
+    var from = 0
+    var columns = false
+    var cards = false
+    var pages = 0
+    for i in 0..b.len {
+        if b[i] != '\n' { continue }
+        var w = Words { line:b[from..i] }
+        from = i+1
+        let name = next(&w)
+        if is(name,"every") {
+            let n = number(next(&w),0,60000,0)
+            for k in [500,1000,2000,5000] { if n == k { s.every = n } }
+        }
+        else if is(name,"background") { s.background = is(next(&w),"yes") }
+        else if is(name,"ask") { s.asks = is(next(&w),"yes") }
+        else if is(name,"percent") { s.one_core = is(next(&w),"core") }
+        else if is(name,"temperature") { s.fahrenheit = is(next(&w),"fahrenheit") }
+        else if is(name,"page") { let p = which(next(&w),page_name,PAGES); if p > 0 { s.first = p } }
+        else if is(name,"details") { s.details = is(next(&w),"yes") }
+        else if is(name,"color") { s.colored = is(next(&w),"yes") }
+        else if is(name,"list") { s.all = is(next(&w),"programs") }
+        else if is(name,"side") { s.side = number(next(&w),100,600,0) }
+        else if is(name,"sort") {
+            let c = which(next(&w),column_name,rows.COLUMNS)
+            if c >= 0 { s.sort = c as rows.Column; s.down = is(next(&w),"down") }
+        }
+        else if is(name,"column") {
+            if !columns { columns = true; s.column_count = 0 }
+            let c = which(next(&w),column_name,rows.COLUMNS)
+            var there = c <= 0
+            for k in s.columns[..s.column_count] { if k.kind as i64 == c { there = true } }
+            if there { continue }
+            s.columns[s.column_count] = Column { kind:c as rows.Column,width:number(next(&w),48,2000,0) }
+            s.column_count += 1
+        }
+        else if is(name,"card") {
+            if !cards { cards = true; s.card_count = 0 }
+            let k = which(next(&w),card_name,CARD_KINDS)
+            if k < 0 || s.card_count >= CARDS { continue }
+            let look = next(&w)
+            var c = Placed { kind:k as Card,look:Look.Line }
+            if is(look,"bars") { c.look = Look.Bars } else if is(look,"number") { c.look = Look.Number }
+            c.span = number(next(&w),0,2,0)
+            c.wide = number(next(&w),1,6,2)
+            c.high = number(next(&w),1,6,2)
+            s.cards[s.card_count] = c
+            s.card_count += 1
+        }
+        else if is(name,"sidebar") {
+            let p = which(next(&w),page_name,PAGES)
+            if p <= 0 { continue }
+            // Moved to its place among those that were read. The others follow.
+            var at = pages
+            while at < PAGES-1 && s.order[at] != p { at += 1 }
+            if s.order[at] != p { continue }
+            while at > pages { s.order[at] = s.order[at-1]; at -= 1 }
+            s.order[pages] = p
+            pages += 1
+            s.hidden[p] = is(next(&w),"hidden")
+        }
+        else if is(name,"belongs") {
+            // The key, a tab, the file. Both may have spaces.
+            let rest = w.line[min_i64(w.at+1,w.line.len)..]
+            var tab = 0
+            while tab < rest.len && rest[tab] != '\t' { tab += 1 }
+            if tab == 0 || tab > 167 || tab+1 >= rest.len || rest.len-tab > 256 || s.word_count >= WORDS { continue }
+            let o = &s.words[s.word_count]
+            *o = owner.Word {}
+            mem_copy_bytes(&o.key,rest.ptr,tab)
+            mem_copy_bytes(&o.file,&rest[tab+1],rest.len-tab-1)
+            s.word_count += 1
+        }
+    }
+}
+fn yes(on: bool) -> *const u8 { if on { return "yes" }; return "no" }
+fn line(t: *txt.Text, name: *const u8, value: *const u8) { txt.add(t,name); txt.add(t," "); txt.add(t,value); txt.add(t,"\n") }
+fn plain(s: *const u8) -> bool { for b in s[..str_len(s)] { if b == '\n' || b == '\t' { return false } }; return s[0] != 0 }
+fn write(s: *const Settings, t: *txt.Text) {
+    txt.add(t,"every "); txt.add_number(t,s.every); txt.add(t,"\n")
+    line(t,"background",yes(s.background))
+    line(t,"ask",yes(s.asks))
+    if s.one_core { line(t,"percent","core") } else { line(t,"percent","computer") }
+    if s.fahrenheit { line(t,"temperature","fahrenheit") } else { line(t,"temperature","celsius") }
+    line(t,"page",page_name(s.first))
+    line(t,"details",yes(s.details))
+    line(t,"color",yes(s.colored))
+    if s.all { line(t,"list","programs") } else { line(t,"list","apps") }
+    if s.side > 0 { txt.add(t,"side "); txt.add_number(t,s.side); txt.add(t,"\n") }
+    txt.add(t,"sort "); txt.add(t,column_name(s.sort as i64))
+    if s.down { txt.add(t," down\n") } else { txt.add(t," up\n") }
+    for c in s.columns[..s.column_count] {
+        txt.add(t,"column "); txt.add(t,column_name(c.kind as i64))
+        if c.width > 0 { txt.add(t," "); txt.add_number(t,c.width) }
+        txt.add(t,"\n")
+    }
+    // Nothing at all is a choice, too. Without a line the usual ones would come back.
+    if s.column_count == 0 { line(t,"column","none") }
+    if s.card_count == 0 { line(t,"card","none") }
+    for p in s.order[..PAGES-1] {
+        txt.add(t,"sidebar "); txt.add(t,page_name(p))
+        if s.hidden[p] { txt.add(t," hidden") }
+        txt.add(t,"\n")
+    }
+    for c in s.cards[..s.card_count] {
+        txt.add(t,"card "); txt.add(t,card_name(c.kind as i64))
+        let looks = [" line "," bars "," number "]
+        txt.add(t,looks[c.look as i64]); txt.add_number(t,c.span); txt.add(t," "); txt.add_number(t,c.wide); txt.add(t," "); txt.add_number(t,c.high); txt.add(t,"\n")
+    }
+    // Names of files come from programs. One with a line end would write lines of its own.
+    for &o in s.words[..s.word_count] { if !plain(&o.key) || !plain(&o.file) { continue }; txt.add(t,"belongs "); txt.add(t,&o.key); txt.add(t,"\t"); txt.add(t,&o.file); txt.add(t,"\n") }
+}
+fn load(s: *Settings) {
+    usual(s)
+    var path: [4096]u8
+    if !kit.settings_file(about.ID,"settings",path[..]) { return }
+    let b = heap_alloc(SIZE)
+    if b == null { return }
+    let n = file.read_file(&path,b[..SIZE])
+    if n > 0 && n <= SIZE { parse(s,b[..n]) }
+    heap_free(b)
+}
+fn save(s: *const Settings) -> bool {
+    var path: [4096]u8
+    if !kit.settings_file(about.ID,"settings",path[..]) { return false }
+    let b = heap_alloc(SIZE)
+    if b == null { return false }
+    var t = txt.Text { at:b,room:SIZE }
+    write(s,&t)
+    var at = str_len(&path)
+    while at > 0 && path[at] != '/' { at -= 1 }
+    path[at] = 0
+    let _ = fs_mkdir_p(&path,0x1c0)
+    path[at] = '/'
+    let ok = !t.cut && file.atomic_write(&path,b[..t.len])
+    heap_free(b)
+    return ok
+}

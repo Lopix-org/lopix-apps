@@ -25,3 +25,11 @@ helix/archive
 helix/tar
 helix/undo
 helix/window
+taskmanager/ledger
+taskmanager/truth
+taskmanager/owner
+taskmanager/rows
+taskmanager/act
+taskmanager/settings
+taskmanager/units
+taskmanager/window

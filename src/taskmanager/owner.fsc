@@ -1,0 +1,482 @@
+// Which app a program belongs to. The first of these that answers wins: your own word,
+// Steam's number, a window, a sandbox, the systemd group, what started it, its file.
+// Otherwise a program belongs to the app of its parent.
+//
+// No window and no file is touched here: the facts of a program come from facts(),
+// everything else is a list. So all of it can be tested with written lists.
+import std.math
+import std.mem
+import lopix.system.graphics as graphics
+import lopix.system.processes as programs
+import lopix.system.reading as r
+import lopix.x11.clients as clients
+import shared.names as clean
+import shared.text as txt
+import taskmanager.ledger as ledger
+import taskmanager.names as names
+
+const NONE = -1
+enum How { Parent, You, Steam, Window, Sandbox, Group, Started, File, Alone }
+enum Group { Apps, Background, System }
+
+// What does not change while a program runs. It hangs on the program in the ledger.
+struct Facts {
+    looks: i64, comm: [programs.NAME]u8,
+    user: i64,
+    // Its file, and the words behind its name. Words are for the eye.
+    file: [256]u8, words: [200]u8,
+    // Better than the 15 letters the kernel keeps.
+    title: [96]u8,
+    // An interpreter runs something else: that is the title then.
+    script: bool,
+    steam: [16]u8, started: [128]u8, box: [128]u8, image: [96]u8,
+    // The last part of its systemd group, and whose part of the computer that is.
+    unit: [160]u8, part: Part,
+}
+enum Part { None, Desktop, App, Services }
+
+// ---- Reading facts ----
+
+fn new_facts() -> *Facts { return heap_alloc_zeroed(sizeof(Facts)) as *Facts }
+fn drop(note: *void) { heap_free(note as *u8) }
+// A program is a copy of its parent for a moment, and moves into its group a moment
+// later. So a young one is looked at again, and one that got another name.
+fn due(f: *const Facts, q: *const ledger.Program) -> bool { return f.looks < 3 || !str_equal(&f.comm,&q.p.name) }
+fn learn(t: *r.Page, proc: *const u8, q: *const ledger.Program, f: *Facts) {
+    let pid = q.p.pid
+    let looks = f.looks+1
+    *f = Facts { looks:looks }
+    mem_copy_bytes(&f.comm,&q.p.name,programs.NAME)
+    clean.shown(q.p.name[..str_len(&q.p.name)],f.title[..])
+    if q.p.kernel { f.user = 0; return }
+    f.user = programs.user(t,proc,pid)
+    let _ = programs.program(proc,pid,f.file[..])
+    var line: [1024]u8
+    words(line[..programs.command(proc,pid,line[..])],f)
+    var group: [1024]u8
+    if programs.group(proc,pid,group[..]) { group_of(&group,f) }
+    if !programs.settings(t,proc,pid) { return }
+    take(t,"SteamAppId=",f.steam[..])
+    if str_equal(&f.steam,"0") || !digits(&f.steam) { f.steam[0] = 0 }
+    take(t,"FLATPAK_ID=",f.box[..])
+    if f.box[0] == 0 { take(t,"SNAP_INSTANCE_NAME=",f.box[..]) }
+    var image: [512]u8
+    take(t,"APPIMAGE=",image[..])
+    base_name(&image,f.image[..])
+    // Children inherit this word. Only the number says whom it was for.
+    let by = programs.setting(t,"GIO_LAUNCHED_DESKTOP_FILE_PID=")
+    if by != null && r.UNKNOWN != programs.digits(by) && programs.digits(by) == pid {
+        var path: [512]u8
+        take(t,"GIO_LAUNCHED_DESKTOP_FILE=",path[..])
+        base_name(&path,f.started[..])
+    }
+}
+fn take(t: *const r.Page, name: *const u8, out: []u8) {
+    let v = programs.setting(t,name)
+    out[0] = 0
+    if v == null { return }
+    let n = str_len(v)
+    // A part of a name is another name.
+    if n >= out.len { return }
+    mem_copy_bytes(out.ptr,v,n+1)
+}
+fn digits(s: *const u8) -> bool {
+    var i = 0
+    while s[i] != 0 { if s[i] < '0' || s[i] > '9' { return false }; i += 1 }
+    return true
+}
+fn base_name(path: *const u8, out: []u8) {
+    var from = 0
+    var i = 0
+    while path[i] != 0 { if path[i] == '/' { from = i+1 }; i += 1 }
+    out[0] = 0
+    if i-from < out.len { mem_copy_bytes(out.ptr,path+from,i-from+1) }
+}
+// "python3\0-m\0tool\0": the title is what people know, the words are the rest.
+fn words(line: []const u8, f: *Facts) {
+    var first = 0
+    while first < line.len && line[first] != 0 { first += 1 }
+    var name: [96]u8
+    var path: [256]u8
+    if first > 0 && first < 256 { mem_copy_bytes(&path,line.ptr,first) }
+    base_name(&path,name[..])
+    // Some write a whole sentence there. A login shell has a minus in front.
+    var k = 0
+    while name[k] != 0 && name[k] != ' ' && name[k] != ':' { k += 1 }
+    if name[k] == 0 && k > 0 {
+        var own = &name[0]
+        if own[0] == '-' { own += 1 }
+        // The kernel's name is the same one, cut off: then the long one is better.
+        let n = str_len(&f.comm)
+        if n >= 15 && r.starts(own,&f.comm) || interpreter(&f.comm) { clean.shown(own[..str_len(own)],f.title[..]) }
+    }
+    var b: [200]u8
+    var t = txt.Text { at:&b,room:200 }
+    var at = first+1
+    var script = false
+    let runs = interpreter(&f.title)
+    while at < line.len {
+        let from = at
+        while at < line.len && line[at] != 0 { at += 1 }
+        let word = line[from..at]
+        at += 1
+        if word.len == 0 { continue }
+        if t.len > 0 { txt.add(&t," ") }
+        txt.add_bytes(&t,word)
+        if runs && !script && word[0] != '-' && word.len < 256 {
+            var file: [256]u8
+            mem_copy_bytes(&file,word.ptr,word.len)
+            file[word.len] = 0
+            var short: [96]u8
+            base_name(&file,short[..])
+            // "sh -c 'make all'" says what it does, but that is no name.
+            if short[0] != 0 && !names.has(&short," ") { clean.shown(short[..str_len(&short)],f.title[..]); script = true }
+        }
+    }
+    f.script = script
+    clean.shown(b[..t.len],f.words[..])
+    if script || interpreter(&f.title) { return }
+    let part = part_of(&f.comm,line)
+    if part == null { return }
+    // Firefox calls its parts by names of their own, so the program is in its first word.
+    var one: [200]u8
+    var o = txt.Text { at:&one,room:200 }
+    txt.add(&o,part)
+    var end = 0
+    while end < line.len && line[end] != 0 && !(line[end] == ' ' && end+1 < line.len && line[end+1] == '-') { end += 1 }
+    var own: [256]u8
+    if end < 256 { mem_copy_bytes(&path,line.ptr,end); path[end] = 0; base_name(&path,own[..]) }
+    if own[0] == 0 { mem_copy_bytes(&own,&f.title,96) }
+    txt.add(&o," ("); txt.add(&o,&own); txt.add(&o,")")
+    clean.shown(one[..o.len],f.title[..])
+}
+// Browsers, and apps that are made of one, start themselves for each part of their
+// work. All of them have the same name, but say in their words what they are for.
+// Between the words is a zero, or a space where the program wrote its line again.
+fn part_of(comm: *const u8, line: []const u8) -> *const u8 {
+    var kind: [32]u8
+    var sub: [64]u8
+    var gecko = false
+    var page = false
+    var last = line[..0]
+    var at = 0
+    while at < line.len {
+        let from = at
+        while at < line.len && line[at] != 0 && line[at] != ' ' { at += 1 }
+        let word = line[from..at]
+        at += 1
+        if word.len == 0 || from == 0 { continue }
+        last = word
+        if graphics.same(word,"-contentproc") { gecko = true }
+        if graphics.same(word,"-isForBrowser") { page = true }
+        after(word,"--type=",kind[..])
+        after(word,"--utility-sub-type=",sub[..])
+    }
+    if gecko {
+        if r.starts(comm,"WebExtensions") { return "Add-ons" }
+        if page { return "Page" }
+        if graphics.same(last,"gpu") { return "Graphics" }
+        if graphics.same(last,"rdd") { return "Video" }
+        if graphics.same(last,"socket") { return "Network" }
+        if graphics.same(last,"forkserver") { return "Starter" }
+        if graphics.same(last,"utility") { return "Helper" }
+        return null
+    }
+    if str_equal(&kind,"renderer") { return "Page" }
+    if str_equal(&kind,"gpu-process") { return "Graphics" }
+    if str_equal(&kind,"zygote") { return "Starter" }
+    if !str_equal(&kind,"utility") { return null }
+    if r.starts(&sub,"network.") { return "Network" }
+    if r.starts(&sub,"audio.") { return "Sound" }
+    if r.starts(&sub,"storage.") { return "Storage" }
+    return "Helper"
+}
+fn after(word: []const u8, with: *const u8, out: []u8) {
+    let n = str_len(with)
+    if word.len <= n || word.len-n >= out.len || mem_cmp_bytes(word.ptr,with,n) != 0 { return }
+    mem_copy_bytes(out.ptr,word.ptr+n,word.len-n)
+    out[word.len-n] = 0
+}
+fn interpreter(name: *const u8) -> bool {
+    let all = ["python","perl","ruby","node","bash","sh","dash","zsh","fish","java","mono","php","lua","electron","bun","deno","wine","MainThread"]
+    for a in all {
+        let n = str_len(a)
+        if !r.starts(name,a) { continue }
+        // Behind it only a version.
+        var i = n
+        while name[i] >= '0' && name[i] <= '9' || name[i] == '.' { i += 1 }
+        if name[i] == 0 { return true }
+    }
+    return false
+}
+fn group_of(path: *const u8, f: *Facts) {
+    var from = 0
+    var i = 0
+    while path[i] != 0 {
+        if path[i] == '/' && path[i+1] != 0 { from = i+1 }
+        i += 1
+    }
+    let last = path+from
+    if names.has(path,"/session.slice/") || names.has(path,"/background.slice/") || str_equal(last,"init.scope") { f.part = Part.Desktop }
+    else if names.has(path,"/app.slice/") { f.part = Part.App }
+    else if r.starts(path,"/system.slice/") { f.part = Part.Services }
+    // A login and the manager itself hold everything. They say nothing about one app.
+    if r.starts(last,"session-") || r.starts(last,"user@") || str_equal(last,"init.scope") { return }
+    if i-from < 160 { mem_copy_bytes(&f.unit,last,i-from+1) }
+}
+
+// ---- Deciding ----
+
+struct App {
+    key: [168]u8, hash: u64,
+    name: [128]u8,
+    // Of its desktop entry, for the picture. Or the picture's own name.
+    entry: i64, id: [128]u8,
+    group: Group, how: How, terminal: bool, steam: [16]u8,
+    // Its first program, its main one when it has a window, and how many there are.
+    first: i64, count: i64, threads: i64,
+    // The place of its best window in the list, or -1, and how many it has.
+    window: i64, windows: i64,
+    // One of its windows does not answer.
+    quiet: bool,
+    // Sums as in the ledger. UNKNOWN when nobody of them may be asked.
+    cpu: i64, late: i64, memory: i64, taken: i64, written: i64, draw: i64, video: i64, card_memory: i64, swapped: i64,
+}
+const MOST = 1024
+// Which app each program is in, by its place in the ledger.
+struct Owners {
+    apps: *App, count: i64,
+    of: *i32, window: *i32, room: i64,
+    me: i64, computer: *const u8,
+    words: *const Word, word_count: i64,
+}
+// Your own word: this file belongs to that app.
+struct Word { file: [256]u8, key: [168]u8 }
+
+fn open(o: *Owners, me: i64) -> bool {
+    *o = Owners { me:me }
+    o.apps = heap_alloc_zeroed(MOST*sizeof(App)) as *App
+    return o.apps != null
+}
+fn close(o: *Owners) {
+    heap_free(o.apps as *u8)
+    heap_free(o.of as *u8)
+    heap_free(o.window as *u8)
+    *o = Owners {}
+}
+fn facts_of(q: *const ledger.Program) -> *const Facts { return q.note as *const Facts }
+
+fn decide(o: *Owners, b: *const ledger.Bank, e: *const names.Entries, w: *const clients.Clients) -> bool {
+    if b.count > o.room {
+        let room = b.room
+        if room < 1 || room > ledger.LIMIT { return false }
+        let one = heap_realloc(o.of as *u8,room*4)
+        if one == null { return false }
+        o.of = one as *i32
+        let two = heap_realloc(o.window as *u8,room*4)
+        if two == null { return false }
+        o.window = two as *i32
+        o.room = room
+    }
+    o.count = 0
+    for i in 0..b.count { o.of[i] = -1; o.window[i] = -1 }
+    for i in 0..w.count {
+        let c = &w.list[i]
+        let k = ledger.place(b,c.pid)
+        // A real window comes before a dialog, and never the taskbar.
+        if k < 0 || c.minor && o.window[k] >= 0 { continue }
+        if c.minor && c.class[0] == 0 { continue }
+        if o.window[k] < 0 || w.list[o.window[k]].minor { o.window[k] = i as i32 }
+    }
+    for i in 0..b.count { let _ = resolve(o,b,e,w,i,0) }
+    sums(o,b,w)
+    return true
+}
+// Parents first. Depth ends a loop that cannot be there.
+fn resolve(o: *Owners, b: *const ledger.Bank, e: *const names.Entries, w: *const clients.Clients, i: i64, depth: i64) -> i64 {
+    if o.of[i] >= 0 { return o.of[i] as i64 }
+    let q = &b.list[i]
+    let f = facts_of(q)
+    var parent = NONE
+    var above: *const Facts
+    if q.up >= 0 && depth < 256 { parent = resolve(o,b,e,w,q.up,depth+1); above = facts_of(&b.list[q.up]) }
+    let found = own(o,b,e,w,i,f,above,parent)
+    o.of[i] = found as i32
+    return found
+}
+fn own(o: *Owners, b: *const ledger.Bank, e: *const names.Entries, w: *const clients.Clients, i: i64, f: *const Facts, above: *const Facts, parent: i64) -> i64 {
+    let q = &b.list[i]
+    if q.p.kernel || q.p.pid == 2 { return fixed(o,"kernel","Kernel",Group.System) }
+    if f == null { return alone(o,q,null) }
+    for k in 0..o.word_count {
+        let word = &o.words[k]
+        if f.file[0] == 0 || !str_equal(&word.file,&f.file) { continue }
+        let there = find(o,&word.key)
+        if there >= 0 { return there }
+        if r.starts(&word.key,"entry:") {
+            let n = names.by_id(e,&word.key[6])
+            if n >= 0 { return entry(o,e,n,How.You) }
+        }
+    }
+    if f.steam[0] != 0 && (above == null || !str_equal(&f.steam,&above.steam)) { return game(o,e,f) }
+    if f.steam[0] != 0 && parent >= 0 { return parent }
+    // Others' programs are the computer's. A window of theirs still shows, as of an
+    // installer that was started with a password.
+    let mine = f.user == o.me
+    var c: *const clients.Client
+    if o.window[i] >= 0 { c = &w.list[o.window[i]] }
+    if c != null && !c.minor {
+        let n = names.by_class(e,&c.class,&c.instance)
+        if n >= 0 { return entry(o,e,n,How.Window) }
+    }
+    if !mine && c == null { return fixed(o,"services","System services",Group.System) }
+    if f.box[0] != 0 && (above == null || !str_equal(&f.box,&above.box)) {
+        var n = names.by_id(e,&f.box)
+        // The entry of a snap is "name_app".
+        if n < 0 { n = names.by_class(e,&f.box,"") }
+        if n >= 0 { return entry(o,e,n,How.Sandbox) }
+        return made(o,"box:",&f.box,&f.box,How.Sandbox)
+    }
+    if f.image[0] != 0 && (above == null || !str_equal(&f.image,&above.image)) {
+        let n = names.by_program(e,&f.image)
+        if n >= 0 { return entry(o,e,n,How.Sandbox) }
+        return made(o,"image:",&f.image,&f.image,How.Sandbox)
+    }
+    if sound(&f.comm) { return fixed(o,"sound","Sound",Group.System) }
+    let desktop = f.part == Part.Desktop || part_of_desktop(&f.comm)
+    if desktop && (c == null || c.minor) { return desk(o) }
+    if f.unit[0] != 0 && (above == null || !str_equal(&f.unit,&above.unit)) {
+        var id: [128]u8
+        let n = names.by_unit(e,&f.unit,id[..])
+        if n >= 0 { return entry(o,e,n,How.Group) }
+        if f.part == Part.App && id[0] != 0 && c == null { return made(o,"unit:",&id,&id,How.Group) }
+    }
+    if f.started[0] != 0 {
+        let n = names.by_file(e,&f.started)
+        if n >= 0 { return entry(o,e,n,How.Started) }
+    }
+    // Whatever holds everything else hands nothing down.
+    var up = parent
+    if up >= 0 && o.apps[up].group == Group.System { up = NONE }
+    // What runs in a terminal stays there, whatever its file is.
+    if !f.script && !(up >= 0 && o.apps[up].terminal) {
+        var name: [96]u8
+        base_name(&f.file,name[..])
+        let n = names.by_program(e,&name)
+        if n >= 0 { return entry(o,e,n,How.File) }
+    }
+    // A window without an entry stays with the app that opened it, but not with a terminal.
+    if up >= 0 && (c == null || c.minor || !o.apps[up].terminal) { return up }
+    if c != null && !c.minor && c.class[0] != 0 { return made(o,"window:",&c.class,&c.class,How.Window) }
+    return alone(o,q,f)
+}
+fn alone(o: *Owners, q: *const ledger.Program, f: *const Facts) -> i64 {
+    if f == null { return made(o,"name:",&q.p.name,&q.p.name,How.Alone) }
+    // Two scripts of one interpreter are two things.
+    if f.script || f.file[0] == 0 { return made(o,"name:",&f.title,&f.title,How.Alone) }
+    return made(o,"file:",tail(&f.file,150),&f.title,How.Alone)
+}
+fn tail(s: *const u8, most: i64) -> *const u8 { return s+max_i64(0,str_len(s)-most) }
+fn desk(o: *Owners) -> i64 {
+    var name = "Desktop"
+    if o.computer != null { name = o.computer }
+    return fixed(o,"desktop",name,Group.System)
+}
+fn sound(comm: *const u8) -> bool { return r.starts(comm,"pipewire") || r.starts(comm,"wireplumber") || r.starts(comm,"pulseaudio") }
+// Where there is no systemd group to say so.
+fn part_of_desktop(comm: *const u8) -> bool {
+    let all = ["lopix-session","lopix-shell","lopix-wm","lopix-composite","lopix-locker","lopix-notifica","lopix-powerd","lopix-polkit-ag","lopix-server",
+        "systemd","(sd-pam)","dbus-daemon","dbus-broker","dbus-broker-lau","at-spi2-registr","at-spi-bus-laun","xdg-desktop-por","xdg-document-po","xdg-permission-",
+        "gvfsd","dconf-service","startx","xinit","Xorg","Xwayland","sonic-win","sonicshell","plasmashell","kwin_x11","kwin_wayland","ksmserver","kded5","kded6",
+        "gnome-shell","gnome-session-b","gnome-keyring-d","xfce4-session","xfwm4","xfce4-panel","cinnamon","openbox","i3","ssh-agent","gpg-agent","polkit-kde-auth"]
+    for a in all { if str_equal(comm,a) { return true } }
+    return r.starts(comm,"gvfsd-") || r.starts(comm,"gvfs-")
+}
+
+fn find(o: *const Owners, key: *const u8) -> i64 {
+    let h = hash_fnv1a(key,str_len(key))
+    for i in 0..o.count { if o.apps[i].hash == h && str_equal(&o.apps[i].key,key) { return i } }
+    return NONE
+}
+fn made(o: *Owners, kind: *const u8, what: *const u8, name: *const u8, how: How) -> i64 {
+    var key: [168]u8
+    var t = txt.Text { at:&key,room:168 }
+    txt.add(&t,kind)
+    txt.add(&t,what)
+    let i = find(o,&key)
+    if i >= 0 { return i }
+    // Nobody has so many. What comes after is one row.
+    if o.count >= MOST-1 {
+        let rest = find(o,"rest")
+        if rest >= 0 { return rest }
+        mem_copy_bytes(&key,"rest",5)
+    }
+    let a = &o.apps[o.count]
+    *a = App { hash:hash_fnv1a(&key,str_len(&key)),entry:NONE,first:NONE,window:NONE,how:how,group:Group.Background }
+    mem_copy_bytes(&a.key,&key,168)
+    clean.shown(name[..str_len(name)],a.name[..])
+    o.count += 1
+    return o.count-1
+}
+fn fixed(o: *Owners, key: *const u8, name: *const u8, group: Group) -> i64 {
+    let i = made(o,"",key,name,How.Group)
+    o.apps[i].group = group
+    return i
+}
+fn entry(o: *Owners, e: *const names.Entries, n: i64, how: How) -> i64 {
+    let q = &e.list[n]
+    let i = made(o,"entry:",&q.id,&q.name,how)
+    let a = &o.apps[i]
+    a.entry = n
+    a.terminal = q.terminal
+    mem_copy_bytes(&a.id,&q.id,128)
+    // The better proof is the one to show.
+    if how < a.how { a.how = how }
+    return i
+}
+fn game(o: *Owners, e: *const names.Entries, f: *const Facts) -> i64 {
+    let n = names.by_steam(e,&f.steam)
+    var name: [96]u8
+    var t = txt.Text { at:&name,room:96 }
+    if n >= 0 { txt.add(&t,&e.list[n].name) } else { txt.add(&t,"Steam game "); txt.add(&t,&f.steam) }
+    let i = made(o,"steam:",&f.steam,&name,How.Steam)
+    let a = &o.apps[i]
+    a.entry = n
+    mem_copy_bytes(&a.steam,&f.steam,16)
+    if n >= 0 { mem_copy_bytes(&a.id,&e.list[n].id,128) }
+    return i
+}
+
+// ---- Sums ----
+
+fn plus(a: i64, b: i64) -> i64 { if b < 0 { return a }; if a < 0 { return b }; return a+b }
+fn sums(o: *Owners, b: *const ledger.Bank, w: *const clients.Clients) {
+    let u = ledger.UNKNOWN
+    for &a in o.apps[..o.count] { a.cpu = u; a.late = 0; a.memory = u; a.taken = u; a.written = u; a.draw = u; a.video = u; a.card_memory = u; a.swapped = u; a.quiet = false }
+    for i in 0..b.count {
+        let q = &b.list[i]
+        let a = &o.apps[o.of[i]]
+        a.count += 1
+        a.threads += q.p.threads
+        a.cpu = plus(a.cpu,q.cpu)
+        // Work that ended belongs to the app of the one that had started it.
+        a.cpu = plus(a.cpu,q.late)
+        a.late += max_i64(0,q.late)
+        a.memory = plus(a.memory,q.p.own)
+        a.taken = plus(a.taken,q.taken)
+        a.written = plus(a.written,q.written)
+        a.draw = plus(a.draw,q.draw)
+        a.video = plus(a.video,q.video)
+        a.card_memory = plus(a.card_memory,q.card_memory)
+        a.swapped = plus(a.swapped,q.swapped)
+        if a.first < 0 { a.first = i }
+        let c = o.window[i] as i64
+        if c < 0 || w.list[c].minor { continue }
+        a.windows += 1
+        if w.list[c].quiet { a.quiet = true }
+        if a.window < 0 { a.window = c; a.first = i }
+        if a.group == Group.Background || a.group == Group.System && r.starts(&a.key,"entry:") { a.group = Group.Apps }
+    }
+    // The first round has no rates, and then the sum of ended ones is no rate either.
+    for i in 0..b.count { if b.list[i].cpu < 0 { for &a in o.apps[..o.count] { a.cpu = u }; break } }
+}

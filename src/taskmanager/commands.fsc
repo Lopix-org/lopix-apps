@@ -1,0 +1,375 @@
+// Menus, and what is done to an app or a program.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.metrics
+import lopix.ui.choice
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.push_button
+import lopix.x11.clients as clients
+import shared.text as txt
+import shared.words as words
+import taskmanager.act as act
+import taskmanager.apps as apps
+import taskmanager.model
+import taskmanager.owner as owner
+import taskmanager.rows as rows
+import taskmanager.says as says
+import taskmanager.settings as settings
+
+const LATE_MS = 5000
+
+// ---- Menus ----
+
+fn item(id: Id, row: i64, icon: i64, name: *const u8, shortcut: *const u8, reason: *const u8) -> menus.MenuItem {
+    return menus.MenuItem { target:kit.key(id,row),name:name,icon:icon,shortcut:shortcut,reason:reason }
+}
+fn check(id: Id, row: i64, name: *const u8, on: bool) -> menus.MenuItem {
+    return menus.MenuItem { target:kit.key(id,row),role:menus.MenuRole.Check,name:name,checked:on }
+}
+fn radio(id: Id, row: i64, name: *const u8, on: bool, reason: *const u8) -> menus.MenuItem {
+    return menus.MenuItem { target:kit.key(id,row),role:menus.MenuRole.Radio,name:name,checked:on,reason:reason }
+}
+fn line(row: i64) -> menus.MenuItem { return menus.MenuItem { target:kit.key(Id.NewsOne,row),role:menus.MenuRole.Separator } }
+fn line_menu(m: *Model, w: *kit.Window) {
+    let l = chosen(m)
+    if l == null { return }
+    let why = apps.may_not_end(m,l)
+    let still = apps.may_not_pause(m,l)
+    let q = main_row(m,l)
+    var no_file: *const u8
+    if q == null || q.file[0] != '/' { no_file = "Its file is not known" }
+    var no_window: *const u8
+    if window_of(m,l) == 0 { no_window = "It has no window" }
+    let has = apps.paused(m,l)
+    var pause = item(Id.Pause,1,icons.Icon.Pause,"Pause",null,still)
+    if has { pause.name = "Go on"; pause.icon = icons.Icon.Play }
+    var force = item(Id.Force,1,icons.Icon.Bolt,"End at once","Shift+Delete",why)
+    force.danger = true
+    var level = item(Id.Priority,1,icons.Icon.Sliders,"Priority",null,why)
+    level.role = menus.MenuRole.Submenu
+    var belongs = item(Id.Belongs,1,icons.Icon.Applications,"Belongs to",null,no_file)
+    belongs.role = menus.MenuRole.Submenu
+    if l.kind == rows.Kind.App { belongs.reason = "Open it and choose a program" }
+    let all = [item(Id.Show,1,icons.Icon.Windows,"Show its window",null,no_window),item(Id.End,3,icons.Icon.Close,apps.end_name(l),"Delete",why),force,pause,line(1),
+        level,belongs,line(2),item(Id.File,1,icons.Icon.Files,"Show its file in Explorer",null,no_file),item(Id.Copy,1,icons.Icon.Copy,"Copy details","Ctrl+C",null),
+        menus.MenuItem { target:kit.key(Id.Details,2),role:menus.MenuRole.Check,name:"Details",shortcut:"Alt+Enter",icon:icons.Icon.Info,checked:m.set.details }]
+    kit.menu(w,0,all[..])
+    if why == null {
+        let now = act.level_of(q.nice)
+        let names = ["High","Normal","Low","Only when idle"]
+        var by: [6]menus.MenuItem
+        for i in 0..4 {
+            var no: *const u8
+            if !act.may_be(q.nice,i as act.Level) { no = "Linux lets only the administrator raise it" }
+            by[i] = radio(Id.Priority,2+i,names[i],now == i as act.Level,no)
+        }
+        by[4] = line(3)
+        by[5] = item(Id.Cores,1,icons.Icon.Chip,"Choose cores…",null,null)
+        kit.submenu(w,Id.Priority,1,by[..])
+    }
+    if belongs.reason != null { return }
+    // Apps with a window or an entry. The first row takes a word back.
+    var to: [24]menus.MenuItem
+    to[0] = item(Id.Belongs,2,0,"What the Task Manager finds",null,null)
+    if app_of(m,l).how != owner.How.You { to[0].reason = "This is how it is now" }
+    to[1] = line(4)
+    var n = 2
+    for i in 0..m.shot.app_count {
+        let a = &m.shot.apps[i]
+        if n == 24 { break }
+        if a.group != owner.Group.Apps || i == l.app { continue }
+        to[n] = item(Id.Belongs,10+i,icon_of(a),kit.text(w,(&a.name as *const u8)[..str_len(&a.name)]),null,null)
+        n += 1
+    }
+    kit.submenu(w,Id.Belongs,1,to[..n])
+}
+const COLUMN_MENU = 12
+fn column_items(m: *const Model, out: []menus.MenuItem) -> i64 {
+    let order = [rows.Column.Processor,rows.Column.Memory,rows.Column.Swapped,rows.Column.Graphics,rows.Column.CardMemory,rows.Column.Video,rows.Column.Drive]
+    var n = 0
+    for c in order { out[n] = check(Id.ShowColumn,c as i64+1,apps.label(c),has_set(m,c)); n += 1 }
+    out[n] = check(Id.ShowColumn,100,"Network",false)
+    out[n].reason = "needs a system helper"
+    n += 1
+    for c in [rows.Column.Threads,rows.Column.Number,rows.Column.User,rows.Column.Priority] {
+        out[n] = check(Id.ShowColumn,c as i64+1,apps.label(c),has_set(m,c))
+        if m.set.all && (c == rows.Column.Number || c == rows.Column.User) { out[n].checked = true; out[n].reason = "always there for programs" }
+        n += 1
+    }
+    out[n] = line(5)
+    out[n+1] = check(Id.Colored,1,"Color busy cells",m.set.colored)
+    out[n+2] = item(Id.Usual,1,icons.Icon.Undo,"Usual columns",null,null)
+    return n+3
+}
+fn has_set(m: *const Model, c: rows.Column) -> bool {
+    for k in m.set.columns[..m.set.column_count] { if k.kind == c { return true } }
+    return false
+}
+fn column_menu(m: *Model, w: *kit.Window) {
+    var all: [18]menus.MenuItem
+    let n = column_items(m,all[..])
+    kit.menu(w,0,all[..n])
+}
+fn window_menu(m: *Model, w: *kit.Window) {
+    var columns = item(Id.Columns,1,icons.Icon.List,"Columns",null,null)
+    columns.role = menus.MenuRole.Submenu
+    if m.page != settings.Page.Apps { columns.reason = "Only the list has columns" }
+    let all = [columns,line(6),item(Id.Small,1,icons.Icon.Pinned,"Small window",null,null),item(Id.Options,1,icons.Icon.Settings,"Options",null,null)]
+    layouts.open_menu(w,Id.More,all[..])
+    if columns.reason != null { return }
+    var by: [18]menus.MenuItem
+    let n = column_items(m,by[..])
+    kit.submenu(w,Id.Columns,1,by[..n])
+}
+
+// ---- Who ----
+
+// The best window of a line, or 0.
+fn window_of(m: *const Model, l: *const rows.Line) -> u32 {
+    let a = app_of(m,l)
+    if a == null { return 0u32 }
+    var i = a.window
+    if l.row >= 0 { i = m.shot.rows[l.row].window }
+    if i < 0 || i >= m.shot.windows.count { return 0u32 }
+    return m.shot.windows.list[i].window
+}
+fn targets(m: *Model, l: *const rows.Line, out: *Ending) {
+    var all: [TARGETS]i64
+    let n = min_i64(TARGETS,rows.processes(&m.lines,m.shot,l,all[..]))
+    out.count = 0
+    for i in 0..n {
+        let q = &m.shot.rows[all[i]]
+        if !q.mine || q.pid <= 1 { continue }
+        out.list[out.count] = act.Target { pid:q.pid,start:q.start }
+        out.count += 1
+    }
+    let name = rows.name_of(l,m.shot)
+    mem_copy_bytes(&out.name,name,min_i64(127,str_len(name)))
+    out.name[min_i64(127,str_len(name))] = 0
+}
+fn atoms(m: *Model, w: *kit.Window) -> bool {
+    if !w.app.native.open { return false }
+    if !m.named { m.named = clients.names(&w.app.native.display,&m.names) }
+    return m.named
+}
+fn show_window(m: *Model, w: *kit.Window) {
+    let id = window_of(m,chosen(m))
+    if id == 0 || !atoms(m,w) || !clients.show(&w.app.native.display,&m.names,id) { kit.notice(w,Id.News,"Couldn’t show the window",null) }
+}
+
+// ---- Ending ----
+
+fn end(m: *Model, w: *kit.Window, force: bool) {
+    let l = chosen(m)
+    if l == null || apps.may_not_end(m,l) != null { return }
+    let a = app_of(m,l)
+    let buttons = ["Cancel","End"]
+    if str_equal(&a.key,"desktop") {
+        m.wanted = *l
+        m.wanted_force = force
+        if l.kind == rows.Kind.App {
+            var b: [200]u8
+            var t = txt.Text { at:&b,room:200 }
+            txt.add(&t,"You will be logged out at once. Unsaved work")
+            if m.lines.apps > 0 { txt.add(&t," in "); words.many(&t,m.lines.apps,"app","apps") }
+            txt.add(&t," is lost.")
+            var c: [180]u8
+            var q = txt.Text { at:&c,room:180 }
+            txt.add(&q,"End the "); txt.add(&q,&a.name); txt.add(&q,"?")
+            let both = ["Cancel","End and log out"]
+            let ask = kit.Question { title:&c,body:&b,buttons:both[..] }
+            kit.ask(w,Id.AskDesktop,&ask)
+            return
+        }
+        let ask = kit.Question { title:"End a part of the desktop?",body:"The desktop may stop working or log you out. Unsaved work can be lost.",buttons:buttons[..] }
+        kit.ask(w,Id.AskPart,&ask)
+        return
+    }
+    if m.set.asks {
+        m.wanted = *l
+        m.wanted_force = force
+        let q = kit.Question { title:joined(w,"End ",line_name(m,l),"?"),body:"What is not saved in it can be lost.",buttons:buttons[..] }
+        kit.ask(w,Id.AskEnd,&q)
+        return
+    }
+    end_now(m,w,l,force)
+}
+// After the question the list may look different: only the same thing is ended.
+fn end_wanted(m: *Model, w: *kit.Window) {
+    for i in 0..m.lines.count {
+        let l = m.lines.lines[i]
+        if l.key == m.wanted.key { end_now(m,w,&l,m.wanted_force); return }
+    }
+    kit.notice(w,Id.News,"It has ended already",null)
+}
+fn end_now(m: *Model, w: *kit.Window, l: *const rows.Line, force: bool) {
+    targets(m,l,&m.ending)
+    if m.ending.count == 0 { return }
+    let me = @syscall(39)
+    for t in m.ending.list[..m.ending.count] { if t.pid == me { kit.close(w); return } }
+    if force { finish(m,w); return }
+    if l.kind == rows.Kind.App && close_windows(m,w,l.app) { kit.after(w,Id.Late,LATE_MS); return }
+    send(m,w,act.TERM)
+    kit.after(w,Id.Late,LATE_MS)
+}
+fn close_windows(m: *Model, w: *kit.Window, app: i64) -> bool {
+    if m.shot.apps[app].windows == 0 || !atoms(m,w) { return false }
+    var some = false
+    for &c in m.shot.windows.list[..m.shot.windows.count] {
+        if c.minor { continue }
+        for &q in m.shot.rows[..m.shot.row_count] {
+            if q.pid != c.pid || q.app != app { continue }
+            if clients.close(&w.app.native.display,&m.names,c.window) { some = true }
+            break
+        }
+    }
+    return some
+}
+fn send(m: *Model, w: *kit.Window, what: i64) {
+    var worst = 0
+    for t in m.ending.list[..m.ending.count] {
+        let e = act.signal("/proc",t,what)
+        // One may go because another one went.
+        if e != 0 && e != act.GONE { worst = e }
+    }
+    if worst != 0 { kit.notice(w,Id.News,joined(w,"Couldn’t reach every program of ",&m.ending.name,""),null) }
+}
+fn finish(m: *Model, w: *kit.Window) {
+    // Those that stand below first, so that a parent does not start them again. All stand still before.
+    for t in m.ending.list[..m.ending.count] { let _ = act.signal("/proc",t,act.PAUSE) }
+    send(m,w,act.KILL)
+}
+fn late(m: *Model, w: *kit.Window) {
+    for t in m.ending.list[..m.ending.count] {
+        if !act.alive("/proc",t) { continue }
+        kit.notice(w,Id.Force,joined(w,&m.ending.name," is still running. It may be asking something.",""),"End at once")
+        return
+    }
+    m.ending.count = 0
+}
+fn pause(m: *Model, w: *kit.Window) {
+    let l = chosen(m)
+    if l == null || apps.may_not_pause(m,l) != null { return }
+    let going = apps.paused(m,l)
+    let keep = m.ending
+    targets(m,l,&m.ending)
+    if going { send(m,w,act.GO_ON) } else { send(m,w,act.PAUSE) }
+    m.ending = keep
+}
+fn set_level(m: *Model, w: *kit.Window, to: act.Level) {
+    let l = chosen(m)
+    if l == null || apps.may_not_end(m,l) != null { return }
+    let keep = m.ending
+    targets(m,l,&m.ending)
+    var worst = 0
+    for t in m.ending.list[..m.ending.count] { let e = act.priority("/proc",t,to); if e != 0 && e != act.GONE { worst = e } }
+    m.ending = keep
+    if worst != 0 { kit.notice(w,Id.News,"Linux lets only the administrator raise it",null) }
+}
+
+// ---- Cores ----
+
+fn open_cores(m: *Model, w: *kit.Window) {
+    let q = main_row(m,chosen(m))
+    if q == null || !act.cores_of(act.Target { pid:q.pid,start:q.start },&m.cores) { kit.notice(w,Id.News,"Its cores are not known",null); return }
+    m.core_line = *chosen(m)
+    kit.open_panel(w,Id.CoresPanel,Id.List,Id.CoreTick)
+}
+fn cores_panel(m: *Model, w: *kit.Window) {
+    let n = threads(m)
+    let line = kit.line(w)
+    let across = 4
+    let down = (min_i64(n,64)+across-1)/across
+    let high = 16+24+8+22+10+down*(line+2)+14+line+16
+    let wide = 420
+    let box = Box { x:w.area.x+(w.area.w-wide)/2,y:w.area.y+max_i64(8,(w.area.h-high)/2),w:wide,h:min_i64(high,w.area.h-16) }
+    if !kit.question_panel(w,Id.CoresPanel,box) { return }
+    var b = Box { x:box.x+18,y:box.y+16,w:box.w-36,h:box.h-32 }
+    kit.heading(w,Id.Core,kit.cut_top(w,&b,24),"Choose cores")
+    let _ = kit.cut_top(w,&b,8)
+    layouts.mark(w,kit.cut_top(w,&b,22),layouts.Mark { name:"It runs only on these. New programs of it follow.",style:TypeRole.Auxiliary,ink:layouts.Ink.Sub })
+    let _ = kit.cut_top(w,&b,10)
+    let feet = kit.cut_bottom(w,&b,line)
+    let cell = b.w/across
+    var on = 0
+    for i in 0..min_i64(n,64) {
+        if act.core_on(&m.cores,i) { on += 1 }
+        let one = [Choice { key:kit.key(Id.CoreTick,i+1),name:said(w,core_label,i),checked:act.core_on(&m.cores,i) }]
+        kit.options(w,layouts.part_at(w,b,i%across*cell,b.y+i/across*(line+2),cell-6,line),ChoiceRole.Check,one[0].name,one[..])
+    }
+    var why: *const u8
+    if on == 0 { why = "Choose at least one" }
+    let use = PushButton { name:"Use these",primary:true }
+    let all = PushButton { name:"All cores" }
+    let no = PushButton { name:"Cancel" }
+    var end_ = feet.w
+    for i, p in [use,no] {
+        let width = kit.button_width(w,p)
+        end_ -= width
+        var id = Id.CoresUse
+        var reason = why
+        if i == 1 { id = Id.Leave; reason = null }
+        kit.button(w,id,layouts.part_at(w,feet,end_,feet.y,width,line),p,reason)
+        end_ -= 8
+    }
+    kit.button(w,Id.CoresAll,layouts.part_at(w,feet,0,feet.y,kit.button_width(w,all),line),all,null)
+    kit.end_panel(w)
+}
+fn core_label(t: *txt.Text, i: i64) { txt.add(t,"Core "); txt.add_number(t,i) }
+fn use_cores(m: *Model, w: *kit.Window) {
+    kit.close_panel(w)
+    let keep = m.ending
+    var worst = 0
+    m.ending.count = 0
+    for i in 0..m.lines.count { let l = m.lines.lines[i]; if l.key == m.core_line.key { targets(m,&l,&m.ending); break } }
+    for t in m.ending.list[..m.ending.count] { let e = act.choose_cores("/proc",t,&m.cores); if e != 0 && e != act.GONE { worst = e } }
+    m.ending = keep
+    if worst != 0 { kit.notice(w,Id.News,"Linux did not allow these cores",null) }
+}
+
+// ---- Other things ----
+
+fn copy(m: *Model, w: *kit.Window) {
+    let l = chosen(m)
+    if l == null { return }
+    let f = kit.take[apps.FactList](w)
+    let b = kit.many[u8](w,4096)
+    if f == null || b.len < 4096 { return }
+    apps.facts(m,w,l,f)
+    var t = txt.Text { at:b.ptr,room:4096 }
+    txt.add(&t,line_name(m,l)); txt.add(&t,"\nProcessor: "); says.tenths(&t,share(m,l.v.cpu)); txt.add(&t,"\n")
+    for i in 0..f.count { txt.add(&t,f.names[i]); txt.add(&t,": "); txt.add(&t,f.values[i]); txt.add(&t,"\n") }
+    kit.copy(w,b[..t.len])
+}
+fn show_file(m: *Model, w: *kit.Window) {
+    let q = main_row(m,chosen(m))
+    if q == null || q.file[0] != '/' { return }
+    let _ = kit.show_in_folder(w,Id.File,&q.file)
+}
+// Your own word about the file of this program. An app of -1 takes it back.
+fn belongs(m: *Model, w: *kit.Window, app: i64) {
+    let q = main_row(m,chosen(m))
+    if q == null || q.file[0] != '/' || app >= m.shot.app_count { return }
+    let s = &m.set
+    for i in 0..s.word_count {
+        if !str_equal(&s.words[i].file,&q.file) { continue }
+        for j in i+1..s.word_count { s.words[j-1] = s.words[j] }
+        s.word_count -= 1
+        break
+    }
+    if app >= 0 {
+        if s.word_count >= settings.WORDS { kit.notice(w,Id.News,"There is no room for more corrections",null); return }
+        let o = &s.words[s.word_count]
+        *o = owner.Word {}
+        mem_copy_bytes(&o.file,&q.file,256)
+        mem_copy_bytes(&o.key,&m.shot.apps[app].key,168)
+        s.word_count += 1
+    }
+    m.save_words = true
+}

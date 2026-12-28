@@ -1,0 +1,23 @@
+import std.io
+import std.mem
+import lopix.app.kit as kit
+import lopix.icons.cache as icache
+import taskmanager.about as about
+import taskmanager.window as window
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    kit.picture_helper()
+    for i in 1..argc {
+        if str_equal(argv[i],"--help") || str_equal(argv[i],"-h") { io_println("taskmanager\nShows what the computer does and which app does it."); return 0 }
+        if str_equal(argv[i],"--version") { io_print("taskmanager "); io_println(about.VERSION); return 0 }
+        io_eprintln("taskmanager: unknown word. Try --help")
+        return 2
+    }
+    icache.default_configure(icache.CACHE_APP,null,null)
+    let m = window.new_model()
+    if m == null { return 1 }
+    let p = window.program()
+    let code = kit.run(&p,m as *void,(argv as **const u8)[1..1])
+    window.forget(m)
+    return code
+}

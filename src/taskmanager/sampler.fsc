@@ -1,0 +1,426 @@
+// The thread that reads. It waits until the next reading is due or the window wants
+// something else, reads, and hands over one finished picture of the computer.
+//
+// There are three of them: the window looks at one, one waits for the window, and one
+// is being filled. So nobody waits for the other, and days of running need no memory.
+import std.env
+import std.fs
+import std.math
+import std.mem
+import std.os
+import std.sync
+import lopix.system.graphics as graphics
+import lopix.system.processes as programs
+import lopix.system.reading as r
+import lopix.x11.clients as clients
+import lopix.x11.core as x11
+import shared.text as txt
+import taskmanager.computer as computer
+import taskmanager.ledger as ledger
+import taskmanager.names as names
+import taskmanager.owner as owner
+
+const UNKNOWN = -1
+const MS = 1000000
+// The first rate comes soon.
+const SOON_MS = 400
+const NAMES_NS = 30000000000
+const EXACT_NS = 3000000000
+const GAMES = 32
+
+// What a picture on the screen needs. Everything else is not read.
+struct Want {
+    every_ms: i64, hidden: bool,
+    list: bool, traffic: bool, graphics: bool, cores: bool, heat: bool, kernel: bool, swap: bool,
+    // Exact memory of this app, or nothing.
+    exact: [168]u8,
+}
+struct Row {
+    pid: i64, start: i64, up: i64, app: i64, state: u8, kernel: bool, mine: bool, user: i64,
+    title: [96]u8, words: [200]u8, file: [256]u8, comm: [programs.NAME]u8,
+    threads: i64, nice: i64,
+    cpu: i64, late: i64, memory: i64, taken: i64, written: i64, draw: i64, video: i64, card_memory: i64, swapped: i64,
+    // The place of its window in the list of windows, or -1.
+    window: i64,
+}
+struct Snapshot {
+    number: i64, at: i64,
+    // False for the first one after a start or a pause: then nothing has a rate.
+    rates: bool,
+    pc: computer.Computer, facts: *const computer.Meter,
+    listed: bool, rows: *Row, row_count: i64, row_room: i64,
+    apps: *owner.App, app_count: i64,
+    windows: clients.Clients, pulse: clients.Pulse,
+    // Millionths of one processor that no program explains.
+    rest: i64,
+    // The app whose memory was counted exactly.
+    exact: [168]u8, fair: i64, swapped: i64,
+    // Millionths of one processor that this program needed itself, reading and drawing.
+    cost: i64,
+}
+struct Game { number: [16]u8, name: [96]u8 }
+struct Sampler {
+    lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64,
+    want: Want,
+    // Which of the three the window has, and which one waits for it.
+    shown: i64, waiting: i64, bank: [3]Snapshot,
+    tell: fn(*void), receiver: *void,
+    meter: computer.Meter, book: ledger.Ledger, owners: owner.Owners, entries: names.Entries, stamp: i64, named: i64,
+    display: x11.Display, connected: bool, words: clients.Names, windows: clients.Clients, pulse: clients.Pulse,
+    page: r.Page, number: i64, spent: i64, spent_at: i64, cost: i64,
+    exact_at: i64, exact: [168]u8, fair: i64, swapped: i64,
+    games: [GAMES]Game, game_count: i64,
+    // Your corrections, and the copy that the thread uses.
+    corrections: [64]owner.Word, correction_count: i64, changed: bool, used_words: [64]owner.Word,
+    computer_name: [64]u8,
+}
+
+fn open(s: *Sampler, tell: fn(*void), receiver: *void) -> bool {
+    s.shown = -1
+    s.waiting = -1
+    s.tell = tell
+    s.receiver = receiver
+    s.bell = @syscall(290,0,0x80800)
+    if s.bell < 0 { return false }
+    if !computer.open(&s.meter,"/proc","/sys") || !ledger.open(&s.book,"/proc",owner.drop) || !owner.open(&s.owners,@syscall(102)) { close(s); return false }
+    s.book.may_open = more_files()
+    for &b in s.bank[..] {
+        b.apps = heap_alloc_zeroed(owner.MOST*sizeof(owner.App)) as *owner.App
+        if b.apps == null { close(s); return false }
+        b.facts = &s.meter
+    }
+    return true
+}
+// How many files may stay open. A program may usually ask for more than it gets at first.
+fn more_files() -> i64 {
+    var limits: [2]u64
+    if @syscall(302,0,7,0,&limits) != 0 { return 0 }
+    var most = limits[1]
+    if most > 4096u64 { most = 4096u64 }
+    if limits[0] < most {
+        limits[0] = most
+        if @syscall(302,0,7,&limits,0) != 0 || @syscall(302,0,7,0,&limits) != 0 { return 0 }
+    }
+    // The window needs some, too.
+    return max_i64(0,min_i64(3000,limits[0] as i64-400))
+}
+fn start(s: *Sampler) -> bool {
+    if s.started { return true }
+    mem_enable_mt()
+    s.thread = thread_spawn(work,s)
+    s.started = thread_valid(s.thread)
+    return s.started
+}
+fn close(s: *Sampler) {
+    if s.started {
+        mutex_lock(&s.lock)
+        s.stop = true
+        s.tell = null
+        mutex_unlock(&s.lock)
+        ring(s)
+        let _ = thread_join(&s.thread)
+        s.started = false
+    }
+    if s.connected { x11.disconnect(&s.display); s.connected = false }
+    ledger.close(&s.book)
+    owner.close(&s.owners)
+    names.close(&s.entries)
+    for &b in s.bank[..] { heap_free(b.rows as *u8); heap_free(b.apps as *u8); b.rows = null; b.apps = null }
+    if s.bell > 0 { @syscall(3,s.bell); s.bell = 0 }
+}
+fn ring(s: *Sampler) { var one = 1; @syscall(1,s.bell,&one,8) }
+
+// ---- For the window ----
+
+fn ask(s: *Sampler, w: *const Want) {
+    mutex_lock(&s.lock)
+    let other = !same(&s.want,w)
+    // More to see is read at once, less waits for its time.
+    let more = s.want.hidden && !w.hidden || w.list && !s.want.list || w.traffic && !s.want.traffic || w.graphics && !s.want.graphics ||
+        w.cores && !s.want.cores || w.swap && !s.want.swap || w.heat && !s.want.heat || w.exact[0] != 0 && !str_equal(&w.exact,&s.want.exact) || w.every_ms != s.want.every_ms || w.hidden && !s.want.hidden
+    s.want = *w
+    mutex_unlock(&s.lock)
+    if other && more { ring(s) }
+}
+fn same(a: *const Want, b: *const Want) -> bool {
+    return a.every_ms == b.every_ms && a.hidden == b.hidden && a.list == b.list && a.traffic == b.traffic && a.graphics == b.graphics &&
+        a.cores == b.cores && a.heat == b.heat && a.kernel == b.kernel && a.swap == b.swap && str_equal(&a.exact,&b.exact)
+}
+// The newest one, or the same again. The one before is given back.
+fn take(s: *Sampler) -> *const Snapshot {
+    mutex_lock(&s.lock)
+    if s.waiting >= 0 { s.shown = s.waiting; s.waiting = -1 }
+    let n = s.shown
+    mutex_unlock(&s.lock)
+    if n < 0 { return null }
+    return &s.bank[n]
+}
+fn correct(s: *Sampler, all: []const owner.Word) {
+    mutex_lock(&s.lock)
+    s.correction_count = min_i64(64,all.len)
+    for i in 0..s.correction_count { s.corrections[i] = all[i] }
+    s.changed = true
+    mutex_unlock(&s.lock)
+}
+
+// ---- The thread ----
+
+struct Poll { fd: i32, events: i16, back: i16 }
+fn work(s: *Sampler) {
+    var last = 0
+    var rounds = 0
+    var slept = false
+    loop {
+        mutex_lock(&s.lock)
+        let want = s.want
+        let stop = s.stop
+        if s.changed { s.changed = false; s.used_words = s.corrections; s.owners.words = &s.used_words; s.owners.word_count = s.correction_count }
+        mutex_unlock(&s.lock)
+        if stop { return }
+        var wait = -1
+        if want.hidden || want.every_ms <= 0 { slept = true; quiet(s) }
+        else {
+            if slept { slept = false; rounds = 0; ledger.rest(&s.book); computer.rest(&s.meter) }
+            var every = max_i64(250,want.every_ms)
+            if rounds == 1 { every = min_i64(SOON_MS,every) }
+            let left = last+every*MS-os_clock_ns()
+            wait = max_i64(0,(left+MS-1)/MS)
+            if rounds == 0 { wait = 0 }
+        }
+        if wait != 0 {
+            var p = Poll { fd:s.bell as i32,events:1 }
+            if @syscall(7,&p,1,wait) > 0 {
+                var n: i64
+                @syscall(0,s.bell,&n,8)
+                // Something else is wanted. Too short a time makes no good rate, though.
+                if rounds > 0 && !slept && os_clock_ns()-last < SOON_MS*MS { os_sleep_ms(max_i64(1,SOON_MS-(os_clock_ns()-last)/MS)) }
+                mutex_lock(&s.lock)
+                let quiet = s.want.hidden || s.stop
+                mutex_unlock(&s.lock)
+                if quiet || slept { continue }
+            }
+        }
+        last = os_clock_ns()
+        mutex_lock(&s.lock)
+        let now_wanted = s.want
+        var free = 0
+        while free == s.shown || free == s.waiting { free += 1 }
+        mutex_unlock(&s.lock)
+        round(s,&now_wanted,last,rounds > 0,&s.bank[free])
+        rounds += 1
+        mutex_lock(&s.lock)
+        s.waiting = free
+        let tell = s.tell
+        let receiver = s.receiver
+        mutex_unlock(&s.lock)
+        if tell != null { tell(receiver) }
+    }
+}
+fn cards(s: *Sampler) {
+    var a: computer.Asked
+    for i in 0..s.meter.cards.count {
+        if !computer.ask_card(&s.meter,i,&a) { continue }
+        for &q in a.list[..a.count] { ledger.told(&s.book,q.pid,q.draw,q.video,q.memory) }
+    }
+}
+struct Time { s: i64, ns: i64 }
+fn round(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot) {
+    // Rates of drives and so on are kept in place, so begin with the last picture.
+    if s.number > 0 { out.pc = s.bank[last_filled(s,out)].pc }
+    s.number += 1
+    out.number = s.number
+    out.at = now
+    out.rates = rates
+    let old_at = s.book.now.at
+    computer.step(&s.meter,now,computer.Want { cores:want.cores,heat:want.heat },&out.pc)
+    out.listed = false
+    out.rest = UNKNOWN
+    if want.list {
+        for &c in s.meter.cards.list[..s.meter.cards.count] {
+            if c.maker == graphics.Maker.Nvidia && s.meter.nvidia.ready { ledger.others(&s.book,&c.slot) }
+        }
+        out.listed = ledger.step(&s.book,now,ledger.Want { memory:true,traffic:want.traffic,graphics:want.graphics,kernel:want.kernel,swap:want.swap })
+        if out.listed && want.graphics { cards(s) }
+        if out.listed { listed(s,want,now,rates && now > old_at && s.book.rounds > 1,out) }
+    } else { ledger.rest(&s.book); quiet(s) }
+    if !out.listed { out.row_count = 0; out.app_count = 0 }
+    // What it costs itself, over some seconds.
+    var t: Time
+    @syscall(228,2,&t)
+    let spent = t.s*1000000000+t.ns
+    if s.spent_at == 0 { s.spent = spent; s.spent_at = now; s.cost = UNKNOWN }
+    else if now-s.spent_at >= 5000*MS {
+        s.cost = (spent-s.spent)*1000/((now-s.spent_at)/1000)
+        s.spent = spent
+        s.spent_at = now
+    }
+    out.cost = s.cost
+}
+fn last_filled(s: *const Sampler, out: *const Snapshot) -> i64 {
+    var best = 0
+    for i in 0..3 { if s.bank[i].number > s.bank[best].number { best = i } }
+    return best
+}
+// Nobody looks at the list: no window is asked, and none that moves is heard of.
+fn quiet(s: *Sampler) { if s.connected && s.pulse.on { clients.rest(&s.display,&s.words,&s.pulse) } }
+fn listed(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot) {
+    let b = &s.book.now
+    if s.named == 0 || now-s.named >= NAMES_NS {
+        s.named = now
+        let stamp = changed_at()
+        if stamp != s.stamp || s.entries.count == 0 { s.stamp = stamp; names.read(&s.entries) }
+    }
+    for &q in b.list[..b.count] {
+        if q.note == null { q.note = owner.new_facts() as *void }
+        let f = q.note as *owner.Facts
+        if f != null && owner.due(f,q) { owner.learn(&s.page,&s.book.proc,q,f) }
+    }
+    if !s.connected && s.windows.active == 0 {
+        // Without a display, as in tests, there are no windows.
+        s.windows.active = 1
+        if env_has("DISPLAY") && x11.connect(null,&s.display) { s.connected = clients.names(&s.display,&s.words); if !s.connected { x11.disconnect(&s.display) } }
+    }
+    s.windows.count = 0
+    if s.connected && !clients.read(&s.display,&s.words,&s.windows) { s.windows.count = 0 }
+    if s.connected { clients.feel(&s.display,&s.words,&s.pulse,&s.windows,now) }
+    desktop_name(s)
+    if !owner.decide(&s.owners,b,&s.entries,&s.windows) { out.listed = false; return }
+    games(s)
+    out.app_count = s.owners.count
+    mem_copy_bytes(out.apps as *u8,s.owners.apps as *u8,s.owners.count*sizeof(owner.App))
+    out.windows = s.windows
+    if b.count > out.row_room {
+        let room = b.room
+        if room < 1 || room > ledger.LIMIT { out.listed = false; return }
+        let more = heap_realloc(out.rows as *u8,room*sizeof(Row))
+        if more == null { out.listed = false; return }
+        out.rows = more as *Row
+        out.row_room = room
+    }
+    out.row_count = b.count
+    var known = 0
+    for i in 0..b.count {
+        let q = &b.list[i]
+        let r_ = &out.rows[i]
+        *r_ = Row { pid:q.p.pid,start:q.p.start,up:q.up,app:s.owners.of[i] as i64,state:q.p.state,kernel:q.p.kernel,threads:q.p.threads,nice:q.p.nice,
+            cpu:q.cpu,late:max_i64(0,q.late),memory:q.p.own,taken:q.taken,written:q.written,draw:q.draw,video:q.video,card_memory:q.card_memory,swapped:q.swapped,window:s.owners.window[i] as i64 }
+        mem_copy_bytes(&r_.comm,&q.p.name,programs.NAME)
+        let f = owner.facts_of(q)
+        if f != null {
+            r_.user = f.user
+            r_.mine = f.user == s.owners.me && !q.p.kernel
+            mem_copy_bytes(&r_.title,&f.title,96)
+            mem_copy_bytes(&r_.words,&f.words,200)
+            mem_copy_bytes(&r_.file,&f.file,256)
+        }
+        // Of our own programs we know that they do not draw. Of others we do not.
+        if want.graphics && rates && !q.closed { if r_.draw < 0 { r_.draw = 0; r_.video = 0; r_.card_memory = 0 } }
+        if q.cpu >= 0 { known += q.cpu+max_i64(0,q.late) }
+    }
+    if want.graphics && rates { for i in 0..b.count { let r_ = &out.rows[i]; if r_.draw >= 0 { let a = &out.apps[r_.app]; a.draw = max_i64(0,a.draw); a.video = max_i64(0,a.video); a.card_memory = max_i64(0,a.card_memory) } } }
+    if rates {
+        out.rest = max_i64(0,out.pc.worked-known)
+        // The two are read some milliseconds apart. What programs did was surely done.
+        let share = known/1000/max_i64(1,s.meter.facts.threads)
+        if out.pc.busy >= 0 && share > out.pc.busy { out.pc.busy = min_i64(1000,share) }
+    }
+    exactly(s,want,now,out)
+}
+// "Lopix desktop", or the name another desktop gives itself.
+fn desktop_name(s: *Sampler) {
+    if s.computer_name[0] != 0 { return }
+    var b: [64]u8
+    var t = txt.Text { at:&s.computer_name,room:64 }
+    if env_get("XDG_CURRENT_DESKTOP",b[..]) > 0 {
+        var i = 0
+        while b[i] != 0 && b[i] != ':' && i < 40 { i += 1 }
+        b[i] = 0
+        txt.add(&t,&b)
+        txt.add(&t," desktop")
+    } else { txt.add(&t,"Desktop") }
+    s.owners.computer = &s.computer_name
+}
+// The newest change of the folders with desktop entries.
+fn changed_at() -> i64 {
+    var home: [256]u8
+    var newest = 1
+    if env_get("HOME",home[..]) < 0 { home[0] = 0 }
+    let ends = ["/.local/share/applications","/.local/share/flatpak/exports/share/applications"]
+    let whole = ["/usr/share/applications","/usr/local/share/applications","/var/lib/flatpak/exports/share/applications","/var/lib/snapd/desktop/applications"]
+    var st: FsStat
+    for e in ends {
+        var p: [400]u8
+        var t = txt.Text { at:&p,room:400 }
+        txt.add(&t,&home); txt.add(&t,e)
+        if fs_stat(&p,&st) == 0 { newest = max_i64(newest,st.mtime_ns) }
+    }
+    for w in whole { if fs_stat(w,&st) == 0 { newest = max_i64(newest,st.mtime_ns) } }
+    return newest
+}
+// A game without a desktop entry has its name in Steam's own list.
+fn games(s: *Sampler) {
+    for &a in s.owners.apps[..s.owners.count] {
+        if a.how != owner.How.Steam || a.entry >= 0 { continue }
+        var i = 0
+        while i < s.game_count && !str_equal(&s.games[i].number,&a.steam) { i += 1 }
+        if i == s.game_count {
+            if s.game_count == GAMES { i = 0 } else { s.game_count += 1 }
+            let g = &s.games[i]
+            *g = Game {}
+            mem_copy_bytes(&g.number,&a.steam,16)
+            find_game(g)
+        }
+        if s.games[i].name[0] != 0 { mem_copy_bytes(&a.name,&s.games[i].name,96) }
+    }
+}
+fn find_game(g: *Game) {
+    var home: [256]u8
+    if env_get("HOME",home[..]) < 0 { return }
+    var p: [512]u8
+    var t = txt.Text { at:&p,room:512 }
+    txt.add(&t,&home); txt.add(&t,"/.local/share/Steam/steamapps")
+    if names.manifest(&p,&g.number,g.name[..]) { return }
+    // Other drives with games stand in a list of folders.
+    let base = t.len
+    txt.add(&t,"/libraryfolders.vdf")
+    let page = heap_alloc(sizeof(r.Page)) as *r.Page
+    if page == null { return }
+    if r.load(page,&p) {
+        var i = 0
+        while i+7 < page.length {
+            if mem_cmp_bytes(&page.text[i],"\"path\"",6) != 0 { i += 1; continue }
+            i += 6
+            while i < page.length && page.text[i] != '"' { i += 1 }
+            i += 1
+            let from = i
+            while i < page.length && page.text[i] != '"' { i += 1 }
+            t.len = 0
+            t.cut = false
+            txt.add_bytes(&t,page.text[from..min_i64(i,page.length)])
+            txt.add(&t,"/steamapps")
+            if !t.cut && names.manifest(&p,&g.number,g.name[..]) { break }
+        }
+    }
+    heap_free(page as *u8)
+}
+// Exact memory is dear, so only of the app in Details, and not every time.
+fn exactly(s: *Sampler, want: *const Want, now: i64, out: *Snapshot) {
+    if want.exact[0] != 0 && (!str_equal(&want.exact,&s.exact) || now-s.exact_at >= EXACT_NS) {
+        s.exact_at = now
+        s.exact = want.exact
+        s.fair = UNKNOWN
+        s.swapped = UNKNOWN
+        let a = owner.find(&s.owners,&want.exact)
+        for i in 0..s.book.now.count {
+            if a < 0 || s.owners.of[i] as i64 != a { continue }
+            var e: programs.Exact
+            if !programs.exact(&s.page,&s.book.proc,s.book.now.list[i].p.pid,&e) { continue }
+            s.fair = max_i64(0,s.fair)+e.fair
+            s.swapped = max_i64(0,s.swapped)+e.swapped
+        }
+    }
+    out.exact = s.exact
+    if want.exact[0] == 0 { out.exact[0] = 0 }
+    out.fair = s.fair
+    out.swapped = s.swapped
+}

@@ -1,0 +1,145 @@
+// The thread behind the page with the services, against a stand-in of systemd on a private bus: this
+// same program in another process. Never the real one.
+import std.env
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.sync
+import lopix.service.bus
+import lopix.system.services as systemd
+import taskmanager.units as units
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_errorf(m: *void, reply: **void, name: *const u8, text: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+
+var failed: bool
+var runs: bool
+var g_u: units.Units
+var bell: i32
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("units: FAIL "); io_println(what)
+    failed = true
+}
+fn put(m: *void, s: *const u8) { let _ = sd_bus_message_append_basic(m,'s',s) }
+fn answer(m: *void, out: **void) {
+    if sd_bus_message_is_method_call(m,systemd.MANAGER,"ListUnitsByPatterns") > 0 {
+        let _ = sd_bus_message_new_method_return(m,out)
+        let _ = sd_bus_message_open_container(*out,'a',"(ssssssouso)")
+        let _ = sd_bus_message_open_container(*out,'r',"ssssssouso")
+        put(*out,"one.service"); put(*out,"One"); put(*out,"loaded")
+        if runs { put(*out,"active"); put(*out,"running") } else { put(*out,"inactive"); put(*out,"dead") }
+        put(*out,"")
+        let none = 0u32
+        let _ = sd_bus_message_append_basic(*out,'o',"/a")
+        let _ = sd_bus_message_append_basic(*out,'u',&none)
+        put(*out,"")
+        let _ = sd_bus_message_append_basic(*out,'o',"/")
+        let _ = sd_bus_message_close_container(*out)
+        let _ = sd_bus_message_close_container(*out)
+        return
+    }
+    if sd_bus_message_is_method_call(m,systemd.MANAGER,"ListUnitFilesByPatterns") > 0 {
+        let _ = sd_bus_message_new_method_return(m,out)
+        let _ = sd_bus_message_open_container(*out,'a',"(ss)")
+        let _ = sd_bus_message_open_container(*out,'r',"ss")
+        put(*out,"/usr/lib/systemd/system/one.service"); put(*out,"enabled")
+        let _ = sd_bus_message_close_container(*out)
+        let _ = sd_bus_message_close_container(*out)
+        return
+    }
+    if sd_bus_message_is_method_call(m,systemd.MANAGER,"StopUnit") > 0 { runs = false; os_sleep_ms(200); let _ = sd_bus_message_new_method_return(m,out); return }
+    if sd_bus_message_is_method_call(m,systemd.MANAGER,"DisableUnitFiles") > 0 { let _ = sd_bus_message_new_method_errorf(m,out,"org.freedesktop.DBus.Error.AccessDenied","Permission denied"); return }
+    let _ = sd_bus_message_new_method_errorf(m,out,"org.lopix.No","The unit is unwell")
+}
+fn peer() -> i64 {
+    runs = true
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 || sd_bus_request_name(bus,systemd.SERVICE,2) <= 0 { return 1 }
+    loop {
+        var m: *void
+        let rc = sd_bus_process(bus,&m)
+        if rc < 0 { return 3 }
+        if rc == 0 { if sd_bus_wait(bus,1000000) < 0 { return 4 }; continue }
+        if m == null { continue }
+        var out: *void
+        answer(m,&out)
+        if out != null { let _ = sd_bus_send(null,out,null); let _ = sd_bus_message_unref(out) }
+        let _ = sd_bus_message_unref(m)
+    }
+    return 0
+}
+fn heard(d: *void) { @atomic_store(&bell,1,seq_cst) }
+
+enum See { Runs, Stopped, Refused, Unwell, Log }
+fn sees(u: *units.Units, what: See) -> bool {
+    for _ in 0..800 {
+        mutex_lock(&u.lock)
+        let s = &u.shown[0]
+        let there = u.health == units.Health.Fine && u.shown_count == 1 && str_equal(&s.unit.name,"one.service") && s.unit.boot == systemd.Boot.On
+        var yes = false
+        match what {
+            See.Runs => { yes = there && s.unit.state == systemd.State.Running && s.cpu < 0 && s.unit.memory < 0 }
+            See.Stopped => { yes = there && s.unit.state == systemd.State.Off && !u.busy }
+            See.Refused => { yes = !u.busy && u.has_refused && str_equal(&u.refused,"It was not allowed") }
+            See.Unwell => { yes = !u.busy && u.has_refused && str_equal(&u.refused,"The unit is unwell") }
+            _ => { yes = u.log_number == 1 }
+        }
+        mutex_unlock(&u.lock)
+        if yes { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn number(u: *units.Units) -> i64 { mutex_lock(&u.lock); let n = u.number; mutex_unlock(&u.lock); return n }
+fn use_it(u: *units.Units) {
+    check(units.open(u,heard,null),"open")
+    os_sleep_ms(50)
+    check(number(u) == 0,"nothing before somebody looks")
+    units.watch(u,true,false,1000)
+    check(sees(u,See.Runs),"it runs, and what it needs is unknown")
+    check(@atomic_load(&bell,seq_cst) == 1,"the window is told")
+    check(units.change(u,systemd.Do.Stop,"one.service") && !units.change(u,systemd.Do.Stop,"one.service"),"one thing at a time")
+    check(sees(u,See.Stopped),"stopped, and the list says so at once")
+    check(units.change(u,systemd.Do.Off,"one.service") && sees(u,See.Refused),"a refusal")
+    check(units.change(u,systemd.Do.Start,"one.service") && sees(u,See.Unwell),"another reason, in the words of systemd")
+    units.ask_log(u,"one.service")
+    check(sees(u,See.Log),"the log, empty here")
+    units.watch(u,false,false,1000)
+    os_sleep_ms(100)
+    let n = number(u)
+    os_sleep_ms(1300)
+    check(number(u) == n,"nothing while nobody looks")
+    units.close(u)
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    if env_has("SYSTEMD_PEER") { return peer() }
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") {
+        let own = ["/usr/bin/dbus-run-session","--","/suite/tests/taskmanager/units"]
+        let q = proc_spawn(own[..],null)
+        if q == null { return 2 }
+        var status: ProcStatus
+        let _ = proc_wait(q,&status)
+        if !status.exited { return 3 }
+        return status.exit_code
+    }
+    let command = ["/suite/tests/taskmanager/units"]
+    let vars = [ProcEnvPair { key:"SYSTEMD_PEER",val:"1" }]
+    let options = ProcOpts { env_overrides:vars[..] }
+    let p = proc_spawn(command[..],&options)
+    if p == null { return 2 }
+    // Until its name is there.
+    os_sleep_ms(300)
+    use_it(&g_u)
+    let _ = proc_kill(p)
+    let _ = proc_wait(p,null)
+    if failed { return 1 }
+    io_println("units passed")
+    return 0
+}

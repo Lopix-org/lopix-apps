@@ -1,0 +1,112 @@
+// The settings survive the way through their file, damage is passed over, and the cards of the
+// overview find their places. No window and no file.
+import std.io
+import std.mem
+import shared.text as txt
+import taskmanager.cards as cards
+import taskmanager.rows as rows
+import taskmanager.settings as settings
+
+var failed: bool
+var a: settings.Settings
+var b: settings.Settings
+var past: cards.Past
+var one: [settings.SIZE]u8
+var two: [settings.SIZE]u8
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("settings: FAIL "); io_println(what)
+    failed = true
+}
+fn read(s: *const u8) { settings.usual(&b); settings.parse(&b,s[..str_len(s)]) }
+// Written, read and written again: the same bytes.
+fn survives(what: *const u8) {
+    var t = txt.Text { at:&one,room:settings.SIZE }
+    settings.write(&a,&t)
+    settings.usual(&b)
+    settings.parse(&b,one[..t.len])
+    var u = txt.Text { at:&two,room:settings.SIZE }
+    settings.write(&b,&u)
+    check(!t.cut && t.len == u.len && mem_cmp_bytes(&one,&two,t.len) == 0,what)
+}
+fn word(key: *const u8, path: *const u8) {
+    let o = &a.words[a.word_count]
+    mem_copy_bytes(&o.key,key,str_len(key)+1)
+    mem_copy_bytes(&o.file,path,str_len(path)+1)
+    a.word_count += 1
+}
+fn file() {
+    settings.usual(&a)
+    survives("the usual ones")
+    a.every = 5000; a.background = true; a.one_core = true; a.fahrenheit = true; a.asks = false; a.details = true
+    a.colored = false; a.all = true; a.sort = rows.Column.Memory; a.down = false; a.side = 300; a.first = settings.Page.Network as i64
+    a.columns[1].width = 120
+    a.hidden[settings.Page.Services as i64] = true
+    a.order[0] = settings.Page.Services as i64; a.order[8] = settings.Page.Apps as i64
+    cards.move(&a,0,3)
+    a.cards[1].look = settings.Look.Number
+    word("entry:some app","/opt/a folder/tool")
+    survives("all of them changed")
+    check(b.every == 5000 && b.background && b.one_core && b.fahrenheit && !b.asks && b.details && !b.colored && b.all && b.sort == rows.Column.Memory && !b.down &&
+        b.side == 300 && b.first == settings.Page.Network as i64 && b.columns[1].width == 120,"each one arrives")
+    check(b.hidden[settings.Page.Services as i64] && b.order[0] == settings.Page.Services as i64 && b.order[8] == settings.Page.Apps as i64,"the sidebar")
+    check(b.word_count == 1 && str_equal(&b.words[0].key,"entry:some app") && str_equal(&b.words[0].file,"/opt/a folder/tool"),"where a program belongs")
+    word("entry:bad","/tmp/x\nevery 500")
+    survives("a name with a line end")
+    check(b.word_count == 1 && b.every == 5000,"it writes no line of its own")
+    a.card_count = 0; a.column_count = 0
+    survives("nothing chosen")
+    check(b.card_count == 0 && b.column_count == 0,"no card stays no card")
+}
+fn damage() {
+    read("every 3\npage nowhere\nside 99999\nsort wrong up\nbelongs\nbelongs x\nbelongs \t\ncard\n\n   \nevery 99999999999999999999\n")
+    check(b.every == 1000 && b.first == settings.Page.Apps as i64 && b.side == 0 && b.sort == rows.Column.Processor && b.down && b.word_count == 0,"damage changes nothing")
+    read("column memory 5\ncolumn memory 90\ncolumn name\n")
+    check(b.column_count == 1 && b.columns[0].kind == rows.Column.Memory && b.columns[0].width == 0,"a column once, and never the name")
+    read("sidebar network\nsidebar network hidden\nsidebar options\n")
+    var seen: [settings.PAGES+1]i64
+    for p in b.order[..settings.PAGES-1] { seen[p] += 1 }
+    var each = true
+    for i in 1..settings.PAGES { if seen[i] != 1 { each = false } }
+    check(each && b.order[0] == settings.Page.Network as i64,"every page stands in the sidebar once")
+    for i in 0..60 { mem_copy_bytes(&one[i*24],"card heat line 0 2 2    \n",24); one[i*24+23] = '\n' }
+    settings.usual(&b)
+    settings.parse(&b,one[..60*24])
+    check(b.card_count <= settings.CARDS,"not more cards than there is room for")
+}
+fn places() {
+    var at: [settings.CARDS]cards.Spot
+    settings.usual(&a)
+    check(cards.lay(&a,cards.ACROSS,at[..]) == 6,"the usual cards leave no hole")
+    // No card stands on another one, at any width.
+    for across in 1..7 {
+        let lines = cards.lay(&a,across,at[..])
+        var fine = true
+        for i in 0..a.card_count {
+            let p = at[i]
+            if p.x < 0 || p.x+p.wide > across || p.y+p.high > lines { fine = false }
+            for j in 0..i { let q = at[j]; if p.x < q.x+q.wide && q.x < p.x+p.wide && p.y < q.y+q.high && q.y < p.y+p.high { fine = false } }
+        }
+        check(fine,"cards side by side")
+    }
+    cards.keep(&past,&a)
+    cards.move(&a,6,0)
+    check(a.cards[0].kind == settings.Card.Drive && a.cards[1].kind == settings.Card.Processor && a.card_count == 7,"move to the front")
+    cards.move(&a,0,99)
+    cards.keep(&past,&a)
+    check(cards.resize(&a,0,99,0) && a.cards[0].wide == 6 && a.cards[0].high == 1 && !cards.resize(&a,0,6,1),"a size stays inside")
+    cards.keep(&past,&a)
+    cards.remove(&a,0)
+    check(a.card_count == 6 && a.cards[0].kind == settings.Card.Processor,"remove")
+    check(cards.undo(&past,&a) && a.card_count == 7 && cards.undo(&past,&a) && a.cards[0].wide == 2 && cards.undo(&past,&a) && a.cards[0].kind == settings.Card.Processor && !cards.undo(&past,&a),"undo, step by step")
+    for i in 0..30 { let _ = cards.add(&a,settings.Card.Heat) }
+    check(a.card_count == settings.CARDS && cards.add(&a,settings.Card.Heat) == -1,"full")
+    for i in 0..40 { cards.keep(&past,&a) }
+    check(past.count == cards.STEPS,"it forgets the oldest step")
+}
+fn main() -> i64 {
+    file(); damage(); places()
+    if failed { return 1 }
+    io_println("settings passed")
+    return 0
+}

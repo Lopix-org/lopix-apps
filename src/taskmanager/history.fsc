@@ -1,0 +1,80 @@
+// What was before: the last minute with a place for each second, ten minutes with one for
+// ten seconds, and an hour with one for a minute. The longer ones are averages, with the greatest beside
+// them. A time without readings stays a gap.
+import std.math
+
+const POINTS = 60
+const GAP = -1
+enum Span { Minute, Ten, Hour }
+const SPANS = 3
+const SECOND = 1000000000
+fn unit(span: i64) -> i64 {
+    match span {
+        0 => { return SECOND }
+        1 => { return 10*SECOND }
+        _ => { return 60*SECOND }
+    }
+}
+struct Row { value: [POINTS]i64, peak: [POINTS]i64, at: i64, count: i64 }
+struct Series { rows: [SPANS]Row, begun: bool }
+
+// A number that is true for the time since the reading before it.
+fn add(s: *Series, now: i64, value: i64, covers: i64) {
+    if !s.begun {
+        s.begun = true
+        for k in 0..SPANS {
+            let r = &s.rows[k]
+            for i in 0..POINTS { r.value[i] = GAP; r.peak[i] = GAP }
+            r.at = now/unit(k)
+            r.count = 0
+        }
+    }
+    for k in 0..SPANS {
+        let r = &s.rows[k]
+        let place = now/unit(k)
+        if place < r.at { continue }
+        if place > r.at {
+            // Longer than one reading takes: nobody looked.
+            let whole = place-r.at <= covers/unit(k)+1
+            for p in max_i64(r.at+1,place-POINTS+1)..place+1 {
+                let i = p%POINTS
+                r.value[i] = GAP
+                r.peak[i] = GAP
+                if whole { r.value[i] = value; r.peak[i] = value }
+            }
+            r.at = place
+            r.count = 0
+        }
+        if value < 0 { continue }
+        let i = place%POINTS
+        if r.count == 0 || r.value[i] < 0 { r.value[i] = value; r.peak[i] = value; r.count = 1; continue }
+        r.value[i] = (r.value[i]*r.count+value)/(r.count+1)
+        r.peak[i] = max_i64(r.peak[i],value)
+        r.count += 1
+    }
+}
+// The oldest first, up to now. False without any number.
+fn read(s: *const Series, span: i64, now: i64, peaks: bool, out: []i64) -> bool {
+    let n = min_i64(out.len,POINTS)
+    for &v in out { *v = GAP }
+    if !s.begun || span < 0 || span >= SPANS { return false }
+    let r = &s.rows[span]
+    let last = now/unit(span)
+    var some = false
+    for i in 0..n {
+        let p = last-n+1+i
+        if p > r.at || p <= r.at-POINTS || p < 0 { continue }
+        let v = &r.value[p%POINTS]
+        out[out.len-n+i] = *v
+        if peaks { out[out.len-n+i] = r.peak[p%POINTS] }
+        if *v >= 0 { some = true }
+    }
+    return some
+}
+fn sum(a: *const Series, b: *const Series, span: i64, now: i64, out: []i64) -> bool {
+    var other: [POINTS]i64
+    let one = read(a,span,now,false,out)
+    let two = read(b,span,now,false,other[..min_i64(POINTS,out.len)])
+    for i in 0..min_i64(POINTS,out.len) { if out[i] < 0 { out[i] = other[i] } else if other[i] >= 0 { out[i] += other[i] } }
+    return one || two
+}

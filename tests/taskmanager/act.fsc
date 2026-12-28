@@ -1,0 +1,46 @@
+// Signals, priority and cores on a child of this test only.
+import std.io
+import std.mem
+import std.os
+import lopix.system.processes as programs
+import taskmanager.act as act
+
+var failed: bool
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("act: FAIL "); io_println(what)
+    failed = true
+}
+fn state(pid: i64) -> programs.Process { var p: programs.Process; let _ = programs.read("/proc",pid,false,&p); return p }
+fn until(pid: i64, s: u8) -> bool {
+    for _ in 0..200 { if state(pid).state == s { return true }; os_sleep_ms(5) }
+    return false
+}
+fn main() -> i64 {
+    let pid = @syscall(57)
+    if pid == 0 { loop { os_sleep_ms(1000) } }
+    if !until(pid,'S') { return 1 }
+    let t = act.Target { pid:pid,start:state(pid).start }
+    var wrong = t
+    wrong.start += 1
+    check(act.signal("/proc",wrong,act.KILL) == act.GONE && act.alive("/proc",t) && !act.alive("/proc",wrong),"another process with this number is left alone")
+    check(act.signal("/proc",act.Target { pid:1 },act.KILL) != 0 && act.signal("/proc",act.Target { pid:-1 },act.KILL) != 0 && act.signal("/proc",act.Target {},act.KILL) != 0,"never everybody")
+    check(act.signal("/proc",t,act.PAUSE) == 0 && until(pid,'T'),"pause")
+    check(act.signal("/proc",t,act.GO_ON) == 0 && until(pid,'S'),"go on")
+    check(act.priority("/proc",t,act.Level.Low) == 0 && state(pid).nice == 10,"low priority")
+    check(act.level_of(10) == act.Level.Low && act.level_of(0) == act.Level.Normal && act.level_of(-5) == act.Level.High && act.level_of(19) == act.Level.Idle,"levels")
+    check(act.may_be(0,act.Level.Low) && (act.may_be(10,act.Level.Normal) == (act.least_nice() <= 0)),"what may be chosen")
+    var c: act.Cores
+    check(act.cores_of(t,&c) && act.core_on(&c,0) != act.core_on(&c,1000),"cores")
+    var one: act.Cores
+    for i in 0..act.CORES { if act.core_on(&c,i) { act.core_set(&one,i,true); break } }
+    var after: act.Cores
+    check(act.choose_cores("/proc",t,&one) == 0 && act.cores_of(t,&after) && after.bits[0] == one.bits[0],"only one core")
+    check(act.signal("/proc",t,act.TERM) == 0 && until(pid,'Z') && !act.alive("/proc",t),"end")
+    var status: i32
+    @syscall(61,pid,&status,0,0)
+    check(act.signal("/proc",t,act.TERM) != 0,"gone")
+    if failed { return 1 }
+    io_println("act passed")
+    return 0
+}

@@ -1,0 +1,130 @@
+// Which pages there are, what the side says about them, and who draws them.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.system.sensors as sensors
+import lopix.theme.metrics
+import lopix.ui.choice
+import lopix.ui.layout
+import taskmanager.computer as computer
+import taskmanager.facts as facts
+import taskmanager.hardware as hardware
+import taskmanager.history as history
+import taskmanager.model
+import taskmanager.options as options
+import taskmanager.overview as overview
+import taskmanager.page as page
+import taskmanager.past as past
+import taskmanager.says as says
+import taskmanager.services as services
+import taskmanager.settings as settings
+
+fn title_of(p: settings.Page) -> *const u8 {
+    let all = ["","Apps","Overview","Processor","Memory","Graphics","Drives","Network","Sensors","Services","Options"]
+    return all[p as i64]
+}
+// What this computer does not have needs no page.
+fn there(m: *const Model, p: settings.Page) -> bool {
+    if p == settings.Page.Services { return m.v.here }
+    if m.shot == null { return true }
+    let c = &m.shot.pc
+    match p {
+        settings.Page.Graphics => { return c.card_count > 0 }
+        settings.Page.Drives => { return c.drive_count > 0 }
+        settings.Page.Network => { return c.device_count > 0 }
+        settings.Page.Sensors => { return c.sensors.count > 0 }
+        _ => { return true }
+    }
+}
+fn picture_of(p: settings.Page) -> i64 {
+    match p {
+        settings.Page.Apps => { return icons.Icon.Workspaces }
+        settings.Page.Overview => { return icons.Icon.Gauge }
+        settings.Page.Processor => { return icons.Icon.Chip }
+        settings.Page.Memory => { return icons.Icon.Ram }
+        settings.Page.Graphics => { return icons.Icon.GraphicsCard }
+        settings.Page.Drives => { return icons.Icon.Drive }
+        settings.Page.Network => { return icons.Icon.Network }
+        settings.Page.Sensors => { return icons.Icon.Thermometer }
+        _ => { return icons.Icon.Services }
+    }
+}
+fn places(m: *Model, w: *kit.Window, p: settings.Page, out: []layouts.Place, n: *i64) {
+    var q = layouts.Place { row:p as i64*PARTS,name:title_of(p),icon:picture_of(p),value:"" }
+    if m.shot == null { put(out,n,q); return }
+    let c = &m.shot.pc
+    match p {
+        settings.Page.Processor => { if c.busy >= 0 { q.value = facts.percent(w,c.busy) } }
+        settings.Page.Memory => { if c.memory_known { q.value = facts.percent(w,past.used(&c.memory)*1000/max_i64(1,c.memory.total)) } }
+        settings.Page.Graphics => {
+            for i in 0..c.card_count {
+                q.row = p as i64*PARTS+i
+                if c.card_count > 1 { q.name = &c.cards[i].name }
+                q.value = facts.percent(w,c.cards[i].load.busy)
+                if c.cards[i].load.sleeping { q.value = "asleep" }
+                put(out,n,q)
+            }
+            return
+        }
+        settings.Page.Drives => {
+            for i in 0..c.drive_count { q.row = p as i64*PARTS+i; q.name = facts.drive_name(w,c,i); q.value = facts.rate(w,facts.traffic(c,i)); put(out,n,q) }
+            return
+        }
+        settings.Page.Network => { q.value = facts.rate(w,facts.net_traffic(c)) }
+        settings.Page.Sensors => { q.value = facts.processor_heat(m,w) }
+        _ => {}
+    }
+    put(out,n,q)
+}
+fn put(out: []layouts.Place, n: *i64, q: layouts.Place) { if *n < out.len { out[*n] = q; *n += 1 } }
+
+// ---- The toolbar of a page ----
+
+fn title(m: *Model, w: *kit.Window, room: Box) {
+    var b = room
+    if m.page == settings.Page.Services { services.tools(m,w,&b); return }
+    if m.page == settings.Page.Overview { overview.tools(m,w,&b) }
+    else if m.page != settings.Page.Options { spans(m,w,&b) }
+    var name = title_of(m.page)
+    if m.page == settings.Page.Overview && m.editing { name = "Edit overview" }
+    if m.page == settings.Page.Graphics && m.shot != null && m.shot.pc.card_count > 1 { name = &m.shot.pc.cards[min_i64(m.part,m.shot.pc.card_count-1)].name }
+    if m.page == settings.Page.Drives && m.shot != null && m.shot.pc.drive_count > 0 { name = facts.drive_name(w,&m.shot.pc,min_i64(m.part,m.shot.pc.drive_count-1)) }
+    kit.words(w,Id.Screen,layouts.part_at(w,b,4,b.y,b.w-8,b.h),name,at.NativeRole.Heading,TypeRole.Module)
+}
+fn spans(m: *const Model, w: *kit.Window, b: *Box) {
+    let all = [Choice { key:kit.key(Id.Span,1),name:"1 min",checked:m.span == 0 },Choice { key:kit.key(Id.Span,2),name:"10 min",value:1,checked:m.span == 1 },Choice { key:kit.key(Id.Span,3),name:"1 h",value:2,checked:m.span == 2 }]
+    let wide = kit.options_width(w,ChoiceRole.Joined,all[..])
+    if b.w < wide+60 { return }
+    let c = kit.cut_end(w,b,wide+8)
+    kit.options(w,layouts.part_at(w,c,0,c.y,wide,c.h),ChoiceRole.Joined,"How far back",all[..])
+}
+
+// ---- The page ----
+
+fn show(m: *Model, w: *kit.Window, room: Box) {
+    if m.page == settings.Page.Options { options.show(m,w,room); return }
+    if m.page == settings.Page.Services { services.show(m,w,room); return }
+    if m.shot == null { let q = layouts.Screen { id:Id.Page,busy:true,title:"Reading…" }; layouts.screen(w,room,&q); return }
+    match m.page {
+        settings.Page.Overview => { overview.show(m,w,room) }
+        settings.Page.Processor => { page.show(m,w,room,"Processor",hardware.processor) }
+        settings.Page.Memory => { page.show(m,w,room,"Memory",hardware.memory_page) }
+        settings.Page.Graphics => { page.show(m,w,room,"Graphics",hardware.graphics_page) }
+        settings.Page.Drives => { page.show(m,w,room,"Drive",hardware.drive_page) }
+        settings.Page.Network => { page.show(m,w,room,"Network",hardware.network_page) }
+        _ => { page.show(m,w,room,"Sensors",hardware.sensors_page) }
+    }
+}
+fn small(m: *Model, w: *kit.Window, room: Box) { overview.small(m,w,room) }
+fn close(m: *Model) {}
+fn heard(m: *Model, w: *kit.Window, a: *const kit.Action) { if a.id == Id.Services { services.take(m,w) } }
+fn timer(m: *Model, w: *kit.Window, a: *const kit.Action) {}
+fn act_on(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    if a.id == Id.Span && a.kind == kit.ActionKind.Change { m.span = a.value; return }
+    if overview.act_on(m,w,a) { return }
+    let _ = options.act_on(m,w,a)
+}

@@ -1,0 +1,119 @@
+// What is done to programs: signals, priority, cores. Every one goes through a handle of the very process
+// that is on the screen, so a number that was given again hits nobody else.
+import std.math
+import lopix.system.processes as programs
+import lopix.system.reading as r
+
+const TERM = 15
+const KILL = 9
+const PAUSE = 19
+const GO_ON = 18
+const GONE = 3
+const ALLOWED = 0
+struct Target { pid: i64, start: i64 }
+
+// The handle, or an error below zero. The start is read after the handle was made: a process that it
+// names cannot be exchanged any more.
+fn hold(proc: *const u8, t: Target) -> i64 {
+    if t.pid <= 1 { return -1 }
+    let fd = @syscall(434,t.pid,0)
+    if fd < 0 { return fd }
+    var p: programs.Process
+    if !programs.read(proc,t.pid,false,&p) || p.start != t.start || p.kernel { @syscall(3,fd); return -GONE }
+    return fd
+}
+// Zero, or the number of the error.
+fn signal(proc: *const u8, t: Target, what: i64) -> i64 {
+    let fd = hold(proc,t)
+    if fd < 0 { return -fd }
+    let e = @syscall(424,fd,what,0,0)
+    @syscall(3,fd)
+    return -min_i64(0,e)
+}
+fn alive(proc: *const u8, t: Target) -> bool {
+    var p: programs.Process
+    return programs.read(proc,t.pid,false,&p) && p.start == t.start && p.state != 'Z'
+}
+
+// ---- Priority ----
+
+enum Level { High, Normal, Low, Idle }
+fn nice_of(l: Level) -> i64 {
+    match l {
+        Level.High => { return -5 }
+        Level.Low => { return 10 }
+        Level.Idle => { return 19 }
+        _ => { return 0 }
+    }
+}
+fn level_of(nice: i64) -> Level {
+    if nice < 0 { return Level.High }
+    if nice < 5 { return Level.Normal }
+    if nice < 19 { return Level.Low }
+    return Level.Idle
+}
+// The least nice value that Linux lets this user give. Everybody may go up, few may go down again.
+fn least_nice() -> i64 {
+    if @syscall(107) == 0 { return -20 }
+    var limits: [2]u64
+    if @syscall(302,0,13,0,&limits) != 0 { return 20 }
+    if limits[0] > 40u64 { return -20 }
+    return 20-limits[0] as i64
+}
+fn may_be(now: i64, l: Level) -> bool { return nice_of(l) >= now || nice_of(l) >= least_nice() }
+// Linux keeps this for each thread. New ones take it from the one that makes them.
+fn priority(proc: *const u8, t: Target, l: Level) -> i64 {
+    let fd = hold(proc,t)
+    if fd < 0 { return -fd }
+    defer @syscall(3,fd)
+    var all: [4096]i64
+    var worst = 0
+    for tid in threads_of(proc,t,all[..]) {
+        // setpriority of one thread. The usual scheduler again, or the one that only runs when nobody else does.
+        var zero: i32
+        var kind = 0
+        if l == Level.Idle { kind = 5 }
+        let a = @syscall(144,tid,kind,&zero)
+        var b = 0
+        if l != Level.Idle { b = @syscall(141,0,tid,nice_of(l)) }
+        // A thread may have ended meanwhile.
+        if a < 0 && a != -GONE { worst = -a }
+        if b < 0 && b != -GONE { worst = -b }
+    }
+    return worst
+}
+fn threads_of(proc: *const u8, t: Target, out: []i64) -> []i64 {
+    var p: r.Path
+    r.path_of(&p,proc,"/",null,null)
+    r.put_number(&p,t.pid)
+    r.put(&p,"/task")
+    let n = programs.list(&p.text,out)
+    return out[..max_i64(0,min_i64(n,out.len))]
+}
+
+// ---- Cores ----
+
+const CORES = 1024
+struct Cores { bits: [16]u64 }
+fn core_on(c: *const Cores, i: i64) -> bool { return i >= 0 && i < CORES && (c.bits[i/64] >> (i%64) as u64 & 1u64) != 0u64 }
+fn core_set(c: *Cores, i: i64, on: bool) {
+    if i < 0 || i >= CORES { return }
+    let bit = 1u64 << (i%64) as u64
+    if on { c.bits[i/64] = c.bits[i/64] | bit } else { c.bits[i/64] = c.bits[i/64] & ~bit }
+}
+fn cores_of(t: Target, out: *Cores) -> bool {
+    *out = Cores {}
+    return @syscall(204,t.pid,128,&out.bits) > 0
+}
+fn choose_cores(proc: *const u8, t: Target, c: *const Cores) -> i64 {
+    let fd = hold(proc,t)
+    if fd < 0 { return -fd }
+    defer @syscall(3,fd)
+    var all: [4096]i64
+    var worst = 0
+    for tid in threads_of(proc,t,all[..]) {
+        let e = @syscall(203,tid,128,&c.bits)
+        if e < 0 && e != -GONE { worst = -e }
+    }
+    return worst
+}

@@ -1,0 +1,301 @@
+// The window without a display, on a made-up computer. With a folder, percent and light or dark it
+// also writes pictures there: make -f quick.mk pictures WINDOWS=taskmanager
+import std.math
+import std.mem
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.trial as trial
+import lopix.config.values as values
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.long_rows
+import lopix.system.services as systemd
+import shared.text as txt
+import shared.words as words
+import taskmanager.apps as apps
+import taskmanager.made as made
+import taskmanager.model
+import taskmanager.rows as rows
+import taskmanager.services as services
+import taskmanager.settings as settings
+import taskmanager.units as units
+import taskmanager.window as window
+
+const ESCAPE = 0xff1bu32
+const DELETE = 0xffffu32
+var app: kit.App
+var m: *Model
+var w: *kit.Window
+var out: *const u8
+var style: kit.Style
+var scale: i64
+
+fn open() -> bool {
+    m = window.new_model()
+    if m == null { return false }
+    // Nothing is read here: the snapshot is made up.
+    m.trial = true
+    m.v.here = true
+    var p = window.program()
+    p.style = &style
+    app = kit.App {}
+    w = trial.open(&app,&p,m as *void,p.width*scale/100,p.height*scale/100)
+    if w == null { t.check(false,"window"); return false }
+    m.s.meter.facts.threads = 16; m.s.meter.facts.cores = 8
+    let name = "AMD Ryzen 7 7700X"
+    mem_copy_bytes(&m.s.meter.facts.name,name,str_len(name)+1)
+    made.make()
+    made.before(&m.past)
+    window.arrived(m,w,&made.s)
+    again()
+    return true
+}
+fn close() { trial.close(w); window.forget(m) }
+fn again() { kit.refresh(w); trial.settle(w) }
+fn picture(what: *const u8) {
+    if out == null { return }
+    var path: [512]u8
+    var p = txt.Text { at:&path,room:512 }
+    txt.add(&p,out); txt.add(&p,"/taskmanager-"); txt.add(&p,what); txt.add(&p,".png")
+    again()
+    t.check(trial.picture(w,&path),"picture")
+}
+fn row_of(name: *const u8) -> i64 {
+    for i in 0..m.lines.count { if str_equal(line_name(m,&m.lines.lines[i]),name) { return i } }
+    return -1
+}
+fn choose(name: *const u8) {
+    let i = row_of(name)
+    t.check(i >= 0,name)
+    if i >= 0 { t.check(trial.click(w,Id.List,i+1),"click on a row") }
+}
+fn press(id: i64, row: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:row }; window.act_on(m as *void,w,&a); again() }
+fn asks(want: *const u8) { let q = trial.question(w); if q == null { t.check(false,want); return }; t.same(q[..str_len(q)],want,"question") }
+
+fn list() {
+    t.check(m.lines.apps == 7 && m.lines.programs == 212,"7 apps, 212 programs")
+    t.check(apps.may_not_end(m,chosen(m)) != null,"nothing chosen, nothing to end")
+    choose("Harbour Lights")
+    t.check(chosen(m) != null && apps.may_not_end(m,chosen(m)) == null,"it may be ended")
+    picture("apps")
+    trial.right_click(w,Id.List,row_of("Harbour Lights")+1)
+    picture("apps-menu")
+    trial.key(w,ESCAPE,0)
+    choose("Harbour Lights")
+    trial.key(w,0xff0d,COMMAND_ALT)
+    t.check(m.set.details,"Alt+Enter shows Details")
+    trial.resize(w,1260*scale/100,760*scale/100)
+    picture("apps-details")
+    trial.key(w,0xff0d,COMMAND_ALT)
+    trial.resize(w,1060*scale/100,760*scale/100)
+    let n = m.lines.count
+    for name in ["Larp","fish","make","Lopix Web"] {
+        choose(name)
+        let a = kit.Action { kind:kit.ActionKind.Toggle,id:Id.List,row:row_of(name)+1,value:1 }
+        window.act_on(m as *void,w,&a)
+        again()
+        t.check(chosen(m) != null && str_equal(line_name(m,chosen(m)),name),"the same line stays chosen")
+    }
+    t.check(m.lines.count > n+7,"opened")
+    picture("apps-open")
+    for name in ["Larp","Lopix Web"] { let a = kit.Action { kind:kit.ActionKind.Toggle,id:Id.List,row:row_of(name)+1 }; window.act_on(m as *void,w,&a) }
+    again()
+    // What the list costs when it comes again each second.
+    let a = kit.Action { kind:kit.ActionKind.Context,id:Id.List,value:4 }
+    window.act_on(m as *void,w,&a)
+    again()
+    picture("apps-columns")
+    trial.key(w,ESCAPE,0)
+    let count = m.set.column_count
+    press(Id.ShowColumn,rows.Column.Threads as i64+1)
+    t.check(m.set.column_count == count+1 && m.columns[count] == rows.Column.Threads,"another column")
+    press(Id.Usual,1)
+    t.check(m.set.column_count == count,"usual columns")
+}
+fn silent() {
+    for &a in made.apps[..made.s.app_count] { if str_equal(&a.name,"Lopix Web") { a.quiet = true } }
+    choose("Lopix Web")
+    picture("apps-stuck")
+    for &a in made.apps[..made.s.app_count] { a.quiet = false }
+}
+fn ending() {
+    choose("Lopix desktop")
+    trial.key(w,DELETE,0)
+    asks("End the Lopix desktop?")
+    picture("end-system")
+    trial.answer(w,0)
+    choose("System services")
+    t.check(apps.may_not_end(m,chosen(m)) != null,"all services at once cannot be ended")
+    choose("Kernel")
+    t.check(apps.may_not_end(m,chosen(m)) != null,"the kernel cannot be ended")
+}
+fn others() {
+    press(Id.Mode,2)
+    let a = kit.Action { kind:kit.ActionKind.Change,id:Id.Mode,row:2,value:1 }
+    window.act_on(m as *void,w,&a)
+    again()
+    t.check(m.set.all && m.lines.count >= 212 && m.lines.programs == 212,"all programs")
+    choose("ficshc")
+    picture("programs")
+    let b = kit.Action { kind:kit.ActionKind.Change,id:Id.Mode,row:1 }
+    window.act_on(m as *void,w,&b)
+    kit.focus(w,Id.Search); again()
+    trial.type_text(w,"ficsh"[..])
+    t.check(m.lines.count == 3,"only what was looked for, below its app")
+    picture("search")
+    trial.key(w,ESCAPE,0)
+    trial.key(w,ESCAPE,0)
+    t.check(m.lines.count > 10,"Escape shows everything again")
+    trial.resize(w,600*scale/100,440*scale/100)
+    picture("narrow")
+    trial.resize(w,1060*scale/100,760*scale/100)
+}
+fn go(p: settings.Page) { press(Id.Side,p as i64*PARTS) }
+fn hardware() {
+    let all = [settings.Page.Processor,settings.Page.Memory,settings.Page.Graphics,settings.Page.Drives,settings.Page.Network,settings.Page.Sensors,settings.Page.Overview,settings.Page.Options]
+    let names = ["processor","memory","graphics","drive","network","sensors","overview","options"]
+    for i, p in all {
+        go(p)
+        t.check(m.page == p,names[i])
+        picture(names[i])
+    }
+    trial.resize(w,600*scale/100,440*scale/100)
+    go(settings.Page.Memory); picture("memory-narrow")
+    go(settings.Page.Overview); picture("overview-narrow")
+    trial.resize(w,1060*scale/100,760*scale/100)
+}
+fn editing() {
+    go(settings.Page.Overview)
+    trial.resize(w,1260*scale/100,760*scale/100)
+    press(Id.Edit,1)
+    let n = m.set.card_count
+    trial.key(w,0xff53,0)
+    t.check(m.card == 0,"an arrow chooses a card")
+    trial.key(w,0xff51,COMMAND_SHIFT)
+    t.check(m.set.cards[0].wide == 3,"Shift makes it narrower")
+    trial.key(w,0xff53,COMMAND_CTRL)
+    t.check(m.set.cards[1].kind == settings.Card.Processor && m.card == 1,"Ctrl moves it")
+    press(Id.EditUndo,1); press(Id.EditUndo,1)
+    t.check(m.set.cards[0].kind == settings.Card.Processor && m.set.cards[0].wide == 4,"undone")
+    trial.key(w,0xff53,0)
+    trial.key(w,0xff0d,0)
+    picture("overview-edit")
+    trial.key(w,ESCAPE,0)
+    press(Id.Add,2)
+    t.check(m.set.card_count == n+1 && m.set.cards[n].kind == settings.Card.Cores,"added")
+    picture("overview-added")
+    press(Id.EditCancel,1)
+    t.check(m.set.card_count == n && !m.editing,"cancelled")
+    trial.resize(w,1060*scale/100,760*scale/100)
+}
+const NOW = 1766479320000000000
+fn service(name: *const u8, title: *const u8, state: systemd.State, boot: systemd.Boot, cpu: i64, memory: i64) -> *units.Service {
+    let q = &m.v.all[m.v.total]
+    *q = units.Service { cpu:cpu,unit:systemd.Unit { state:state,boot:boot,copies:1,memory:memory } }
+    mem_copy_bytes(&q.unit.name,name,str_len(name)+1)
+    mem_copy_bytes(&q.unit.title,title,str_len(title)+1)
+    m.v.total += 1
+    return q
+}
+fn choose_service(name: *const u8) {
+    let i = services.row_of(&m.v,name)
+    t.check(i >= 0,name)
+    if i >= 0 { t.check(trial.click(w,Id.Services,i+1),"click on a service") }
+}
+fn log_of(s: *const u8) {
+    m.v.log_length = str_len(s)
+    mem_copy_bytes(m.v.log,s,m.v.log_length)
+    services.cut(&m.v)
+}
+fn served() {
+    let c = words.split(NOW)
+    let night = NOW/1000-((c.hour as i64)*3600+(c.min as i64)*60+c.sec as i64)*1000000
+    let run = systemd.State.Running
+    let on = systemd.Boot.On
+    let mb = 1048576
+    m.v.now = NOW
+    m.v.health = units.Health.Fine
+    let _ = service("bluetooth.service","Bluetooth service",run,on,0,8*mb)
+    let _ = service("cups.service","CUPS Scheduler",run,on,0,14*mb)
+    let _ = service("NetworkManager.service","Network Manager",run,on,16000,26*mb)
+    let bad = service("backup.service","Nightly backup",systemd.State.Failed,systemd.Boot.Always,-1,-1)
+    bad.unit.ended = night+3*3600000000
+    mem_copy_bytes(&bad.unit.result,"exit-code",10)
+    let _ = service("pipewire.service","PipeWire",run,on,64000,41*mb)
+    let _ = service("sshd.service","OpenSSH Daemon",systemd.State.Off,systemd.Boot.Off,-1,-1)
+    let trim = service("fstrim.timer","Discard unused blocks",systemd.State.Waiting,on,-1,-1)
+    trim.unit.next = night+4*86400000000
+    services.relist(&m.v,"")
+    go(settings.Page.Services)
+    t.check(m.page == settings.Page.Services && m.v.count == 7 && m.v.failed == 1 && m.v.running == 4,"services")
+    choose_service("backup.service")
+    picture("services")
+    trial.right_click(w,Id.Services,services.row_of(&m.v,"backup.service")+1)
+    picture("services-menu")
+    trial.key(w,ESCAPE,0)
+    press(Id.ServiceAgain,1)
+    t.check(m.v.asked == systemd.Do.Again && str_equal(&m.v.asked_name,"backup.service"),"one that failed starts again without a question")
+    choose_service("sshd.service")
+    press(Id.ServiceAgain,1)
+    t.check(m.v.asked == systemd.Do.Start && str_equal(&m.v.asked_name,"sshd.service"),"one that is off starts")
+    press(Id.ServiceBoot,1)
+    t.check(m.v.asked == systemd.Do.On,"with the computer")
+    choose_service("bluetooth.service")
+    press(Id.ServiceStop,1)
+    asks("Stop “Bluetooth”?")
+    trial.answer(w,0)
+    t.check(m.v.asked == systemd.Do.On,"cancelled")
+    press(Id.ServiceStop,1)
+    trial.answer(w,1)
+    t.check(m.v.asked == systemd.Do.Stop && str_equal(&m.v.asked_name,"bluetooth.service"),"stopped")
+    // New numbers: the chosen one stays chosen.
+    m.v.all[0].unit.state = systemd.State.Off
+    services.again(&m.v)
+    let q = services.chosen_service(&m.v)
+    t.check(q != null && str_equal(&q.unit.name,"bluetooth.service") && m.v.running == 3,"the same service stays chosen")
+    m.v.all[0].unit.state = run
+    let sort = kit.Action { kind:kit.ActionKind.Sort,id:Id.Services,row:4 }
+    window.act_on(m as *void,w,&sort)
+    t.check(services.row_of(&m.v,"pipewire.service") == 0,"most memory first")
+    kit.focus(w,Id.ServiceFind); again()
+    trial.type_text(w,"net"[..])
+    t.check(m.v.count == 1,"found by its plain name")
+    trial.key(w,ESCAPE,0)
+    trial.key(w,ESCAPE,0)
+    t.check(m.v.count == 7,"Escape shows all")
+    let usual = kit.Action { kind:kit.ActionKind.Sort,id:Id.Services,row:1 }
+    window.act_on(m as *void,w,&usual)
+    let first = &m.v.all[0]
+    first.unit.copies = 550; first.unit.state = systemd.State.Failed; first.unit.ended = night-86400000000
+    services.again(&m.v)
+    choose_service("bluetooth.service")
+    t.check(services.may_not(&m.v,services.chosen_service(&m.v)) != null,"not all copies at once")
+    picture("services-many")
+    // The log of the newest failure.
+    press(Id.ServiceLog,1)
+    t.check(m.v.reading && str_equal(&m.v.log_title,"Nightly backup"),"its log")
+    log_of("1766455200.100000 pc backup[812]: Starts\n1766455201.200000 pc backup[812]: The drive “Backup” is not there\n    at line 12\n1766455201.300000 pc systemd[1]: backup.service: Failed with result 'exit-code'.\n")
+    t.check(m.v.line_count == 4,"lines of the log")
+    picture("services-log")
+    trial.key(w,ESCAPE,0)
+    t.check(!m.v.reading,"Escape goes back")
+    trial.resize(w,600*scale/100,440*scale/100)
+    picture("services-narrow")
+    trial.resize(w,1060*scale/100,760*scale/100)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    var light = false
+    scale = 100
+    if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    if !open() { return 1 }
+    list()
+    silent()
+    ending()
+    others()
+    hardware()
+    editing()
+    served()
+    close()
+    return t.result()
+}

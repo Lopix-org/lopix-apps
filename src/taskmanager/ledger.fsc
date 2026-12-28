@@ -1,0 +1,398 @@
+// What every program does in a second. Counters come in, rates go out. Nothing in here
+// knows an app, a window or a thread. 
+//
+// The hard part is a program that ended. The kernel adds its whole time and traffic to
+// its parent at that moment. Most of that was shown for the program itself already, so
+// it is taken away again, and what stays is work that nobody saw: the last moment of
+// it, and all of the programs that came and went between two readings.
+import std.math
+import std.mem
+import lopix.system.graphics as graphics
+import lopix.system.processes as programs
+import lopix.system.reading as r
+
+const UNKNOWN = -1
+// So much of one processor for a second is all of it.
+const WHOLE = 1000000
+const SECOND = 1000000000
+const FIRST = 1024
+const LIMIT = 65536
+const DOORS = 4096
+const DOORS_EACH = 32
+// Graphics files are looked for in all programs so often. That is dear.
+const SEARCH_NS = 10000000000
+// A young program may open the card any moment.
+const YOUNG_NS = 5000000000
+
+// Kernel: all of its parts each time. Else the quiet ones take turns, as there are
+// more of them than of anything else.
+struct Want { memory: bool, traffic: bool, graphics: bool, kernel: bool, swap: bool }
+const TURNS = 4
+struct Program {
+    p: programs.Process,
+    // When its counters were read. For a quiet part of the kernel that is not each time.
+    at: i64,
+    // The place of its parent in the same list, or -1.
+    up: i64,
+    // Millionths of one processor. Late is the work of programs below it that ended.
+    cpu: i64, late: i64,
+    // Bytes in a second, or UNKNOWN for programs that we may not ask.
+    taken: i64, written: i64,
+    // Millionths of the card, video apart, and bytes on it.
+    draw: i64, video: i64, card_memory: i64,
+    // Bytes moved out of memory, only when wanted.
+    swapped: i64,
+    // The counters, to compare next time.
+    io: programs.Traffic, has_io: bool,
+    // What does not change is kept by whoever wants it. Moves along with the program.
+    note: *void,
+    // Its files that stay open. They move along, too.
+    files: programs.Files,
+    // When it was seen for the first time. Zero: longer ago than anybody watches.
+    since: i64,
+    // Not there before this reading. Closed: we may not see its files.
+    born: bool, closed: bool,
+    // Only while a reading is made.
+    seen: bool, shown_ticks: i64, shown_io: programs.Traffic, odd_io: bool,
+}
+struct Door { pid: i64, start: i64, fd: i64 }
+struct Bank { list: *Program, count: i64, room: i64, at: i64 }
+struct Ledger {
+    proc: [256]u8,
+    now: Bank, old: Bank, pids: *i64, pids_room: i64,
+    want: Want, rounds: i64,
+    doors: *Door, door_count: i64, searched: i64,
+    clients: *graphics.Client, client_count: i64, clients_old: *graphics.Client, client_old_count: i64, clients_at: i64,
+    page: r.Page,
+    // Cards that somebody else asks, see told(). Their files are not counted as well.
+    others: [graphics.MOST][16]u8, other_count: i64,
+    // How many files are open and may be. Zero: each one is opened each time.
+    open: i64, may_open: i64,
+    // Called for a note whose program has ended.
+    drop: fn(*void),
+}
+
+fn open(l: *Ledger, proc: *const u8, drop: fn(*void)) -> bool {
+    *l = Ledger { drop:drop }
+    if str_len(proc) > 200 { return false }
+    mem_copy_bytes(&l.proc,proc,str_len(proc)+1)
+    l.doors = heap_alloc_zeroed(DOORS*sizeof(Door)) as *Door
+    l.clients = heap_alloc_zeroed(DOORS*sizeof(graphics.Client)) as *graphics.Client
+    l.clients_old = heap_alloc_zeroed(DOORS*sizeof(graphics.Client)) as *graphics.Client
+    if l.doors == null || l.clients == null || l.clients_old == null || !grow(l,FIRST) { close(l); return false }
+    return true
+}
+fn close(l: *Ledger) {
+    for i in 0..l.now.count { forget(l,&l.now.list[i]) }
+    heap_free(l.now.list as *u8)
+    heap_free(l.old.list as *u8)
+    heap_free(l.pids as *u8)
+    heap_free(l.doors as *u8)
+    heap_free(l.clients as *u8)
+    heap_free(l.clients_old as *u8)
+    l.now = Bank {}
+    l.old = Bank {}
+    l.pids = null
+    l.doors = null
+    l.clients = null
+    l.clients_old = null
+}
+fn forget(l: *Ledger, q: *Program) {
+    l.open -= programs.let_go(&q.files)
+    if q.note != null && l.drop != null { l.drop(q.note) }
+    q.note = null
+}
+fn grow(l: *Ledger, room: i64) -> bool {
+    if room < 1 || room > LIMIT { return false }
+    if l.pids_room < room {
+        let more = heap_realloc(l.pids as *u8,room*8)
+        if more == null { return false }
+        l.pids = more as *i64
+        l.pids_room = room
+    }
+    return bank(&l.now,room) && bank(&l.old,room)
+}
+fn bank(b: *Bank, room: i64) -> bool {
+    if b.room >= room || room > LIMIT { return b.room >= room }
+    let more = heap_realloc(b.list as *u8,room*sizeof(Program))
+    if more == null { return false }
+    b.list = more as *Program
+    b.room = room
+    return true
+}
+// The next reading is the first one again: for a window that was hidden. An average
+// over the time nobody looked would be a lie about now.
+fn rest(l: *Ledger) { l.rounds = 0 }
+
+// One reading. Now is on any clock that does not jump. False when nothing could be read.
+fn step(l: *Ledger, now: i64, want: Want) -> bool {
+    var n = programs.list(&l.proc,l.pids[..l.pids_room])
+    if n > l.pids_room {
+        // Room for some more, so that this happens seldom.
+        if grow(l,min_i64(LIMIT,n+n/4)) { n = programs.list(&l.proc,l.pids[..l.pids_room]) }
+        n = min_i64(n,l.pids_room)
+    }
+    if n <= 0 { return false }
+    let keep = l.old
+    l.old = l.now
+    l.now = keep
+    let had = l.want
+    l.want = want
+    let new = &l.now
+    new.count = 0
+    new.at = now
+    var j = 0
+    for i in 0..n {
+        let q = &new.list[new.count]
+        *q = Program { up:-1,cpu:UNKNOWN,taken:UNKNOWN,written:UNKNOWN,draw:UNKNOWN,video:UNKNOWN,card_memory:UNKNOWN,swapped:UNKNOWN }
+        while j < l.old.count && l.old.list[j].p.pid < l.pids[i] { j += 1 }
+        if j < l.old.count && l.old.list[j].p.pid == l.pids[i] { q.files = l.old.list[j].files; l.old.list[j].files = programs.Files {} }
+        if j < l.old.count && l.old.list[j].p.pid == l.pids[i] && l.old.list[j].p.kernel && !want.kernel && l.rounds > 0 &&
+            l.old.list[j].cpu <= 0 && l.pids[i]%TURNS != l.rounds%TURNS {
+            q.p = l.old.list[j].p
+            q.at = l.old.list[j].at
+            new.count += 1
+            continue
+        }
+        q.at = now
+        if !look(l,l.pids[i],want,q) { l.open -= programs.let_go(&q.files); continue }
+        if want.swap && !q.p.kernel { q.swapped = programs.swapped(&l.page,&l.proc,l.pids[i]) }
+        new.count += 1
+    }
+    let first = l.rounds == 0
+    match_old(l)
+    if first || now <= l.old.at { for &q in new.list[..new.count] { q.late = 0 } }
+    else { rates(l,now-l.old.at,had.traffic && want.traffic) }
+    if want.graphics { cards(l,now) } else { l.client_count = 0; l.clients_at = 0; l.door_count = 0; l.searched = 0 }
+    l.rounds += 1
+    return true
+}
+// A kept file of a program that ended says so, and its number may have a new one.
+fn look(l: *Ledger, pid: i64, want: Want, q: *Program) -> bool {
+    let kept = q.files.stat > 0
+    if !kept && l.open+3 > l.may_open {
+        if !programs.read(&l.proc,pid,want.memory,&q.p) { return false }
+        if want.traffic && !q.p.kernel { q.has_io = programs.traffic(&l.proc,pid,&q.io) }
+        return true
+    }
+    let before = held(&q.files)
+    var ok = programs.read_kept(&l.proc,pid,want.memory,&q.files,&q.p)
+    if !ok && kept {
+        l.open -= programs.let_go(&q.files)
+        ok = programs.read_kept(&l.proc,pid,want.memory,&q.files,&q.p)
+        l.open += held(&q.files)
+    } else { l.open += held(&q.files)-before }
+    if ok && want.traffic && !q.p.kernel {
+        let more = held(&q.files)
+        q.has_io = programs.traffic_kept(&l.proc,pid,&q.files,&q.io)
+        l.open += held(&q.files)-more
+    }
+    return ok
+}
+fn held(f: *const programs.Files) -> i64 { return (f.stat > 0) as i64+(f.memory > 0) as i64+(f.traffic > 0) as i64 }
+// Both lists go up by number. Notes move to the new one. Those that ended lose theirs.
+fn match_old(l: *Ledger) {
+    let new = &l.now
+    let old = &l.old
+    var j = 0
+    for i in 0..new.count {
+        let q = &new.list[i]
+        q.up = place(new,q.p.parent)
+        // A parent of its own is damage.
+        if q.up == i { q.up = -1 }
+        while j < old.count && old.list[j].p.pid < q.p.pid { j += 1 }
+        q.born = true
+        if l.rounds > 0 { q.since = new.at }
+        if j < old.count && old.list[j].p.pid == q.p.pid && old.list[j].p.start == q.p.start {
+            q.born = false
+            q.since = old.list[j].since
+            old.list[j].seen = true
+            q.closed = old.list[j].closed
+            q.note = old.list[j].note
+            old.list[j].note = null
+        }
+    }
+    for &o in old.list[..old.count] { if !o.seen { forget(l,o) } }
+}
+// Where this number is, or -1.
+fn place(b: *const Bank, pid: i64) -> i64 {
+    var lo = 0
+    var hi = b.count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if b.list[mid].p.pid < pid { lo = mid+1 } else { hi = mid }
+    }
+    if lo < b.count && b.list[lo].p.pid == pid { return lo }
+    return UNKNOWN
+}
+fn place_same(b: *const Bank, q: *const Program) -> i64 {
+    let i = place(b,q.p.pid)
+    if i >= 0 && b.list[i].p.start == q.p.start { return i }
+    return UNKNOWN
+}
+
+fn rates(l: *Ledger, ns: i64, traffic: bool) {
+    let new = &l.now
+    let old = &l.old
+    // What was shown for a program that ended is taken from the one that got its
+    // counters: the nearest one above it that is still there.
+    for &o in old.list[..old.count] {
+        if o.seen { continue }
+        var up = o.up
+        // A loop cannot be, but these are numbers from outside.
+        for hops in 0..old.count { if up < 0 || old.list[up].seen { break }; up = old.list[up].up }
+        if up < 0 { continue }
+        let i = place_same(new,&old.list[up])
+        if i < 0 { continue }
+        let q = &new.list[i]
+        q.shown_ticks += o.p.ticks+o.p.ended
+        // Its traffic was not known, so the jump of its parent has no meaning.
+        if o.has_io { q.shown_io.taken += o.io.taken; q.shown_io.written += o.io.written } else { q.odd_io = true }
+    }
+    // Children have higher numbers than their parents most of the time, so a surplus
+    // mostly climbs in one go. What is left at the end is given up.
+    for k in 0..new.count rev {
+        let q = &new.list[k]
+        let j = place_same(old,q)
+        var ticks = q.p.ticks
+        var ended = q.p.ended
+        var passed = ns
+        if j >= 0 { ticks -= old.list[j].p.ticks; ended -= old.list[j].p.ended; passed = q.at-old.list[j].at }
+        q.cpu = share(ticks,passed)
+        let late = ended-q.shown_ticks
+        q.late = share(late,ns)
+        // It had not waited for the child. Then one above it did.
+        if late < 0 && q.up >= 0 { new.list[q.up].shown_ticks -= late }
+    }
+    if !traffic { return }
+    for k in 0..new.count rev {
+        let q = &new.list[k]
+        let j = place_same(old,q)
+        if !q.has_io || q.odd_io { continue }
+        var was = programs.Traffic {}
+        if j >= 0 { if !old.list[j].has_io { continue }; was = old.list[j].io }
+        let taken = q.io.taken-was.taken-q.shown_io.taken
+        let written = q.io.written-was.written-q.shown_io.written
+        if q.up >= 0 {
+            if taken < 0 { new.list[q.up].shown_io.taken -= taken }
+            if written < 0 { new.list[q.up].shown_io.written -= written }
+        }
+        q.taken = r.rate(0,max_i64(0,taken),ns)
+        q.written = r.rate(0,max_i64(0,written),ns)
+    }
+}
+// Ticks over the time that passed, in millionths of one processor.
+fn share(ticks: i64, ns: i64) -> i64 {
+    if ticks <= 0 || ns < 1000 { return 0 }
+    // A tick is 10 ms, and a microsecond in a second is a millionth.
+    return min_i64(ticks,100000000)*(SECOND/programs.TICKS)*1000/(ns/1000)
+}
+
+// ---- Graphics ----
+
+fn cards(l: *Ledger, now: i64) {
+    let new = &l.now
+    let whole = l.searched == 0 || now-l.searched >= SEARCH_NS
+    if whole { l.searched = now }
+    // Doors of programs that ended go. When all are looked for, all go.
+    var kept = 0
+    for i in 0..l.door_count {
+        let d = l.doors[i]
+        let k = place(new,d.pid)
+        if whole || k < 0 || new.list[k].p.start != d.start || young(l,k) { continue }
+        l.doors[kept] = d
+        kept += 1
+    }
+    l.door_count = kept
+    var fds: [DOORS_EACH]i64
+    for i in 0..new.count {
+        let q = &new.list[i]
+        if q.p.kernel || !(whole || q.born || young(l,i)) { continue }
+        let n = graphics.doors(&l.proc,q.p.pid,fds[..])
+        q.closed = n < 0
+        for f in fds[..max_i64(0,n)] {
+            if l.door_count == DOORS { break }
+            l.doors[l.door_count] = Door { pid:q.p.pid,start:q.p.start,fd:f }
+            l.door_count += 1
+        }
+    }
+    let keep = l.clients_old
+    l.clients_old = l.clients
+    l.client_old_count = l.client_count
+    l.clients = keep
+    l.client_count = 0
+    let ns = now-l.clients_at
+    let again = l.clients_at != 0 && ns > 0
+    l.clients_at = now
+    var open = 0
+    for i in 0..l.door_count {
+        let d = l.doors[i]
+        let c = &l.clients[l.client_count]
+        if !graphics.client(&l.page,&l.proc,d.pid,d.fd,c) { continue }
+        // The same connection behind another number. Not read again before the next search.
+        if same_client(l.clients,l.client_count,c,0) >= 0 { continue }
+        l.doors[open] = d
+        open += 1
+        l.client_count += 1
+        let k = place(new,d.pid)
+        if k < 0 { continue }
+        if elsewhere(l,&c.slot) { continue }
+        let q = &new.list[k]
+        q.card_memory = max_i64(0,q.card_memory)+c.memory
+        if !again { continue }
+        let o = same_client(l.clients_old,l.client_old_count,c,l.client_count-1)
+        // Without an old one all of it happened just now, if the program is young.
+        if o < 0 && !young(l,k) { q.draw = max_i64(0,q.draw); q.video = max_i64(0,q.video); continue }
+        var before: *const graphics.Client
+        if o >= 0 { before = &l.clients_old[o] }
+        var draw = 0
+        for e in 0..graphics.ENGINES {
+            let v = engine(before,c,e,ns)
+            if e == graphics.Engine.Video { q.video = max_i64(0,q.video)+v } else { draw += v }
+        }
+        q.draw = max_i64(0,q.draw)+draw
+    }
+    l.door_count = open
+}
+fn elsewhere(l: *const Ledger, slot: *const u8) -> bool {
+    for i in 0..l.other_count { if str_equal(&l.others[i],slot) { return true } }
+    return false
+}
+fn others(l: *Ledger, slot: *const u8) {
+    if l.other_count == graphics.MOST || elsewhere(l,slot) || str_len(slot) > 15 { return }
+    mem_copy_bytes(&l.others[l.other_count],slot,str_len(slot)+1)
+    l.other_count += 1
+}
+// What such a card says of a program, after a reading. UNKNOWN for what it does not say.
+fn told(l: *Ledger, pid: i64, draw: i64, video: i64, memory: i64) {
+    let k = place(&l.now,pid)
+    if k < 0 { return }
+    let q = &l.now.list[k]
+    q.draw = plus(q.draw,draw)
+    q.video = plus(q.video,video)
+    q.card_memory = plus(q.card_memory,memory)
+}
+fn plus(a: i64, b: i64) -> i64 { if a < 0 { return b }; if b < 0 { return a }; return a+b }
+fn young(l: *const Ledger, i: i64) -> bool { let t = l.now.list[i].since; return t != 0 && l.now.at-t < YOUNG_NS }
+// Both lists have nearly the same order, so the place is a good guess.
+fn same_client(all: *const graphics.Client, count: i64, c: *const graphics.Client, guess: i64) -> i64 {
+    for j in 0..count {
+        let i = (guess+j)%count
+        if all[i].id == c.id && str_equal(&all[i].slot,&c.slot) { return i }
+    }
+    return UNKNOWN
+}
+// Millionths of an engine.
+fn engine(o: *const graphics.Client, c: *const graphics.Client, e: i64, ns: i64) -> i64 {
+    var was = 0
+    var total = 0
+    if o != null { was = o.busy[e]; total = o.total[e] }
+    let busy = c.busy[e]-was
+    if busy <= 0 { return 0 }
+    var of = ns
+    if c.total[e] > 0 { of = c.total[e]-total }
+    if of <= 0 { return 0 }
+    // No engine is busy for longer than the time that passed.
+    if busy >= of { return WHOLE }
+    return (busy as f64*WHOLE as f64/of as f64) as i64
+}

@@ -1,0 +1,425 @@
+// The lines of the list: groups, apps, and what is inside of an opened one. A line counts itself and
+// everything below it, so the lines below one add up to it. No window.
+import std.math
+import std.mem
+import taskmanager.ledger as ledger
+import taskmanager.owner as owner
+import taskmanager.sampler as sampler
+
+const UNKNOWN = -1
+const OPENED = 512
+const DEEPEST = 256
+enum Column { Name, Processor, Memory, Swapped, Graphics, CardMemory, Video, Drive, Threads, Number, User, Priority, App }
+const COLUMNS = 13
+// Itself is the program whose children are shown, without them. Ended is what programs did that are gone
+// already. Rest is work that no program explains, such as interrupts.
+enum Kind { Heading, App, Program, Itself, Ended, Rest }
+struct Values { cpu: i64, memory: i64, swapped: i64, draw: i64, card: i64, video: i64, drive: i64, threads: i64, count: i64 }
+struct Line {
+    kind: Kind, group: owner.Group,
+    // Places in the snapshot, or -1.
+    app: i64, row: i64,
+    level: i64, opens: bool, open: bool,
+    // The same as long as it is the same thing.
+    key: u64, v: Values,
+}
+struct Ask { all: bool, sort: Column, down: bool, hold: bool, query: []const u8 }
+struct Node { up: i64, first: i64, next: i64, count: i64, total: Values, hit: bool }
+struct Item { at: i64, value: i64, name: *const u8, rank: i64, key: u64 }
+struct Rows {
+    lines: *Line, count: i64, room: i64, old: *Line, old_count: i64, old_room: i64,
+    nodes: *Node, items: *Item, node_room: i64,
+    table: *Place, table_size: i64,
+    opened: [OPENED]u64, open_count: i64,
+    // Where each old line is now, or -1.
+    moved: *i64, moved_room: i64,
+    apps: i64, programs: i64, failed: bool,
+}
+struct Place { key: u64, at: i64 }
+
+fn close(r: *Rows) {
+    heap_free(r.lines as *u8); heap_free(r.old as *u8); heap_free(r.nodes as *u8); heap_free(r.items as *u8)
+    heap_free(r.table as *u8); heap_free(r.moved as *u8)
+    *r = Rows {}
+}
+
+// ---- What is open ----
+
+fn is_open(r: *const Rows, key: u64) -> bool {
+    for k in r.opened[..r.open_count] { if k == key { return true } }
+    return false
+}
+fn set_open(r: *Rows, key: u64, on: bool) {
+    for i in 0..r.open_count {
+        if r.opened[i] != key { continue }
+        if !on { r.open_count -= 1; r.opened[i] = r.opened[r.open_count] }
+        return
+    }
+    if on && r.open_count < OPENED { r.opened[r.open_count] = key; r.open_count += 1 }
+}
+
+// ---- Numbers ----
+
+fn plus(a: i64, b: i64) -> i64 { if b < 0 { return a }; if a < 0 { return b }; return a+b }
+fn add(a: *Values, b: *const Values) {
+    a.cpu = plus(a.cpu,b.cpu); a.memory = plus(a.memory,b.memory); a.swapped = plus(a.swapped,b.swapped)
+    a.draw = plus(a.draw,b.draw); a.card = plus(a.card,b.card); a.video = plus(a.video,b.video); a.drive = plus(a.drive,b.drive)
+    a.threads += b.threads; a.count += b.count
+}
+fn nothing() -> Values {
+    let u = UNKNOWN
+    return Values { cpu:u,memory:u,swapped:u,draw:u,card:u,video:u,drive:u }
+}
+fn of_row(q: *const sampler.Row) -> Values {
+    return Values { cpu:q.cpu,memory:q.memory,swapped:q.swapped,draw:q.draw,card:q.card_memory,video:q.video,drive:plus(q.taken,q.written),threads:q.threads,count:1 }
+}
+fn key_of(pid: i64, start: i64, salt: u64) -> u64 { return ((pid as u64 << 40 ^ start as u64)*0x9e3779b97f4a7c15u64 ^ salt)*0xbf58476d1ce4e5b9u64 }
+fn value(l: *const Line, s: *const sampler.Snapshot, c: Column) -> i64 {
+    match c {
+        Column.Processor => { return l.v.cpu }
+        Column.Memory => { return l.v.memory }
+        Column.Swapped => { return l.v.swapped }
+        Column.Graphics => { return l.v.draw }
+        Column.CardMemory => { return l.v.card }
+        Column.Video => { return l.v.video }
+        Column.Drive => { return l.v.drive }
+        Column.Threads => { return l.v.threads }
+        Column.Number => { if l.row >= 0 { return s.rows[l.row].pid }; return UNKNOWN }
+        Column.User => { if l.row >= 0 { return s.rows[l.row].user }; return UNKNOWN }
+        Column.Priority => { if l.row >= 0 { return s.rows[l.row].nice }; return UNKNOWN }
+        _ => { return 0 }
+    }
+}
+fn name_of(l: *const Line, s: *const sampler.Snapshot) -> *const u8 {
+    match l.kind {
+        Kind.Heading => {
+            if l.group == owner.Group.Apps { return "Apps" }
+            if l.group == owner.Group.Background { return "In the background" }
+            return "System"
+        }
+        Kind.App => { return &s.apps[l.app].name }
+        Kind.Ended => { return "Programs that ended meanwhile" }
+        Kind.Rest => { return "Not from a program" }
+        _ => {}
+    }
+    let q = &s.rows[l.row]
+    if q.title[0] != 0 { return &q.title }
+    return &q.comm
+}
+
+// ---- Search ----
+
+fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
+fn within(text: *const u8, what: []const u8) -> bool {
+    if what.len == 0 { return true }
+    var i = 0
+    while text[i] != 0 {
+        var j = 0
+        while j < what.len && text[i+j] != 0 && low(text[i+j]) == low(what[j]) { j += 1 }
+        if j == what.len { return true }
+        i += 1
+    }
+    return false
+}
+fn hits(q: *const sampler.Row, what: []const u8) -> bool {
+    if within(&q.title,what) || within(&q.comm,what) || within(&q.words,what) || within(&q.file,what) { return true }
+    // A number is the whole number of a program.
+    var n = 0
+    for b in what { if b < '0' || b > '9' || n > 100000000 { return false }; n = n*10+(b-'0') as i64 }
+    return n == q.pid
+}
+
+// ---- Building ----
+
+fn room(r: *Rows, s: *const sampler.Snapshot) -> bool {
+    let rows = s.row_count
+    if rows > r.node_room {
+        let n = rows+rows/4+64
+        if n < 64 || n > ledger.LIMIT*2 { return false }
+        let a = heap_realloc(r.nodes as *u8,n*sizeof(Node)) as *Node
+        if a == null { return false }
+        r.nodes = a
+        let b = heap_realloc(r.items as *u8,(n+owner.MOST)*sizeof(Item)) as *Item
+        if b == null { return false }
+        r.items = b
+        r.node_room = n
+    }
+    // Every program once, once as itself, and one for those that ended; every app; the headings.
+    let n = rows*3+s.app_count+8
+    if n > r.room {
+        if n < 1 || n > ledger.LIMIT*4 { return false }
+        let a = heap_realloc(r.lines as *u8,n*sizeof(Line)) as *Line
+        if a == null { return false }
+        r.lines = a
+        r.room = n
+    }
+    return true
+}
+// The lines of before become the old ones, with a table of their places.
+fn turn(r: *Rows) -> bool {
+    let lines = r.old
+    let size = r.old_room
+    r.old = r.lines; r.old_count = r.count; r.old_room = r.room
+    r.lines = lines; r.room = size
+    r.count = 0
+    var n = 64
+    while n < r.old_count*2 { n *= 2 }
+    if n > r.table_size {
+        if n < 1 || n > ledger.LIMIT*16 { return false }
+        let t = heap_realloc(r.table as *u8,n*sizeof(Place)) as *Place
+        if t == null { return false }
+        r.table = t
+        r.table_size = n
+    }
+    for i in 0..r.table_size { r.table[i] = Place { at:-1 } }
+    for i in 0..r.old_count {
+        var j = (r.old[i].key & (r.table_size-1) as u64) as i64
+        while r.table[j].at >= 0 { j = (j+1)%r.table_size }
+        r.table[j] = Place { key:r.old[i].key,at:i }
+    }
+    return true
+}
+fn rank(r: *const Rows, key: u64) -> i64 {
+    if r.table_size == 0 { return -1 }
+    var j = (key & (r.table_size-1) as u64) as i64
+    while r.table[j].at >= 0 {
+        if r.table[j].key == key { return r.table[j].at }
+        j = (j+1)%r.table_size
+    }
+    return -1
+}
+fn put(r: *Rows, l: Line) {
+    if r.count >= r.room { return }
+    r.lines[r.count] = l
+    r.count += 1
+}
+fn before(a: *const Item, b: *const Item, ask: *const Ask) -> bool {
+    if ask.hold {
+        if a.rank >= 0 && b.rank >= 0 { return a.rank < b.rank }
+        if a.rank >= 0 || b.rank >= 0 { return a.rank >= 0 }
+    }
+    if ask.sort != Column.Name && ask.sort != Column.App && a.value != b.value {
+        if ask.down { return a.value > b.value }
+        // What is not known stands at the end both ways.
+        if a.value < 0 || b.value < 0 { return b.value < 0 }
+        return a.value < b.value
+    }
+    let c = compare(a.name,b.name)
+    if c != 0 { if ask.down && ask.sort == Column.Name { return c > 0 }; return c < 0 }
+    return a.key < b.key
+}
+fn compare(a: *const u8, b: *const u8) -> i64 {
+    var i = 0
+    while a[i] != 0 && low(a[i]) == low(b[i]) { i += 1 }
+    return low(a[i]) as i64-low(b[i]) as i64
+}
+fn sort(items: []Item, ask: *const Ask) {
+    var gap = items.len/2
+    while gap > 0 {
+        for i in gap..items.len {
+            let one = items[i]
+            var j = i
+            while j >= gap && before(&one,&items[j-gap],ask) { items[j] = items[j-gap]; j -= gap }
+            items[j] = one
+        }
+        gap /= 2
+    }
+}
+// False without memory. Then there are no lines.
+fn build(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask) -> bool {
+    r.failed = false
+    if !turn(r) || !room(r,s) { r.count = 0; r.failed = true; return false }
+    link(r,s,ask)
+    r.apps = 0
+    r.programs = 0
+    for i in 0..s.row_count { if !s.rows[i].kernel { r.programs += 1 } }
+    for i in 0..s.app_count { if s.apps[i].group == owner.Group.Apps { r.apps += 1 } }
+    if ask.all { flat(r,s,ask) } else { for g in [owner.Group.Apps,owner.Group.Background,owner.Group.System] { group(r,s,ask,g) } }
+    let n = r.old_count
+    if n > r.moved_room {
+        if n < 1 || n > ledger.LIMIT*4 { r.failed = true; return false }
+        let m = heap_realloc(r.moved as *u8,n*8) as *i64
+        if m == null { r.failed = true; return false }
+        r.moved = m
+        r.moved_room = n
+    }
+    for i in 0..n { r.moved[i] = -1 }
+    for i in 0..r.count { let k = rank(r,r.lines[i].key); if k >= 0 { r.moved[k] = i } }
+    return true
+}
+fn link(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask) {
+    for i in 0..s.row_count {
+        let q = &s.rows[i]
+        var up = q.up
+        if up == i || up >= s.row_count || (up >= 0 && s.rows[up].app != q.app) { up = -1 }
+        r.nodes[i] = Node { up:up,first:-1,next:-1,total:of_row(q),hit:ask.query.len == 0 || hits(q,ask.query) }
+        if q.late > 0 { r.nodes[i].total.cpu = plus(r.nodes[i].total.cpu,q.late) }
+    }
+    for i in 0..s.row_count {
+        let n = &r.nodes[i]
+        var own = of_row(&s.rows[i])
+        if s.rows[i].late > 0 { own.cpu = plus(own.cpu,s.rows[i].late) }
+        if n.up < 0 { continue }
+        n.next = r.nodes[n.up].first
+        r.nodes[n.up].first = i
+        r.nodes[n.up].count += 1
+        var up = n.up
+        var steps = 0
+        while up >= 0 && steps < DEEPEST { add(&r.nodes[up].total,&own); up = r.nodes[up].up; steps += 1 }
+    }
+}
+fn flat(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask) {
+    var n = 0
+    var late = 0
+    for i in 0..s.row_count {
+        late += max_i64(0,s.rows[i].late)
+        if !r.nodes[i].hit { continue }
+        var l = program(r,s,i)
+        l.v = of_row(&s.rows[i])
+        r.items[n] = Item { at:i,value:value(&l,s,ask.sort),name:name_of(&l,s),key:l.key,rank:rank(r,l.key) }
+        if ask.sort == Column.App { r.items[n].name = &s.apps[s.rows[i].app].name }
+        n += 1
+    }
+    sort(r.items[..n],ask)
+    for i in 0..n {
+        var l = program(r,s,r.items[i].at)
+        l.v = of_row(&s.rows[l.row])
+        put(r,l)
+    }
+    if ask.query.len > 0 { return }
+    if late > 0 { var v = nothing(); v.cpu = late; put(r,Line { kind:Kind.Ended,app:-1,row:-1,key:7u64,v:v }) }
+    rest(r,s,0)
+}
+fn rest(r: *Rows, s: *const sampler.Snapshot, level: i64) {
+    if s.rest <= 0 { return }
+    var v = nothing()
+    v.cpu = s.rest
+    put(r,Line { kind:Kind.Rest,group:owner.Group.System,app:-1,row:-1,key:9u64,v:v,level:level })
+}
+fn program(r: *const Rows, s: *const sampler.Snapshot, i: i64) -> Line {
+    let q = &s.rows[i]
+    return Line { kind:Kind.Program,group:s.apps[q.app].group,app:q.app,row:i,key:key_of(q.pid,q.start,0u64),v:r.nodes[i].total }
+}
+fn app_line(s: *const sampler.Snapshot, i: i64) -> Line {
+    let a = &s.apps[i]
+    // Work that ended is in it already.
+    let v = Values { cpu:a.cpu,memory:a.memory,swapped:a.swapped,draw:a.draw,card:a.card_memory,video:a.video,drive:plus(a.taken,a.written),threads:a.threads,count:a.count }
+    return Line { kind:Kind.App,group:a.group,app:i,row:-1,key:a.hash,v:v }
+}
+fn group(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask, g: owner.Group) {
+    var n = 0
+    for i in 0..s.app_count {
+        if s.apps[i].group != g { continue }
+        if ask.query.len > 0 && !within(&s.apps[i].name,ask.query) && !some(r,s,i) { continue }
+        let l = app_line(s,i)
+        r.items[n] = Item { at:i,value:value(&l,s,ask.sort),name:&s.apps[i].name,key:l.key,rank:rank(r,l.key) }
+        n += 1
+    }
+    let more = g == owner.Group.System && ask.query.len == 0 && s.rest > 0
+    if n == 0 && !more { return }
+    put(r,Line { kind:Kind.Heading,group:g,app:-1,row:-1,key:1u64+g as u64,v:Values { count:n } })
+    sort(r.items[..n],ask)
+    // Opening an app needs the items again, so its place is kept first.
+    let from = r.count
+    for i in 0..n { put(r,app_line(s,r.items[i].at)) }
+    // From the last one, so that places before it stay.
+    for i in 0..n rev { inside(r,s,ask,from+i) }
+    if more { rest(r,s,0) }
+}
+fn some(r: *const Rows, s: *const sampler.Snapshot, app: i64) -> bool {
+    for i in 0..s.row_count { if s.rows[i].app == app && r.nodes[i].hit { return true } }
+    return false
+}
+// The lines below an app stand behind all others at first and are then turned into their place.
+fn inside(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask, at: i64) {
+    let l = &r.lines[at]
+    let app = l.app
+    l.opens = s.apps[app].count > 1
+    if !l.opens { return }
+    let by_name = ask.query.len == 0 || within(&s.apps[app].name,ask.query)
+    l.open = is_open(r,l.key) || !by_name
+    if !l.open { return }
+    let end = r.count
+    if !by_name { found(r,s,ask,app) }
+    else {
+        var root = -1
+        var roots = 0
+        for i in 0..s.row_count { if s.rows[i].app == app && r.nodes[i].up < 0 { root = i; roots += 1 } }
+        if roots == 1 { below(r,s,ask,app,root,1) } else { below(r,s,ask,app,-1,1) }
+    }
+    rotate(r.lines[at+1..r.count],end-at-1)
+}
+fn reverse(a: []Line) {
+    var i = 0
+    var j = a.len-1
+    while i < j { let one = a[i]; a[i] = a[j]; a[j] = one; i += 1; j -= 1 }
+}
+fn rotate(a: []Line, by: i64) {
+    if by <= 0 || by >= a.len { return }
+    reverse(a[..by]); reverse(a[by..]); reverse(a)
+}
+fn found(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask, app: i64) {
+    var n = 0
+    for i in 0..s.row_count {
+        if s.rows[i].app != app || !r.nodes[i].hit { continue }
+        let l = program(r,s,i)
+        r.items[n] = Item { at:i,value:value(&l,s,ask.sort),name:name_of(&l,s),key:l.key,rank:rank(r,l.key) }
+        n += 1
+    }
+    sort(r.items[..n],ask)
+    for i in 0..n { var l = program(r,s,r.items[i].at); l.level = 1; put(r,l) }
+}
+// The children of a program, or with -1 those of an app that have no parent in it.
+fn below(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask, app: i64, of: i64, level: i64) {
+    var n = 0
+    if of < 0 { for i in 0..s.row_count { if s.rows[i].app == app && r.nodes[i].up < 0 { item(r,s,ask,i,n); n += 1 } } }
+    else {
+        var i = r.nodes[of].first
+        while i >= 0 { item(r,s,ask,i,n); n += 1; i = r.nodes[i].next }
+    }
+    sort(r.items[..n],ask)
+    let from = r.count
+    for i in 0..n {
+        var l = program(r,s,r.items[i].at)
+        l.level = level
+        l.opens = r.nodes[l.row].first >= 0
+        l.open = l.opens && is_open(r,l.key)
+        put(r,l)
+    }
+    for i in 0..n rev {
+        if from+i >= r.count { continue }
+        let l = r.lines[from+i]
+        if !l.open || level > 60 { continue }
+        let end = r.count
+        below(r,s,ask,app,l.row,level+1)
+        rotate(r.lines[from+i+1..r.count],end-from-i-1)
+    }
+    if of < 0 { return }
+    let q = &s.rows[of]
+    if q.late > 0 {
+        var v = nothing()
+        v.cpu = q.late
+        put(r,Line { kind:Kind.Ended,group:s.apps[app].group,app:app,row:-1,level:level,key:key_of(q.pid,q.start,3u64),v:v })
+    }
+    if r.nodes[of].first >= 0 { put(r,Line { kind:Kind.Itself,group:s.apps[app].group,app:app,row:of,level:level,key:key_of(q.pid,q.start,5u64),v:of_row(q) }) }
+}
+fn item(r: *Rows, s: *const sampler.Snapshot, ask: *const Ask, i: i64, n: i64) {
+    let l = program(r,s,i)
+    r.items[n] = Item { at:i,value:value(&l,s,ask.sort),name:name_of(&l,s),key:l.key,rank:rank(r,l.key) }
+}
+// The processes of a line: of an app all of it, of a program also those below it.
+fn processes(r: *const Rows, s: *const sampler.Snapshot, l: *const Line, out: []i64) -> i64 {
+    var n = 0
+    for i in 0..s.row_count {
+        var in_it = l.kind == Kind.App && s.rows[i].app == l.app || l.kind == Kind.Itself && i == l.row
+        if l.kind == Kind.Program {
+            var up = i
+            var steps = 0
+            while up >= 0 && !in_it && steps < DEEPEST { in_it = up == l.row; up = r.nodes[up].up; steps += 1 }
+        }
+        if !in_it { continue }
+        if n < out.len { out[n] = i }
+        n += 1
+    }
+    return n
+}

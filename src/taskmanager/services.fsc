@@ -1,0 +1,517 @@
+// The page with the services and timers of systemd, and the log of one.
+import std.math
+import std.mem
+import std.sync
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.system.reading as r
+import lopix.system.services as systemd
+import lopix.theme.metrics
+import lopix.ui.choice
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.push_button
+import shared.names as clean
+import shared.text as txt
+import shared.words as words
+import taskmanager.commands as commands
+import taskmanager.model
+import taskmanager.rows as rows
+import taskmanager.says as says
+import taskmanager.settings as settings
+import taskmanager.units as units
+
+// ---- Words ----
+
+// What the well-known ones are for. The others say it themselves, more or less well.
+struct Plain { name: *const u8, title: *const u8 }
+fn plain_name(name: *const u8) -> *const u8 {
+    let all = [Plain { name:"NetworkManager.service",title:"Network connections" },Plain { name:"systemd-networkd.service",title:"Network connections" },
+        Plain { name:"wpa_supplicant.service",title:"Wi-Fi" },Plain { name:"iwd.service",title:"Wi-Fi" },Plain { name:"bluetooth.service",title:"Bluetooth" },
+        Plain { name:"cups.service",title:"Printing" },Plain { name:"cups-browsed.service",title:"Printers in the network" },Plain { name:"pipewire.service",title:"Sound" },
+        Plain { name:"pipewire-pulse.service",title:"Sound for older apps" },Plain { name:"wireplumber.service",title:"Sound devices" },Plain { name:"sshd.service",title:"Remote login" },
+        Plain { name:"fstrim.timer",title:"Drive cleaning" },Plain { name:"fstrim.service",title:"Drive cleaning" },Plain { name:"avahi-daemon.service",title:"Devices in the network" },
+        Plain { name:"systemd-resolved.service",title:"Names in the internet" },Plain { name:"systemd-timesyncd.service",title:"Time from the internet" },
+        Plain { name:"systemd-logind.service",title:"Logins" },Plain { name:"systemd-journald.service",title:"The log" },Plain { name:"systemd-udevd.service",title:"Devices" },
+        Plain { name:"systemd-oomd.service",title:"Help when memory runs out" },Plain { name:"dbus.service",title:"Messages between programs" },Plain { name:"dbus-broker.service",title:"Messages between programs" },
+        Plain { name:"polkit.service",title:"Questions for the password" },Plain { name:"udisks2.service",title:"Drives" },Plain { name:"upower.service",title:"Battery and power" },
+        Plain { name:"power-profiles-daemon.service",title:"Power profiles" },Plain { name:"firewalld.service",title:"Firewall" },Plain { name:"ufw.service",title:"Firewall" },
+        Plain { name:"docker.service",title:"Docker" },Plain { name:"libvirtd.service",title:"Virtual computers" },Plain { name:"fwupd.service",title:"Firmware updates" }]
+    for p in all { if str_equal(p.name,name) { return p.title } }
+    return null
+}
+fn title_of(s: *const units.Service) -> *const u8 {
+    let p = plain_name(&s.unit.name)
+    if p != null { return p }
+    if s.unit.title[0] != 0 { return &s.unit.title }
+    return &s.unit.name
+}
+fn until(t: *txt.Text, us: i64, at: i64) {
+    txt.add(t,"Waits")
+    if us <= 0 { return }
+    let c = words.split(us*1000)
+    let now_ns = words.or_now(at)
+    let now = words.split(now_ns)
+    let away = us*1000-now_ns
+    // A day more than now is tomorrow, also when days have 23 hours.
+    let tomorrow = words.days_ago(&now,&c)
+    txt.add(t," until ")
+    if tomorrow == 0 { words.clock(t,&c); return }
+    if tomorrow == 1 { txt.add(t,"tomorrow"); return }
+    if away > 0 && away < 6*86400*1000000000 {
+        let days = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+        if c.week >= 0 && c.week < 7 { txt.add(t,days[c.week as i64]) }
+        return
+    }
+    txt.add_number(t,c.day as i64); txt.add(t," "); txt.add(t,words.month(c.month))
+}
+fn state(t: *txt.Text, u: *const systemd.Unit, at: i64) {
+    match u.state {
+        systemd.State.Running => { txt.add(t,"Running") }
+        systemd.State.Done => { txt.add(t,"Done") }
+        systemd.State.Starting => { txt.add(t,"Starting…") }
+        systemd.State.Stopping => { txt.add(t,"Stopping…") }
+        systemd.State.Failed => { txt.add(t,"Failed") }
+        systemd.State.Waiting => { until(t,u.next,at) }
+        _ => { txt.add(t,"Off") }
+    }
+}
+// "Nightly backup ended with an error at 03:00."
+fn story(t: *txt.Text, s: *const units.Service, at: i64) {
+    let u = &s.unit
+    txt.add(t,title_of(s))
+    let w = &u.result
+    if str_equal(w,"exit-code") { txt.add(t," ended with an error") }
+    else if str_equal(w,"signal") { txt.add(t," was ended by a signal") }
+    else if str_equal(w,"core-dump") { txt.add(t," crashed") }
+    else if str_equal(w,"timeout") { txt.add(t," took too long") }
+    else if str_equal(w,"oom-kill") { txt.add(t," needed too much memory") }
+    else if str_equal(w,"watchdog") { txt.add(t," stopped answering") }
+    else if str_equal(w,"start-limit-hit") { txt.add(t," failed too often in a row") }
+    else { txt.add(t," failed") }
+    if u.copies > 1 { txt.add(t,", "); words.count(t,u.copies); txt.add(t," times") }
+    if u.ended > 0 {
+        let c = words.split(u.ended*1000)
+        let now = words.split(words.or_now(at))
+        let days = words.days_ago(&c,&now)
+        if days == 1 { txt.add(t," yesterday") }
+        if days > 1 { txt.add(t," on "); txt.add_number(t,c.day as i64); txt.add(t," "); txt.add(t,words.month(c.month)) }
+        txt.add(t," at "); words.clock(t,&c)
+    }
+    txt.add(t,".")
+}
+
+// ---- The list ----
+
+fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 }; return b }
+fn within(s: *const u8, what: []const u8) -> bool {
+    if what.len == 0 { return true }
+    let n = str_len(s)
+    for i in 0..n-what.len+1 {
+        var j = 0
+        while j < what.len && low(s[i+j]) == low(what[j]) { j += 1 }
+        if j == what.len { return true }
+    }
+    return false
+}
+fn compare(a: *const u8, b: *const u8) -> i64 {
+    var i = 0
+    while a[i] != 0 && low(a[i]) == low(b[i]) { i += 1 }
+    return low(a[i]) as i64-low(b[i]) as i64
+}
+// Below zero when a stands before b.
+fn before(v: *const Serving, a: *const units.Service, b: *const units.Service) -> i64 {
+    var n = 0
+    match v.sort {
+        ServiceColumn.State => { let rank = [4,0,3,1,1,2,5]; n = rank[b.unit.state as i64]-rank[a.unit.state as i64]; if a.unit.state == systemd.State.Waiting && n == 0 { n = b.unit.next-a.unit.next } }
+        ServiceColumn.Processor => { n = a.cpu-b.cpu }
+        ServiceColumn.Memory => { n = a.unit.memory-b.unit.memory }
+        _ => { n = compare(title_of(a),title_of(b)) }
+    }
+    if v.down { n = -n }
+    if n == 0 { n = compare(title_of(a),title_of(b)) }
+    if n == 0 { n = compare(&a.unit.name,&b.unit.name) }
+    return n
+}
+fn row_of(v: *const Serving, name: *const u8) -> i64 {
+    for i in 0..v.count { if str_equal(&v.all[v.order[i]].unit.name,name) { return i } }
+    return -1
+}
+// The rows, in their order. The one with this name is chosen.
+fn relist(v: *Serving, name: *const u8) {
+    v.count = 0
+    v.running = 0
+    v.failed = 0
+    let q = &v.query.edit.line.text
+    for i in 0..min_i64(v.total,systemd.MOST) {
+        let s = &v.all[i]
+        if s.unit.state == systemd.State.Running { v.running += 1 }
+        if s.unit.state == systemd.State.Failed { v.failed += 1 }
+        if !within(&s.unit.name,q.bytes[..q.len]) && !within(title_of(s),q.bytes[..q.len]) { continue }
+        var j = v.count
+        while j > 0 && before(v,s,&v.all[v.order[j-1]]) < 0 { v.order[j] = v.order[j-1]; j -= 1 }
+        v.order[j] = i
+        v.count += 1
+    }
+    let offset = v.list.offset
+    let _ = long_reset(&v.list,v.count)
+    v.list.offset = offset
+    let i = row_of(v,name)
+    if i >= 0 { long_add(&v.list,i); v.list.pick.now = i; v.list.pick.from = i }
+}
+fn chosen_name(v: *const Serving, out: *u8) {
+    let s = chosen_service(v)
+    if s != null { mem_copy_bytes(out,&s.unit.name,systemd.NAME) }
+}
+fn again(v: *Serving) {
+    var name: [systemd.NAME]u8
+    chosen_name(v,&name)
+    relist(v,&name)
+}
+fn chosen_service(v: *const Serving) -> *const units.Service {
+    if v.all == null { return null }
+    let i = long_next_selected(&v.list,0)
+    if i < 0 || i >= v.count { return null }
+    return &v.all[v.order[i]]
+}
+fn ask_row(d: *void, i: i64, l: *LongRow) {
+    let m = d as *Model
+    let v = &m.v
+    if i >= v.count { l.name = ""; return }
+    let s = &v.all[v.order[i]]
+    l.name = title_of(s)
+    var n = txt.Text { at:&m.note,room:256 }
+    m.note[0] = 0
+    if l.name != &s.unit.name as *const u8 { txt.add(&n,&s.unit.name) }
+    if s.unit.copies > 1 { txt.add(&n,", "); words.count(&n,s.unit.copies); txt.add(&n," times") }
+    l.note = &m.note
+    var a = txt.Text { at:&m.cells[0],room:48 }
+    m.cells[0][0] = 0
+    state(&a,&s.unit,v.now)
+    l.cells[0] = &m.cells[0]
+    if s.unit.state == systemd.State.Running { l.heat[0] = 1u8 }
+    if s.unit.state == systemd.State.Failed { l.wrong = 1 }
+    var b = txt.Text { at:&m.cells[1],room:48 }
+    m.cells[1][0] = 0
+    if s.cpu < 0 { says.unknown(&b) } else { let c = share(m,s.cpu); says.tenths(&b,c); if c > 0 { l.heat[1] = 1u8 } }
+    l.cells[1] = &m.cells[1]
+    var c = txt.Text { at:&m.cells[2],room:48 }
+    m.cells[2][0] = 0
+    says.size(&c,s.unit.memory)
+    if s.unit.memory > 0 { l.heat[2] = 1u8 }
+    l.cells[2] = &m.cells[2]
+}
+fn ask_title(d: *void, i: i64) -> *const u8 {
+    let v = &(d as *Model).v
+    if i >= v.count { return "" }
+    return title_of(&v.all[v.order[i]])
+}
+fn arrow(v: *const Serving, c: ServiceColumn) -> LongSort {
+    if v.sort != c { return LongSort.None }
+    if v.down { return LongSort.Down }
+    return LongSort.Up
+}
+
+// ---- The page ----
+
+fn tools(m: *Model, w: *kit.Window, b: *Box) {
+    let v = &m.v
+    if v.reading {
+        kit.words(w,Id.Screen,layouts.part_at(w,*b,4,b.y,b.w-8,b.h),joined(w,"Log of ",&v.log_title,""),at.NativeRole.Heading,TypeRole.Module)
+        return
+    }
+    let s = chosen_service(v)
+    var button = PushButton { name:"Start again" }
+    if s != null && (s.unit.state == systemd.State.Off || s.unit.state == systemd.State.Done || s.unit.state == systemd.State.Waiting) { button.name = "Start" }
+    // The widest of its names, so that nothing jumps.
+    let end_ = kit.cut_end(w,b,kit.button_width(w,PushButton { name:"Start again" })+12)
+    kit.button(w,Id.ServiceAgain,layouts.part_at(w,end_,4,end_.y+1,end_.w-12,end_.h-2),button,may_not(v,s))
+    let whose = [Choice { key:kit.key(Id.ServiceMode,1),name:"System",checked:!v.yours },Choice { key:kit.key(Id.ServiceMode,2),name:"Yours",value:1,checked:v.yours }]
+    let wide = kit.options_width(w,ChoiceRole.Joined,whose[..])
+    if b.w > wide+150 {
+        let c = kit.cut_end(w,b,wide+8)
+        kit.options(w,layouts.part_at(w,c,0,c.y,wide,c.h),ChoiceRole.Joined,"Whose services",whose[..])
+    }
+    let q = layouts.SearchSpec { name:"Search services",placeholder:"Search services" }
+    layouts.search(w,Id.ServiceFind,*b,&q,&v.query)
+}
+fn may_not(v: *const Serving, s: *const units.Service) -> *const u8 {
+    if s == null { return "Choose a service first" }
+    if s.unit.copies > 1 { return "There are many of these" }
+    if v.busy { return "The last change is still being made" }
+    if s.unit.boot == systemd.Boot.Masked { return "It is locked" }
+    return null
+}
+fn show(m: *Model, w: *kit.Window, box: Box) {
+    var room = box
+    let v = &m.v
+    if v.reading { log(m,w,room); return }
+    if v.health == units.Health.Off {
+        let q = layouts.Screen { id:Id.Page,icon:icons.Icon.Services,title:"The services can’t be read",text:"systemd does not answer. The page tries again every few seconds." }
+        layouts.screen(w,room,&q)
+        return
+    }
+    if v.health == units.Health.Reading && v.total == 0 { let q = layouts.Screen { id:Id.Page,busy:true,title:"Reading…" }; layouts.screen(w,room,&q); return }
+    banner(m,w,&room)
+    kit.pane(w)
+    status(m,w,&room)
+    let own = kit.many[LongColumn](w,4)
+    if own.len < 4 { return }
+    own[0] = LongColumn { name:"Name",sort:arrow(v,ServiceColumn.Name) }
+    own[1] = LongColumn { name:"State",width:170,trailing:true,sort:arrow(v,ServiceColumn.State) }
+    own[2] = LongColumn { name:"Processor",width:98,trailing:true,sort:arrow(v,ServiceColumn.Processor) }
+    own[3] = LongColumn { name:"Memory",width:94,trailing:true,sort:arrow(v,ServiceColumn.Memory) }
+    var none = "There are no services"
+    if v.query.edit.line.text.len > 0 { none = "Nothing found" }
+    let spec = LongSpec { name:"Services",count:v.count,ask:ask_row,data:m as *void,name_of:ask_title,columns:own,single:true,empty:none }
+    kit.long_list(w,Id.Services,room,&spec,&v.list)
+}
+// The failure that is the newest one. The others are in the list.
+fn newest(v: *const Serving) -> *const units.Service {
+    var best: *const units.Service
+    for i in 0..v.total {
+        let s = &v.all[i]
+        if s.unit.state == systemd.State.Failed && (best == null || s.unit.ended > best.unit.ended) { best = s }
+    }
+    return best
+}
+fn banner(m: *Model, w: *kit.Window, room: *Box) {
+    let s = newest(&m.v)
+    if s == null || room.h < 200 { return }
+    var a: [64]u8
+    var t = txt.Text { at:&a,room:64 }
+    words.many(&t,m.v.failed,"service","services"); txt.add(&t," failed")
+    var b: [300]u8
+    var q = txt.Text { at:&b,room:300 }
+    story(&q,s,m.v.now)
+    let buttons = kit.many[layouts.Button](w,1)
+    if buttons.len == 0 { return }
+    buttons[0] = layouts.Button { id:Id.ServiceLog,name:"Show its log" }
+    let banner_ = layouts.Banner { id:Id.ServiceNews,icon:icons.Icon.Warning,title:kit.text(w,a[..t.len]),text:kit.text(w,b[..q.len]),bad:true,buttons:buttons }
+    layouts.banner(w,room,&banner_)
+}
+fn status(m: *Model, w: *kit.Window, room: *Box) {
+    let v = &m.v
+    var b: [96]u8
+    var t = txt.Text { at:&b,room:96 }
+    words.count(&t,v.running); txt.add(&t," running")
+    if v.failed > 0 { txt.add(&t,", "); words.count(&t,v.failed); txt.add(&t," failed") }
+    let ends = kit.many[*const u8](w,1)
+    if ends.len == 0 { return }
+    ends[0] = "Changes ask for your password"
+    if v.yours { ends[0] = "They run only while you are logged in" }
+    if v.busy { ends[0] = "Waits for systemd…" }
+    layouts.status(w,Id.Status,room,kit.text(w,b[..t.len]),ends)
+}
+
+// ---- The log ----
+
+// "1766650000.123456 host backup[812]: message". Lines of one message begin with blanks.
+fn cut(v: *Serving) {
+    v.line_count = 0
+    var from = 0
+    for i in 0..v.log_length {
+        if v.log[i] != '\n' { continue }
+        if i > from && v.line_count < LOG_LINES { v.lines[v.line_count] = from; v.line_count += 1 }
+        v.log[i] = 0
+        from = i+1
+    }
+    long_reset(&v.log_list,v.line_count)
+    if v.line_count > 0 { long_go(&v.log_list,v.line_count-1) }
+}
+fn message_in(s: *const u8, seconds: *i64) -> *const u8 {
+    *seconds = 0
+    var i = 0
+    while s[i] >= '0' && s[i] <= '9' && i < 12 { *seconds = *seconds*10+(s[i]-'0') as i64; i += 1 }
+    if i < 9 || s[i] != '.' { *seconds = 0; while *s == ' ' { s += 1 }; return s }
+    while s[i] != 0 && s[i] != ' ' { i += 1 }
+    if s[i] != 0 { i += 1 }
+    while s[i] != 0 && s[i] != ' ' { i += 1 }
+    if s[i] != 0 { i += 1 }
+    return s+i
+}
+fn ask_line(d: *void, i: i64, l: *LongRow) {
+    let m = d as *Model
+    let v = &m.v
+    l.name = ""
+    if i >= v.line_count { return }
+    var at: i64
+    let s = message_in(&v.log[v.lines[i]],&at)
+    let _ = clean.shown(s[..str_len(s)],v.line[..])
+    l.name = &v.line
+    m.cells[0][0] = 0
+    if at > 0 { var t = txt.Text { at:&m.cells[0],room:48 }; words.date(&t,at*1000000000,v.now); let c = words.split(at*1000000000); let now = words.split(words.or_now(v.now)); if words.days_ago(&c,&now) > 1 { txt.add(&t,", "); words.clock(&t,&c) } }
+    l.cells[0] = &m.cells[0]
+}
+fn log(m: *Model, w: *kit.Window, box: Box) {
+    let v = &m.v
+    if v.log_waits { let q = layouts.Screen { id:Id.Page,busy:true,title:"Reading…" }; layouts.screen(w,box,&q); return }
+    let own = kit.many[LongColumn](w,2)
+    if own.len < 2 { return }
+    own[0] = LongColumn { name:"Message",plain:true }
+    own[1] = LongColumn { name:"When",width:160,trailing:true,plain:true }
+    var none = "Its log is empty, or you may not read it"
+    if v.yours { none = "Its log is empty" }
+    let spec = LongSpec { name:"Log",count:v.line_count,ask:ask_line,data:m as *void,columns:own,empty:none }
+    kit.long_list(w,Id.ServiceLines,box,&spec,&v.log_list)
+}
+fn open_log(m: *Model, w: *kit.Window, s: *const units.Service) {
+    if s == null { return }
+    let v = &m.v
+    v.reading = true
+    v.log_waits = !m.trial
+    v.line_count = 0
+    var t = txt.Text { at:&v.log_title,room:128 }
+    v.log_title[0] = 0
+    txt.add(&t,title_of(s))
+    units.ask_log(&v.u,&s.unit.name)
+    kit.focus(w,Id.ServiceLines)
+}
+fn leave_log(m: *Model, w: *kit.Window) { m.v.reading = false; kit.focus(w,Id.Services) }
+
+// ---- News from the thread ----
+
+fn take(m: *Model, w: *kit.Window) {
+    let v = &m.v
+    let u = &v.u
+    if !u.started || v.all == null { kit.still(w); return }
+    var refused: [200]u8
+    var says_no = false
+    mutex_lock(&u.lock)
+    v.busy = u.busy || u.asked
+    if u.has_refused { u.has_refused = false; says_no = true; refused = u.refused }
+    var name: [systemd.NAME]u8
+    chosen_name(v,&name)
+    let fresh = u.number != v.number && u.shown_system != v.yours
+    if fresh {
+        v.number = u.number
+        v.health = u.health
+        v.total = u.shown_count
+        mem_copy_bytes(v.all as *u8,u.shown as *u8,u.shown_count*sizeof(units.Service))
+    }
+    let lines = u.log_number != v.log_number
+    if lines { v.log_number = u.log_number; v.log_length = u.log_length; mem_copy_bytes(v.log,u.log,u.log_length); v.log_waits = false }
+    mutex_unlock(&u.lock)
+    if fresh { relist(v,&name) }
+    if lines { cut(v) }
+    if says_no { kit.notice(w,Id.News,kit.text(w,refused[..str_len(&refused)]),null) }
+    if m.page != settings.Page.Services { kit.still(w) }
+}
+
+// ---- What you do ----
+
+// Without these nobody is logged in, or nothing talks to anything.
+fn vital(name: *const u8) -> bool {
+    let all = ["dbus.service","dbus-broker.service","systemd-logind.service","display-manager.service","sddm.service","gdm.service","lightdm.service","greetd.service","ly.service","lxdm.service"]
+    for s in all { if str_equal(s,name) { return true } }
+    return r.starts(name,"user@")
+}
+fn change(m: *Model, w: *kit.Window, what: systemd.Do) {
+    let v = &m.v
+    let s = chosen_service(v)
+    if what == systemd.Do.ForgetAll { send(m,w,what,""); return }
+    if what == systemd.Do.Forget && s != null && !v.busy { send(m,w,what,&s.unit.name); return }
+    if may_not(v,s) != null { return }
+    let ends = what == systemd.Do.Stop || what == systemd.Do.Again && (s.unit.state == systemd.State.Running || s.unit.state == systemd.State.Starting)
+    if ends && (m.set.asks || vital(&s.unit.name)) {
+        v.wanted = what
+        v.wanted_name = s.unit.name
+        var body = "Whatever needs it stops working until it runs again."
+        if vital(&s.unit.name) { body = "You may be logged out at once. Unsaved work can be lost." }
+        var verb = "Stop “"
+        let buttons = kit.many[*const u8](w,2)
+        if buttons.len < 2 { return }
+        buttons[0] = "Cancel"
+        buttons[1] = "Stop"
+        if what == systemd.Do.Again { verb = "Start “"; buttons[1] = "Start again" }
+        var after_ = "”?"
+        if what == systemd.Do.Again { after_ = "” again?" }
+        let q = kit.Question { title:joined(w,verb,title_of(s),after_),body:body,buttons:buttons }
+        kit.ask(w,Id.AskService,&q)
+        return
+    }
+    send(m,w,what,&s.unit.name)
+}
+fn send(m: *Model, w: *kit.Window, what: systemd.Do, name: *const u8) {
+    m.v.asked = what
+    m.v.asked_name[0] = 0
+    if str_len(name) < systemd.NAME { mem_copy_bytes(&m.v.asked_name,name,str_len(name)+1) }
+    if m.trial { return }
+    if units.change(&m.v.u,what,name) { m.v.busy = true } else { kit.notice(w,Id.News,"The last change is still being made",null) }
+}
+fn main_button(m: *Model, w: *kit.Window) {
+    let s = chosen_service(&m.v)
+    if s == null { return }
+    if s.unit.state == systemd.State.Running || s.unit.state == systemd.State.Failed || s.unit.state == systemd.State.Starting { change(m,w,systemd.Do.Again) } else { change(m,w,systemd.Do.Start) }
+}
+fn menu(m: *Model, w: *kit.Window) {
+    let v = &m.v
+    let s = chosen_service(v)
+    if s == null { return }
+    let why = may_not(v,s)
+    let st = s.unit.state
+    var start = commands.item(Id.ServiceStart,1,icons.Icon.Play,"Start",null,why)
+    if why == null && (st == systemd.State.Running || st == systemd.State.Waiting) { start.reason = "It runs already" }
+    var stop = commands.item(Id.ServiceStop,1,icons.Icon.Stop,"Stop",null,why)
+    if why == null && (st == systemd.State.Off || st == systemd.State.Failed) { stop.reason = "It does not run" }
+    let once = commands.item(Id.ServiceAgain,2,icons.Icon.Restart,"Start again",null,why)
+    var boot = commands.check(Id.ServiceBoot,1,"Start with the computer",s.unit.boot == systemd.Boot.On)
+    if v.yours { boot.name = "Start when you log in" }
+    boot.reason = why
+    if why == null && s.unit.boot == systemd.Boot.Always { boot.reason = "Something else decides that" }
+    var forget = commands.item(Id.ServiceDismiss,1,icons.Icon.Close,"Forget the failure",null,null)
+    if s.unit.copies > 1 { forget.name = "Forget all failures"; forget.target = kit.key(Id.ServiceDismiss,2) }
+    if v.busy { forget.reason = "The last change is still being made" }
+    if st != systemd.State.Failed { forget.reason = "It did not fail" }
+    let all = [start,stop,once,commands.line(1),boot,commands.line(2),commands.item(Id.ServiceLog,2,icons.Icon.List,"Show its log",null,null),forget,
+        commands.item(Id.Copy,2,icons.Icon.Copy,"Copy its name","Ctrl+C",null)]
+    kit.menu(w,0,all[..])
+}
+fn act_on(m: *Model, w: *kit.Window, a: *const kit.Action) {
+    let v = &m.v
+    match a.kind {
+        kit.ActionKind.Change => {
+            if a.id == Id.ServiceFind { again(v) }
+            if a.id == Id.ServiceMode && v.yours != (a.value == 1) {
+                v.yours = a.value == 1
+                v.total = 0
+                v.count = 0
+                v.health = units.Health.Reading
+                let _ = long_reset(&v.list,0)
+                wish(m)
+            }
+        }
+        kit.ActionKind.Sort => {
+            if a.id != Id.Services { return }
+            let c = max_i64(0,min_i64(3,a.row-1)) as ServiceColumn
+            if c == v.sort { v.down = !v.down } else { v.sort = c; v.down = c == ServiceColumn.Processor || c == ServiceColumn.Memory }
+            again(v)
+        }
+        kit.ActionKind.Context => { if a.id == Id.Services && a.row > 0 { menu(m,w) } }
+        kit.ActionKind.Answer => { if a.id == Id.AskService && a.value == 1 { send(m,w,v.wanted,&v.wanted_name) } }
+        kit.ActionKind.Escape => {
+            if v.reading { leave_log(m,w) }
+            else if v.query.edit.line.text.len > 0 { v.query = fields.FieldState {}; again(v) }
+        }
+        kit.ActionKind.Press => {
+            match a.id {
+                Id.Services => { if a.row > 0 { open_log(m,w,chosen_service(v)) } }
+                Id.ServiceAgain => { if a.row == 2 { change(m,w,systemd.Do.Again) } else { main_button(m,w) } }
+                Id.ServiceStart => { change(m,w,systemd.Do.Start) }
+                Id.ServiceStop => { change(m,w,systemd.Do.Stop) }
+                Id.ServiceBoot => { let s = chosen_service(v); if s != null { if s.unit.boot == systemd.Boot.On { change(m,w,systemd.Do.Off) } else { change(m,w,systemd.Do.On) } } }
+                Id.ServiceDismiss => { if a.row == 2 { change(m,w,systemd.Do.ForgetAll) } else { change(m,w,systemd.Do.Forget) } }
+                Id.ServiceLog => { if a.row == 2 { open_log(m,w,chosen_service(v)) } else { open_log(m,w,newest(v)) } }
+                Id.Find => { kit.focus(w,Id.ServiceFind) }
+                Id.Copy => { let s = chosen_service(v); if s != null { kit.copy(w,(&s.unit.name as *const u8)[..str_len(&s.unit.name)]) } }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}

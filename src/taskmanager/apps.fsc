@@ -1,0 +1,513 @@
+// The page with the list: apps with what is inside of them, or all programs.
+import std.math
+import std.mem
+import lopix.app.charts as charts
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.push_button
+import shared.text as txt
+import shared.words as words
+import taskmanager.act as act
+import taskmanager.computer as computer
+import taskmanager.history as history
+import taskmanager.model
+import taskmanager.owner as owner
+import taskmanager.past as past
+import taskmanager.rows as rows
+import taskmanager.sampler as sampler
+import taskmanager.says as says
+import taskmanager.settings as settings
+
+extern "libc.so.6" fn getpwuid(id: u32) -> **const u8
+
+// ---- Columns ----
+
+fn label(c: rows.Column) -> *const u8 {
+    let all = ["Name","Processor","Memory","Swapped out","Graphics","Video memory","Video engine","Disk","Threads","Number (PID)","User","Priority","App"]
+    return all[c as i64]
+}
+fn head(c: rows.Column) -> *const u8 {
+    match c {
+        rows.Column.Swapped => { return "Swapped" }
+        rows.Column.CardMemory => { return "Video mem." }
+        rows.Column.Video => { return "Video" }
+        rows.Column.Number => { return "Number" }
+        _ => { return label(c) }
+    }
+}
+fn usual_width(c: rows.Column) -> i64 {
+    match c {
+        rows.Column.Processor => { return 118 }
+        rows.Column.Graphics => { return 108 }
+        rows.Column.App => { return 140 }
+        rows.Column.Threads,rows.Column.Priority => { return 90 }
+        rows.Column.Number => { return 92 }
+        rows.Column.User => { return 90 }
+        _ => { return 104 }
+    }
+}
+// Which ones are shown now. All programs also say their app, their user and their number.
+fn set_columns(m: *Model) {
+    m.column_count = 0
+    if m.set.all { for c in [rows.Column.App,rows.Column.User,rows.Column.Number] { m.columns[m.column_count] = c; m.list.widths[m.column_count+1] = 0; m.column_count += 1 } }
+    for c in m.set.columns[..m.set.column_count] {
+        if m.column_count >= LONG_COLUMNS-1 { break }
+        if m.set.all && (c.kind == rows.Column.User || c.kind == rows.Column.Number) { continue }
+        m.columns[m.column_count] = c.kind
+        m.list.widths[m.column_count+1] = c.width
+        m.column_count += 1
+    }
+}
+// What was dragged with the mouse.
+fn keep_widths(m: *Model) {
+    for i in 0..m.column_count { for &c in m.set.columns[..m.set.column_count] { if c.kind == m.columns[i] { c.width = m.list.widths[i+1] } } }
+}
+fn toggle_column(m: *Model, c: rows.Column) {
+    keep_widths(m)
+    let s = &m.set
+    for i in 0..s.column_count {
+        if s.columns[i].kind != c { continue }
+        for j in i+1..s.column_count { s.columns[j-1] = s.columns[j] }
+        s.column_count -= 1
+        if s.sort == c { s.sort = rows.Column.Name; s.down = false }
+        set_columns(m)
+        return
+    }
+    if s.column_count >= LONG_COLUMNS-1 { return }
+    s.columns[s.column_count] = settings.Column { kind:c }
+    s.column_count += 1
+    set_columns(m)
+}
+fn move_column(m: *Model, from: i64, to: i64) {
+    let s = &m.set
+    if from < 0 || to < 0 || from >= s.column_count || to >= s.column_count { return }
+    let one = s.columns[from]
+    var i = from
+    while i < to { s.columns[i] = s.columns[i+1]; i += 1 }
+    while i > to { s.columns[i] = s.columns[i-1]; i -= 1 }
+    s.columns[to] = one
+    // The widths went along in the list already.
+    for j in 0..s.column_count { m.columns[j] = s.columns[j].kind }
+    keep_widths(m)
+}
+
+// ---- Lines ----
+
+// After another snapshot, or when something else is wanted to be seen.
+fn relist(m: *Model, still: bool) {
+    if m.shot == null || !m.shot.listed { return }
+    let q = &m.query.edit.line.text
+    let ask = rows.Ask { all:m.set.all,sort:m.set.sort,down:m.set.down,hold:still && long_pointed(&m.list),query:q.bytes[..q.len] }
+    let _ = rows.build(&m.lines,m.shot,&ask)
+    let r = &m.lines
+    if r.failed || !long_reordered(&m.list,r.moved[..min_i64(r.old_count,m.list.pick.rows)],r.count) { long_reset(&m.list,r.count) }
+}
+fn heading(d: *void, i: i64) -> bool {
+    let m = d as *Model
+    return i < m.lines.count && m.lines.lines[i].kind == rows.Kind.Heading
+}
+fn ask_name(d: *void, i: i64) -> *const u8 {
+    let m = d as *Model
+    if i >= m.lines.count { return "" }
+    return line_name(m,&m.lines.lines[i])
+}
+fn user_name(id: i64) -> *const u8 {
+    if id < 0 { return "–" }
+    let p = getpwuid(id as u32)
+    if p == null || p[0] == null { return "–" }
+    return p[0]
+}
+fn level_name(nice: i64) -> *const u8 {
+    match act.level_of(nice) {
+        act.Level.High => { return "High" }
+        act.Level.Low => { return "Low" }
+        act.Level.Idle => { return "When idle" }
+        _ => { return "Normal" }
+    }
+}
+fn most_of(m: *const Model, c: rows.Column) -> i64 {
+    match c {
+        rows.Column.Processor => { return threads(m)*400000 }
+        rows.Column.Graphics,rows.Column.Video => { return 1000000 }
+        rows.Column.Memory,rows.Column.Swapped => { return m.shot.pc.memory.total/2 }
+        rows.Column.CardMemory => {
+            let i = computer.main_card(&m.shot.pc)
+            if i < 0 { return 0 }
+            return m.shot.pc.cards[i].load.memory_total
+        }
+        rows.Column.Drive => { return 120000000 }
+        _ => { return 0 }
+    }
+}
+// 46 at the most, rising fast at first so that a little work can be seen.
+fn warmth(m: *const Model, c: rows.Column, v: i64) -> u8 {
+    if v <= 0 { return 0u8 }
+    let most = most_of(m,c)
+    if !m.set.colored || most <= 0 { return 1u8 }
+    let part = min_i64(10000,v*100/max_i64(1,most/100))
+    var root = 0
+    while (root+1)*(root+1) <= part { root += 1 }
+    return max_i64(1,46*root/100) as u8
+}
+fn cell(m: *Model, l: *const rows.Line, c: rows.Column, t: *txt.Text) -> bool {
+    let v = rows.value(l,m.shot,c)
+    match c {
+        rows.Column.Processor => { let n = share(m,v); says.tenths(t,n); return n > 0 }
+        rows.Column.Memory,rows.Column.Swapped,rows.Column.CardMemory => { says.size(t,v); return v > 0 }
+        rows.Column.Graphics,rows.Column.Video => { var n = v; if v > 0 { n = (v+500)/1000 }; says.percent(t,n); return n >= 5 }
+        rows.Column.Drive => { says.rate(t,v); return v >= 512 }
+        rows.Column.Threads => { if v > 0 { words.count(t,v) } else { says.unknown(t) }; return false }
+        rows.Column.Number => { if l.row >= 0 { txt.add_number(t,v) }; return false }
+        rows.Column.User => { if l.row >= 0 { txt.add(t,user_name(v)) }; return false }
+        rows.Column.Priority => { if l.row >= 0 { txt.add(t,level_name(v)) }; return false }
+        rows.Column.App => { let a = app_of(m,l); if a != null { txt.add(t,&a.name) }; return false }
+        _ => { return false }
+    }
+}
+const SILENT = "does not answer"
+// The small words behind a name.
+fn note(m: *Model, l: *const rows.Line, t: *txt.Text) {
+    if l.kind == rows.Kind.Heading { if l.group != owner.Group.System { words.count(t,l.v.count) }; return }
+    if l.kind == rows.Kind.Program || l.kind == rows.Kind.Itself {
+        let q = &m.shot.rows[l.row]
+        if q.state == 'T' { txt.add(t,"paused"); return }
+        if q.state == 'Z' { txt.add(t,"has ended"); return }
+        if l.kind == rows.Kind.Program { txt.add(t,&q.words) }
+        return
+    }
+    let a = app_of(m,l)
+    if a == null || l.kind != rows.Kind.App { return }
+    let first = main_row(m,l)
+    if first != null && first.state == 'T' { txt.add(t,"paused"); return }
+    // It stays in the kernel's list until the program that started it asks how it went.
+    if first != null && first.state == 'Z' && a.count == 1 { txt.add(t,"has ended"); return }
+    if a.quiet { txt.add(t,SILENT); return }
+    if a.how == owner.How.Steam { txt.add(t,"from Steam"); return }
+    if a.terminal && a.count > 1 {
+        // What works in it, not the terminal and not the shell.
+        var best = -1
+        for i in 0..m.shot.row_count {
+            let q = &m.shot.rows[i]
+            if q.app != l.app || q.up < 0 || m.shot.rows[q.up].app != l.app || q.cpu < 5000 { continue }
+            if best < 0 || q.cpu > m.shot.rows[best].cpu { best = i }
+        }
+        if best >= 0 {
+            // The command that was typed: the one below the shell.
+            var deep = 0
+            var i = best
+            while m.shot.rows[i].up >= 0 && m.shot.rows[m.shot.rows[i].up].app == l.app && deep < 200 { i = m.shot.rows[i].up; deep += 1 }
+            i = best
+            for k in 0..deep-2 { i = m.shot.rows[i].up }
+            let q = &m.shot.rows[i]
+            if q.title[0] != 0 { txt.add(t,&q.title) } else { txt.add(t,&q.comm) }
+            if q.words[0] != 0 { txt.add(t," "); txt.add(t,&q.words) }
+            return
+        }
+    }
+    if a.count > 1 { words.count(t,a.count); txt.add(t," programs") }
+}
+fn ask(d: *void, i: i64, r: *LongRow) {
+    let m = d as *Model
+    if i >= m.lines.count || m.shot == null { r.name = ""; return }
+    let l = &m.lines.lines[i]
+    r.name = line_name(m,l)
+    var t = txt.Text { at:&m.note,room:256 }
+    m.note[0] = 0
+    note(m,l,&t)
+    r.note = &m.note
+    r.bad = l.kind == rows.Kind.App && str_equal(&m.note,SILENT)
+    if l.kind == rows.Kind.Heading { return }
+    r.level = l.level
+    r.opens = l.opens
+    r.open = l.open
+    if l.kind == rows.Kind.App {
+        let a = app_of(m,l)
+        r.icon = icon_of(a)
+        let p = look_of(m,a)
+        if p != null && m.w != null { let pic = kit.row_picture(m.w,p); if pic != null { r.picture = pic } }
+    }
+    else if l.kind == rows.Kind.Ended { r.icon = icons.Icon.Clock }
+    else if l.kind == rows.Kind.Rest { r.icon = icons.Icon.Bolt }
+    else if m.shot.rows[l.row].window >= 0 { r.icon = icons.Icon.Windows }
+    else if !m.set.all { r.icon = icons.Icon.Run }
+    for j in 0..m.column_count {
+        var c = txt.Text { at:&m.cells[j],room:48 }
+        m.cells[j][0] = 0
+        let more = cell(m,l,m.columns[j],&c)
+        r.cells[j] = &m.cells[j]
+        if more { r.heat[j] = warmth(m,m.columns[j],rows.value(l,m.shot,m.columns[j])) }
+    }
+}
+fn total(m: *Model, c: rows.Column, t: *txt.Text) -> bool {
+    let p = &m.shot.pc
+    match c {
+        rows.Column.Processor => { says.percent(t,busy_share(m,p.busy)) }
+        rows.Column.Memory => { if !p.memory_known { return false }; says.percent(t,past.used(&p.memory)*1000/max_i64(1,p.memory.total)) }
+        rows.Column.Swapped => { says.size(t,p.memory.swap-p.memory.swap_free) }
+        rows.Column.Graphics => { let i = computer.main_card(p); if i < 0 { return false }; says.percent(t,p.cards[i].load.busy) }
+        rows.Column.Video => { let i = computer.main_card(p); if i < 0 { return false }; says.percent(t,p.cards[i].load.video) }
+        rows.Column.CardMemory => { let i = computer.main_card(p); if i < 0 { return false }; says.size(t,p.cards[i].load.memory) }
+        rows.Column.Drive => { var w: i64; let r = computer.traffic(p,&w); if r < 0 { says.rate(t,r) } else { says.rate(t,r+max_i64(0,w)) } }
+        _ => { return false }
+    }
+    return true
+}
+fn numeric(c: rows.Column) -> bool { return c != rows.Column.App && c != rows.Column.User && c != rows.Column.Name && c != rows.Column.Priority }
+fn list(m: *Model, w: *kit.Window, room: Box) {
+    let own = kit.many[LongColumn](w,m.column_count+1)
+    if own.len == 0 { return }
+    own[0] = LongColumn { name:"Name",sort:arrow(m,rows.Column.Name) }
+    for i in 0..m.column_count {
+        let c = m.columns[i]
+        own[i+1] = LongColumn { name:head(c),width:usual_width(c),trailing:numeric(c),sort:arrow(m,c) }
+        var t = txt.Text { at:&m.totals[i],room:32 }
+        if m.shot != null && total(m,c,&t) { own[i+1].total = &m.totals[i] }
+    }
+    // The height of the header stays when no column has a sum.
+    var some = false
+    for &q in own { if q.total != null { some = true } }
+    if m.column_count > 0 && !some { own[m.column_count].total = "" }
+    var none = "Nothing found"
+    if m.query.edit.line.text.len == 0 { none = "Reading…" }
+    if m.lines.failed { none = "There is not enough memory for the list" }
+    let spec = LongSpec { name:"Apps",count:m.lines.count,ask:ask,data:m as *void,name_of:ask_name,columns:own,heading:heading,tree:!m.set.all,
+        movable:!m.set.all,head_menu:true,single:true,empty:none }
+    kit.long_list(w,Id.List,room,&spec,&m.list)
+}
+fn arrow(m: *const Model, c: rows.Column) -> LongSort {
+    if m.set.sort != c { return LongSort.None }
+    if m.set.down { return LongSort.Down }
+    return LongSort.Up
+}
+fn sort_by(m: *Model, column: i64) {
+    var c = rows.Column.Name
+    if column > 1 && column-2 < m.column_count { c = m.columns[column-2] }
+    if c == m.set.sort { m.set.down = !m.set.down } else { m.set.sort = c; m.set.down = numeric(c) }
+    relist(m,false)
+}
+
+// ---- Status ----
+
+fn status(m: *Model, w: *kit.Window, room: *Box) {
+    var b: [160]u8
+    var t = txt.Text { at:&b,room:160 }
+    if m.shot != null && m.shot.listed {
+        words.many(&t,m.lines.apps,"app","apps"); txt.add(&t,", "); words.many(&t,m.lines.programs,"program","programs")
+    }
+    let ends = kit.many[*const u8](w,2)
+    ends[0] = up_for(m,w)
+    ends[1] = reads(m)
+    layouts.status(w,Id.Status,room,kit.text(w,b[..t.len]),ends)
+}
+fn up_for(m: *const Model, w: *kit.Window) -> *const u8 {
+    if m.shot == null || m.shot.pc.since.up < 0 { return "" }
+    return joined(w,"Up for ",said(w,says.lasts,m.shot.pc.since.up),"")
+}
+fn reads(m: *const Model) -> *const u8 {
+    match m.set.every {
+        500 => { return "Reads twice a second" }
+        2000 => { return "Reads every 2 seconds" }
+        5000 => { return "Reads every 5 seconds" }
+        _ => { return "Reads every second" }
+    }
+}
+
+// ---- Details ----
+
+const ASIDE = 300
+fn found_by(h: owner.How) -> *const u8 {
+    match h {
+        owner.How.You => { return "Your own word" }
+        owner.How.Steam => { return "Steam number" }
+        owner.How.Window => { return "Window" }
+        owner.How.Sandbox => { return "Its package" }
+        owner.How.Group => { return "systemd" }
+        owner.How.Started => { return "What started it" }
+        owner.How.File => { return "Program file" }
+        owner.How.Alone => { return "Nothing, it stands alone" }
+        _ => { return "Its parent" }
+    }
+}
+fn kind_of(m: *const Model, l: *const rows.Line) -> *const u8 {
+    let a = app_of(m,l)
+    if l.kind == rows.Kind.Ended { return "Already gone, counted by their parent" }
+    if l.kind == rows.Kind.Rest { return "Interrupts and what nobody claims" }
+    if l.kind != rows.Kind.App { return "Program" }
+    if a.how == owner.How.Steam { return "Game, started by Steam" }
+    if a.group == owner.Group.System { return "Part of the system" }
+    if a.group == owner.Group.Background { return "In the background" }
+    return "App"
+}
+struct FactList { names: [16]*const u8, values: [16]*const u8, count: i64 }
+fn fact(f: *FactList, name: *const u8, value: *const u8) {
+    if f.count == 16 || value == null || value[0] == 0 { return }
+    f.names[f.count] = name; f.values[f.count] = value; f.count += 1
+}
+fn facts(m: *Model, w: *kit.Window, l: *const rows.Line, f: *FactList) {
+    let a = app_of(m,l)
+    let s = m.shot
+    if l.v.memory >= 0 {
+        var v = l.v.memory
+        // With its part of what is shared, for the app whose memory was counted exactly.
+        if l.kind == rows.Kind.App && s.exact[0] != 0 && str_equal(&s.exact,&a.key) && s.fair > 0 { v = s.fair }
+        fact(f,"Memory",said(w,says.size,v))
+    }
+    if l.kind == rows.Kind.App && s.exact[0] != 0 && str_equal(&s.exact,&a.key) && s.swapped >= 0 { fact(f,"Swapped out",said(w,says.size,s.swapped)) }
+    if l.v.card >= 0 { fact(f,"Video memory",said(w,says.size,l.v.card)) }
+    if l.v.drive >= 0 { fact(f,"Disk",said(w,says.rate,l.v.drive)) }
+    var b: [96]u8
+    var t = txt.Text { at:&b,room:96 }
+    if l.v.count > 1 { words.count(&t,l.v.count); txt.add(&t,", "); words.many(&t,l.v.threads,"thread","threads"); fact(f,"Programs",kit.text(w,b[..t.len])) }
+    else if l.v.threads > 0 { fact(f,"Threads",said(w,words.count,l.v.threads)) }
+    let q = main_row(m,l)
+    if q == null { return }
+    if s.pc.since.up >= 0 { fact(f,"Running for",said(w,says.lasts,max_i64(0,s.pc.since.up-q.start/100))) }
+    if l.kind != rows.Kind.App { fact(f,"Number",said(w,txt.add_number,q.pid)); fact(f,"User",kit.text(w,plain(user_name(q.user)))) }
+    fact(f,"Priority",level_name(q.nice))
+    if a != null && a.group != owner.Group.System { fact(f,"Found by",found_by(a.how)) }
+    if q.file[0] != 0 { fact(f,"File",&q.file) }
+    if l.kind != rows.Kind.App && q.words[0] != 0 { fact(f,"Command",&q.words) }
+}
+fn plain(s: *const u8) -> []const u8 { return s[..str_len(s)] }
+fn small_chart(m: *Model, w: *kit.Window, id: Id, box: Box, y: *i64, name: *const u8, value: *const u8, s: *const history.Series, most: i64) {
+    let line = 22
+    var row = Box { x:box.x,y:*y,w:box.w,h:line }
+    layouts.mark(w,row,layouts.Mark { name:name,style:TypeRole.Body,tone:layouts.Tone.Face })
+    let wide = layouts.measure(w,value,TypeRole.Emphasis,0).w+1
+    layouts.mark(w,layouts.part_at(w,row,row.w-wide,row.y,wide,line),layouts.Mark { name:value,style:TypeRole.Emphasis,tone:layouts.Tone.Face })
+    let out = kit.many[i64](w,history.POINTS)
+    if s != null { let _ = history.read(s,0,m.past.at,false,out) } else { for &v in out { *v = history.GAP } }
+    // A small number still shows how it moves, but never as if it were everything.
+    var top = max_i64(most/10,charts.round_up(charts.greatest(out)))
+    top = min_i64(most,top)
+    let c = charts.Chart { name:name,value:value,first:out,most:top,bare:true }
+    charts.chart(w,id,Box { x:box.x,y:*y+line+4,w:box.w,h:44 },&c)
+    *y += line+4+44+12
+}
+fn aside(m: *Model, w: *kit.Window, room: *Box) {
+    if !m.set.details || room.w < ASIDE+360 { return }
+    kit.pane(w)
+    let box = kit.cut_end(w,room,ASIDE)
+    layouts.ground(w,box,layouts.Ground { tone:layouts.Tone.Face,start:true })
+    let l = chosen(m)
+    if l == null || l.kind == rows.Kind.Heading {
+        let h = layouts.measure(w,"Choose an app to see more about it.",TypeRole.Body,ASIDE-64).h
+        layouts.mark(w,layouts.part_at(w,box,32,box.y+(box.h-h)/2,ASIDE-64,h),layouts.Mark { name:"Choose an app to see more about it.",style:TypeRole.Body,ink:layouts.Ink.Sub,tone:layouts.Tone.Face,wrap:true,center:true })
+        return
+    }
+    var f: FactList
+    facts(m,w,l,&f)
+    let a = app_of(m,l)
+    var inner = Box { x:box.x+16,y:box.y,w:box.w-32,h:box.h }
+    let foot = kit.cut_bottom(w,&inner,kit.line(w)+32)
+    let label_wide = 92
+    var high = 16+44+13+2*82
+    let value_wide = inner.w-label_wide-10
+    let highs = kit.many[i64](w,f.count)
+    for i in 0..f.count {
+        highs[i] = 0
+        if str_equal(f.names[i],"File") { highs[i] = layouts.measure(w,"Ag",TypeRole.Body,0).h }
+        else { highs[i] = min_i64(100,max_i64(layouts.measure(w,f.values[i],TypeRole.Body,value_wide).h,layouts.measure(w,f.names[i],TypeRole.Body,label_wide).h)) }
+        high += highs[i]+8
+    }
+    let clip = Box { x:box.x+1,y:inner.y,w:box.w-1,h:inner.h }
+    let b = kit.begin_scroll(w,Id.AsideId,clip,"Details",high,&m.aside)
+    var y = b.y+16
+    let at_ = Box { x:box.x+16,y:y,w:inner.w,h:44 }
+    let p = look_of(m,a_or(a))
+    let picture = layouts.part_at(w,at_,0,y,44,44)
+    if l.kind == rows.Kind.App && p != null && (p.picture != null || p.icon_path[0] != 0) { kit.icon(w,picture,p) }
+    else {
+        var icon = icons.Icon.Run as i64
+        if a != null && l.kind == rows.Kind.App { icon = icon_of(a) }
+        layouts.mark(w,layouts.part_at(w,at_,6,y+6,32,32),layouts.Mark { icon:icon,ink:layouts.Ink.Sub,tone:layouts.Tone.Face })
+    }
+    let name = kit.text(w,plain(line_name(m,l)))
+    layouts.mark(w,layouts.part_at(w,at_,56,y,inner.w-56,24),layouts.Mark { name:name,style:TypeRole.Module,tone:layouts.Tone.Face })
+    layouts.speak(w,Id.AsideId,1,at.NativeRole.Heading,name,Box { x:at_.x+56,y:y,w:inner.w-56,h:24 })
+    layouts.mark(w,layouts.part_at(w,at_,56,y+24,inner.w-56,20),layouts.Mark { name:kind_of(m,l),style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Face })
+    y += 44+13
+    let line = Box { x:at_.x,y:y,w:inner.w,h:1 }
+    let own = past.own_of(&m.past,l.key,false)
+    var cpu: *const history.Series
+    var draw: *const history.Series
+    if own != null { cpu = &own.cpu; draw = &own.draw }
+    let one = said(w,says.tenths,share(m,l.v.cpu))
+    small_chart(m,w,Id.AsideOne,line,&y,"Processor",one,cpu,threads(m)*1000000)
+    var d = l.v.draw
+    if d > 0 { d = (d+500)/1000 }
+    small_chart(m,w,Id.AsideTwo,line,&y,"Graphics",said(w,says.percent,d),draw,1000000)
+    for i in 0..f.count {
+        layouts.mark(w,layouts.part_at(w,line,0,y,label_wide,highs[i]),layouts.Mark { name:f.names[i],style:TypeRole.Body,ink:layouts.Ink.Sub,tone:layouts.Tone.Face,wrap:true })
+        let r = layouts.part_at(w,line,label_wide+10,y,value_wide,highs[i])
+        var value = f.values[i]
+        if str_equal(f.names[i],"File") { value = end_of(w,value,value_wide) }
+        layouts.mark(w,r,layouts.Mark { name:value,style:TypeRole.Body,tone:layouts.Tone.Face,wrap:!str_equal(f.names[i],"File") })
+        layouts.speak(w,Id.Fact,i+1,at.NativeRole.Label,joined(w,f.names[i],": ",f.values[i]),r)
+        y += highs[i]+8
+    }
+    kit.end_scroll(w)
+    let half = (inner.w-8)/2
+    let why = may_not_end(m,l)
+    var pause = "Pause"
+    if paused(m,l) { pause = "Go on" }
+    kit.button(w,Id.Pause,layouts.part_at(w,foot,0,foot.y+16,half,kit.line(w)),PushButton { name:pause },may_not_pause(m,l))
+    kit.place_button(w,kit.key(Id.End,2),layouts.part_at(w,foot,half+8,foot.y+16,half,kit.line(w)),PushButton { name:end_name(l) },why)
+}
+var no_app: owner.App
+fn a_or(a: *const owner.App) -> *const owner.App { if a == null { return &no_app }; return a }
+// A path keeps its end: "…/harbour/Harbour.exe".
+fn end_of(w: *kit.Window, s: *const u8, wide: i64) -> *const u8 {
+    if layouts.measure(w,s,TypeRole.Body,0).w <= wide { return s }
+    let n = str_len(s)
+    var i = 0
+    while i < n {
+        i += 1
+        while i < n && s[i] != '/' { i += 1 }
+        let out = joined(w,"…",s+i,"")
+        if i >= n || layouts.measure(w,out,TypeRole.Body,0).w <= wide { return out }
+    }
+    return s
+}
+
+// ---- What may be done to a line ----
+
+fn end_name(l: *const rows.Line) -> *const u8 {
+    if l != null && (l.kind == rows.Kind.Program || l.kind == rows.Kind.Itself) { return "End program" }
+    return "End app"
+}
+// Why not, or null.
+fn may_not_end(m: *const Model, l: *const rows.Line) -> *const u8 {
+    if l == null || l.kind == rows.Kind.Heading { return "Choose an app first" }
+    if l.kind == rows.Kind.Ended { return "These have ended already" }
+    if l.kind == rows.Kind.Rest { return "This is not a program" }
+    let a = app_of(m,l)
+    if a == null { return "It has gone" }
+    if str_equal(&a.key,"kernel") { return "This is a part of Linux" }
+    if l.kind == rows.Kind.App && str_equal(&a.key,"services") { return "Open it and choose one program" }
+    let q = main_row(m,l)
+    if q == null { return "It has gone" }
+    if !q.mine { return "It belongs to another user" }
+    return null
+}
+fn may_not_pause(m: *const Model, l: *const rows.Line) -> *const u8 {
+    let why = may_not_end(m,l)
+    if why != null { return why }
+    let a = app_of(m,l)
+    // Nobody could tell it to go on.
+    if a != null && str_equal(&a.key,"desktop") { return "The desktop would stand still" }
+    let q = main_row(m,l)
+    if q.pid == @syscall(39) { return "This is the Task Manager" }
+    return null
+}
+fn paused(m: *const Model, l: *const rows.Line) -> bool {
+    let q = main_row(m,l)
+    return q != null && q.state == 'T'
+}

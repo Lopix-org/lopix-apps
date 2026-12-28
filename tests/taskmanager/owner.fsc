@@ -1,0 +1,188 @@
+// Which app a program belongs to, on written lists: no /proc, no X server, no entry of
+// this computer.
+import std.io
+import std.mem
+import lopix.x11.clients as clients
+import shared.text as txt
+import taskmanager.ledger as ledger
+import taskmanager.names as names
+import taskmanager.owner as owner
+
+const ME = 1000
+var failed: bool
+var e: names.Entries
+var w: clients.Clients
+var o: owner.Owners
+var list: [64]ledger.Program
+var notes: [64]owner.Facts
+var b: ledger.Bank
+var word: owner.Word
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("owner: FAIL ")
+    io_println(what)
+    failed = true
+}
+fn say(s: *const u8, out: []u8) { names.copy(s,out) }
+fn entry(id: *const u8, name: *const u8, line: *const u8) -> *names.Entry {
+    var one: names.Entry
+    say(name,one.name[..])
+    names.command(line,&one)
+    check(names.named(id,&one) && names.add(&e,&one),"entry")
+    return &e.list[e.count-1]
+}
+// Numbers go up, parents are there already.
+fn program(pid: i64, parent: i64, name: *const u8, file: *const u8) -> *owner.Facts {
+    let q = &list[b.count]
+    let f = &notes[b.count]
+    *q = ledger.Program { up:ledger.place(&b,parent),cpu:1000,late:0,taken:-1,written:-1,draw:-1,video:-1,card_memory:-1,swapped:-1,note:f as *void }
+    q.p.pid = pid
+    q.p.parent = parent
+    q.p.own = 10
+    say(name,q.p.name[..])
+    *f = owner.Facts { user:ME }
+    say(name,f.comm[..]); say(name,f.title[..]); say(file,f.file[..])
+    b.count += 1
+    return f
+}
+fn window(pid: i64, class: *const u8) -> *clients.Client {
+    let c = &w.list[w.count]
+    *c = clients.Client { window:w.count as u32+1,pid:pid }
+    say(class,c.class[..])
+    w.count += 1
+    return c
+}
+fn fresh() { b = ledger.Bank { list:&list,room:64 }; w.count = 0; let _ = program(1,0,"systemd","/usr/lib/systemd/systemd"); notes[0].user = 0 }
+fn decide() { check(owner.decide(&o,&b,&e,&w),"decide") }
+fn app(pid: i64) -> *owner.App { return &o.apps[o.of[ledger.place(&b,pid)]] }
+fn is(pid: i64, key: *const u8, how: owner.How, what: *const u8) {
+    let a = app(pid)
+    if str_equal(&a.key,key) && a.how == how { return }
+    io_print("got "); io_print(&a.key); io_print(" "); io_print_i64(a.how as i64); io_println("")
+    check(false,what)
+}
+
+fn entries() {
+    entry("org.mozilla.firefox.desktop","Firefox","/usr/lib/firefox/firefox %u")
+    let c = entry("mail-app.desktop","Web mail","firefox --app=https://mail")
+    entry("org.lopix.Larp.desktop","Larp","larp")
+    e.list[2].terminal = true
+    let v = entry("vim.desktop","Vim","vim %F"); v.inside = true
+    entry("steam.desktop","Steam","env A=1 /usr/bin/steam %U")
+    entry("Harbour Lights.desktop","Harbour Lights","steam steam://rungameid/440")
+    let g = entry("gimp.desktop","GIMP","gimp-3.0 %U"); say("Gimp",g.class[..])
+    entry("org.kde.kate.desktop","Kate","kate -b %U")
+    entry("com.example.Notes.desktop","Notes","/usr/bin/flatpak run --branch=stable com.example.Notes")
+    check(str_equal(&e.list[0].program,"firefox") && !e.list[0].special && e.list[1].special,"what an entry starts")
+    check(str_equal(&e.list[4].program,"steam") && str_equal(&e.list[5].steam,"440"),"settings in front, a game of Steam")
+    var out: [128]u8
+    check(names.by_unit(&e,"app-gnome-org.mozilla.firefox-1234.scope",out[..]) == 0,"group with a desktop in front")
+    check(names.by_unit(&e,"app-org.kde.kate@3689bfc95c014e26.service",out[..]) == 7,"group with an @")
+    check(names.by_unit(&e,"app-com.example.Thing\\x2dTwo-99.scope",out[..]) < 0 && str_equal(&out,"com.example.Thing-Two"),"group without an entry")
+    check(names.by_class(&e,"Gimp","gimp") == 6 && names.by_class(&e,"firefox","Navigator") == 0,"window classes")
+    check(names.by_program(&e,"vim") < 0 && names.by_program(&e,"flatpak") < 0,"what runs in a terminal or for others is no proof")
+    check(names.by_file(&e,"/usr/share/applications/vim.desktop") == 3 && names.by_file(&e,"/x/vim") < 0,"file of an entry")
+}
+fn terminals() {
+    fresh()
+    let _ = program(10,1,"lopix-shell","/usr/bin/lopix-shell"); let _ = program(20,10,"larp","/usr/bin/larp"); let _ = program(21,20,"fish","/usr/bin/fish")
+    let _ = program(22,21,"make","/usr/bin/make"); let _ = program(23,21,"vim","/usr/bin/vim"); let _ = program(24,21,"gimp-3.0","/usr/bin/gimp-3.0")
+    let _ = program(25,24,"script-fu","/usr/lib/gimp/script-fu"); let _ = program(26,21,"firefox","/usr/lib/firefox/firefox"); let _ = program(27,21,"odd","/home/me/odd")
+    window(20,"org.lopix.Larp"); window(24,"Gimp"); window(27,"Oddity")
+    decide()
+    is(10,"desktop",owner.How.Group,"the shell is the desktop")
+    is(20,"entry:org.lopix.Larp",owner.How.Window,"a terminal")
+    check(app(22) == app(20) && app(23) == app(20) && app(26) == app(20),"commands stay in their terminal")
+    is(24,"entry:gimp",owner.How.Window,"but not one with its own window and entry")
+    check(app(25) == app(24),"nor what that one starts")
+    is(27,"window:Oddity",owner.How.Window,"nor a window that nobody knows")
+    check(app(20).group == owner.Group.Apps && app(10).group == owner.Group.System && app(20).count == 5,"groups and counts")
+    check(app(20).cpu == 5000 && app(20).memory == 50 && app(20).taken == ledger.UNKNOWN,"sums, and what nobody may know")
+}
+fn steam() {
+    fresh()
+    let unit = "app-steam@eb56216b.service"
+    let s = program(10,1,"steam","/home/me/.steam/steam"); say(unit,s.unit[..]); s.part = owner.Part.App
+    let c = program(11,10,"reaper","/home/me/reaper"); say(unit,c.unit[..]); say("440",c.steam[..])
+    let d = program(12,11,"Harbour.exe","/usr/bin/wine"); say(unit,d.unit[..]); say("440",d.steam[..])
+    let u = program(13,10,"reaper","/home/me/reaper"); say(unit,u.unit[..]); say("570",u.steam[..])
+    window(12,"steam_app_440")
+    decide()
+    is(10,"entry:steam",owner.How.Group,"Steam itself")
+    is(12,"steam:440",owner.How.Steam,"a game leaves Steam's row")
+    check(app(11) == app(12) && str_equal(&app(12).name,"Harbour Lights") && app(12).group == owner.Group.Apps,"with all of its programs and its name")
+    check(app(10).group == owner.Group.Background,"Steam without a window is in the background")
+    is(13,"steam:570",owner.How.Steam,"a game without an entry")
+}
+fn groups() {
+    fresh()
+    let a = program(10,1,"firefox","/usr/lib/firefox/firefox"); say("app-org.mozilla.firefox@1a.service",a.unit[..]); a.part = owner.Part.App
+    let c = program(11,10,"kate","/usr/bin/kate"); say("app-org.mozilla.firefox@1a.service",c.unit[..]); c.part = owner.Part.App
+    let f = program(12,10,"Web Content","/usr/lib/firefox/firefox"); say("app-org.mozilla.firefox@1a.service",f.unit[..])
+    let h = program(13,1,"ficsh-studio","/opt/ficsh-studio"); say("ficsh-studio.service",h.unit[..]); h.part = owner.Part.App
+    let n = program(14,1,"notes","/app/bin/notes"); say("com.example.Notes",n.box[..])
+    let p = program(15,1,"pipewire","/usr/bin/pipewire"); p.part = owner.Part.Desktop
+    let k = program(16,1,"kaccess","/usr/bin/kaccess"); k.part = owner.Part.Desktop
+    let d = program(17,1,"NetworkManager","/usr/bin/NetworkManager"); d.user = 0; d.part = owner.Part.Services
+    let t = program(18,10,"started","/usr/bin/started"); say("gimp.desktop",t.started[..])
+    let q = program(19,1,"worker","/usr/bin/worker")
+    let z = program(20,1,"python3","/usr/bin/python3"); say("sync.py",z.title[..]); z.script = true
+    decide()
+    is(10,"entry:org.mozilla.firefox",owner.How.Group,"systemd group")
+    is(11,"entry:org.kde.kate",owner.How.File,"an app that another app started, by its file")
+    check(app(12) == app(10),"a helper stays with its app")
+    is(13,"unit:ficsh-studio",owner.How.Group,"a service of yours without an entry is there, too")
+    is(14,"entry:com.example.Notes",owner.How.Sandbox,"sandbox")
+    is(15,"sound",owner.How.Group,"sound")
+    is(16,"desktop",owner.How.Group,"what the desktop runs for itself")
+    is(17,"services",owner.How.Group,"programs of the computer")
+    is(18,"entry:gimp",owner.How.Started,"what started it")
+    is(19,"file:/usr/bin/worker",owner.How.Alone,"nobody knows it")
+    is(20,"name:sync.py",owner.How.Alone,"a script is what it runs")
+    say("/usr/bin/worker",word.file[..]); say("entry:steam",word.key[..])
+    o.words = &word; o.word_count = 1
+    decide()
+    is(19,"entry:steam",owner.How.You,"your own word comes first")
+    o.word_count = 0; o.words = null
+}
+// Lines stand for the zeros between the words.
+fn part(comm: *const u8, words: *const u8, title: *const u8) {
+    var f = owner.Facts {}
+    say(comm,f.comm[..]); say(comm,f.title[..])
+    var line: [400]u8
+    let n = str_len(words)
+    for i in 0..n { line[i] = words[i]; if line[i] == '\n' { line[i] = 0 } }
+    owner.words(line[..n],&f)
+    check(str_equal(&f.title,title),title)
+}
+fn facts() {
+    var f = owner.Facts {}
+    say("python3",f.comm[..]); say("python3",f.title[..])
+    // The words of a command have a zero between them.
+    let line = [112u8,121,116,104,111,110,51,0,45,117,0,47,111,112,116,47,115,121,110,99,46,112,121,0,27,91,0]
+    owner.words(line[..],&f)
+    check(str_equal(&f.title,"sync.py") && f.script,"script")
+    check(!names.has(&f.words,"\x1b") && names.has(&f.words,"-u /opt/sync.py"),"no control letters in words")
+    part("Isolated Web Co","firefox\n-contentproc\n-isForBrowser\n-prefsHandle\n0:1\n3\ntab\n","Page (firefox)")
+    part("chrome","/opt/chrome\n--type=utility\n--utility-sub-type=audio.mojom.AudioService\n--lang=en\n","Sound (chrome)")
+    part("tab","/opt/zen/zen-bin -contentproc -isForBrowser -greomni /opt/zen/omni.ja 7 tab\n","Page (zen-bin)")
+    part("t3code","/tmp/a b/t3code --type=gpu-process --x=/a/b\n","Graphics (t3code)")
+    part("bash","bash\n-c\nrun --type=renderer\n","bash")
+    part("chrome","/opt/chrome\n--incognito\n","chrome")
+    part("sort","sort\n--type=version\n","sort")
+    f = owner.Facts {}
+    owner.group_of("/user.slice/user-1000.slice/user@1000.service/session.slice/pipewire.service",&f)
+    check(f.part == owner.Part.Desktop && str_equal(&f.unit,"pipewire.service"),"group of the desktop")
+    f = owner.Facts {}
+    owner.group_of("/user.slice/user-1000.slice/session-5.scope",&f)
+    check(f.part == owner.Part.None && f.unit[0] == 0,"a login says nothing")
+}
+fn main() -> i64 {
+    check(owner.open(&o,ME),"open")
+    entries(); terminals(); steam(); groups(); facts()
+    owner.close(&o)
+    names.close(&e)
+    if failed { return 1 }
+    io_println("owner passed")
+    return 0
+}

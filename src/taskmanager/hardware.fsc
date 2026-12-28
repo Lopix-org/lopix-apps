@@ -1,0 +1,401 @@
+// The pages about the computer: processor, memory, graphics, drives, network, sensors.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.charts as charts
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.system.memory as memory
+import lopix.system.network as network
+import lopix.system.sensors as sensors
+import lopix.theme.metrics
+import lopix.ui.layout
+import shared.text as txt
+import shared.words as words
+import taskmanager.apps as apps
+import taskmanager.computer as computer
+import taskmanager.facts as facts
+import taskmanager.history as history
+import taskmanager.model
+import taskmanager.page as page
+import taskmanager.past as past
+import taskmanager.sampler as sampler
+import taskmanager.says as says
+
+// Each chart has an id of its own.
+const CORE = 1000
+const HEAT = 2000
+
+fn processor(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let c = &m.shot.pc
+    let f = &m.s.meter.facts
+    var b: [96]u8
+    var t = txt.Text { at:&b,room:96 }
+    if f.cores > 0 { words.many(&t,f.cores,"core","cores"); txt.add(&t,", ") }
+    words.many(&t,threads(m),"thread","threads")
+    var name = &f.name as *const u8
+    if name[0] == 0 { name = "Processor" }
+    page.head(p,kit.text(w,b[..t.len]),name,facts.percent(w,c.busy))
+    page.chart_card(p,page.Line { id:Id.Chart,name:"Processor",said:facts.percent(w,c.busy),first:page.series(p,&m.past.busy),most:1000,high:168 })
+    cores(p)
+    var g: page.Facts
+    if c.speed > 0 { page.fact(&g,"Fastest core",said(w,says.speed,c.speed)) }
+    page.fact(&g,"Temperature",facts.processor_heat(m,w))
+    if c.kernel >= 0 { page.fact(&g,"Linux itself",facts.percent(w,c.kernel)) }
+    if c.pressure[0] >= 0 { page.fact(&g,"Waiting for a turn",said(w,says.tenths,(c.pressure[0]+5)/10)) }
+    if m.shot.listed {
+        page.fact(&g,"Programs",facts.number(w,m.shot.row_count))
+        var n = 0
+        for &a in m.shot.apps[..m.shot.app_count] { n += a.threads }
+        page.fact(&g,"Threads",facts.number(w,n))
+    }
+    if c.since.load[0] >= 0 { page.fact(&g,"Load, 1 / 5 / 15 min",load(w,c)) }
+    if c.since.up >= 0 { page.fact(&g,"Up for",said(w,says.lasts,c.since.up)) }
+    page.facts(p,&g)
+}
+fn load(w: *kit.Window, c: *const computer.Computer) -> *const u8 {
+    var b: [64]u8
+    var t = txt.Text { at:&b,room:64 }
+    for i in 0..3 {
+        if i > 0 { txt.add(&t," / ") }
+        let n = (c.since.load[i]+5)/10
+        txt.add_number(&t,n/10); txt.add(&t,"."); txt.add_number(&t,n%10)
+    }
+    return kit.text(w,b[..t.len])
+}
+// Every core, in as many columns as there is room for.
+fn cores(p: *page.Put) {
+    let c = &p.m.shot.pc
+    if c.core_count == 0 { return }
+    let gap = 8
+    var across = 1
+    for n in [2,4,8,16,32] { if n <= c.core_count && (p.box.w+gap)/n-gap >= 84 { across = n } }
+    let cell = (p.box.w-gap*(across-1))/across
+    let line = page.line_of(p,TypeRole.Heading)
+    let high = line+3+30+13
+    let top = p.y
+    for i in 0..c.core_count {
+        // The last one ends where the others below and above it end.
+        let x = i%across*(p.box.w+gap)/across
+        let box = page.spot(p,p.box,x,top+i/across*(high+gap),(i%across+1)*(p.box.w+gap)/across-gap-x,high)
+        let v = facts.percent(p.w,c.core[i] as i64)
+        if !p.dry {
+            layouts.ground(p.w,box,layouts.Ground { tone:layouts.Tone.Deep,card:true })
+            let b = Box { x:box.x+7,y:box.y+6,w:box.w-14,h:box.h-11 }
+            layouts.mark(p.w,page.spot(p,b,0,b.y,b.w,line),layouts.Mark { name:said(p.w,txt.add_number,c.index[i] as i64),style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+            layouts.mark(p.w,page.spot(p,b,0,b.y,b.w,line),layouts.Mark { name:v,style:TypeRole.Heading,tone:layouts.Tone.Deep,end:true })
+            let n = max_i64(0,min_i64(past.CORES-1,c.index[i] as i64))
+            page.chart(p,Box { x:b.x,y:b.y+line+3,w:b.w,h:30 },page.Line { id:CORE+i,name:joined(p.w,"Core ",said(p.w,txt.add_number,c.index[i] as i64),""),said:v,first:page.series(p,&p.m.past.core[n]),most:1000,bare:true })
+        }
+    }
+    p.y = top+(c.core_count+across-1)/across*(high+gap)-gap+page.GAP
+}
+
+// ---- Memory ----
+
+const PARTS_OF = 5
+fn part_name(i: i64) -> *const u8 {
+    let all = ["Programs","Compressed swap","Kernel","Files kept ready","Empty"]
+    return all[i]
+}
+fn part_look(i: i64) -> charts.ShareLook {
+    let all = [charts.ShareLook.Full,charts.ShareLook.Hatched,charts.ShareLook.Soft,charts.ShareLook.Quiet,charts.ShareLook.Empty]
+    return all[i]
+}
+fn part_sizes(c: *const memory.Memory) -> [PARTS_OF]i64 {
+    let q = memory.parts(c)
+    return [q.programs,q.packed,q.kernel,q.cache,q.free]
+}
+fn stack(w: *kit.Window, box: Box, c: *const memory.Memory) {
+    let v = part_sizes(c)
+    var all: [PARTS_OF]charts.Share
+    for i in 0..PARTS_OF { all[i] = charts.Share { value:v[i],look:part_look(i) } }
+    charts.shares(w,box,all[..])
+}
+fn memory_page(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let c = &m.shot.pc.memory
+    if !m.shot.pc.memory_known { page.head(p,"Memory","Linux does not say how much is used","–"); return }
+    let used = past.used(c)
+    let part = facts.percent(w,used*1000/max_i64(1,c.total))
+    page.head(p,joined(w,facts.of(w,used,c.total)," in use",""),joined(w,facts.size(w,c.available)," can still be had by programs",""),part)
+    page.chart_card(p,page.Line { id:Id.Chart,name:"Memory",said:part,first:page.series(p,&m.past.memory),most:1000,high:128 })
+    where_it_is(p,c)
+    let swap = c.swap-c.swap_free
+    var small = ""
+    var says_ = "This computer has no swap. When memory is full, Linux ends a program."
+    var value = "None"
+    if c.swap > 0 {
+        value = facts.of(w,swap,c.swap)
+        small = "on a drive"
+        says_ = "Nothing had to go there."
+        if swap > 0 { says_ = "Programs that did not use it had to give it up. Going there is slow." }
+        if c.packed_room > 0 || c.packed > 0 { small = "compressed, in memory"; if c.packed > 0 { says_ = joined(w,facts.size(w,c.packed),joined(w," of programs squeezed into ",facts.size(w,c.packed_room),""),".") } }
+    }
+    let n = m.shot.pc.pressure[1]
+    var short = "None"
+    var why = "Programs did not have to wait for memory."
+    if n > 0 { short = said(w,says.tenths,max_i64(1,(n+5)/10)); why = "So much of the time some program had to wait for memory." }
+    if n < 0 { short = "–"; why = "This Linux does not measure it." }
+    let half = p.box.w/2
+    let high = max_i64(page.level_high(p,says_,half),page.level_high(p,why,half))
+    let two = page.pair(p,high)
+    page.level(p,two.one,"Swap",small,value,swap*1000/max_i64(1,c.swap),says_)
+    page.level(p,two.two,"Shortage","last 10 s",short,n/10,why)
+}
+fn where_it_is(p: *page.Put, c: *const memory.Memory) {
+    let w = p.w
+    let v = part_sizes(c)
+    let top = page.title_high(p)
+    let line = page.line_of(p,TypeRole.Auxiliary)
+    let strong = page.line_of(p,TypeRole.Emphasis)
+    var n = 0
+    for x in v { if x > 0 { n += 1 } }
+    let inner = p.box.w-2*page.PAD
+    let across = max_i64(2,min_i64(n,inner/140))
+    let down = (n+across-1)/across
+    let b = page.card(p,page.whole(p,24+top+8+26+12+down*(line+strong+8)-8))
+    page.title(p,b,"Where it is","","")
+    if p.dry { return }
+    stack(w,Box { x:b.x,y:b.y+top+8,w:b.w,h:26 },c)
+    let cell = b.w/across
+    var i = 0
+    for k in 0..PARTS_OF {
+        if v[k] <= 0 { continue }
+        let y = b.y+top+8+26+12+i/across*(line+strong+8)
+        let x = i%across*cell
+        charts.share_dot(w,page.spot(p,b,x,y+(line-10)/2,10,10),part_look(k))
+        page.mark(p,page.spot(p,b,x+17,y,cell-22,line),layouts.Mark { name:part_name(k),style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+        page.mark(p,page.spot(p,b,x,y+line,cell-5,strong),layouts.Mark { name:facts.size(w,v[k]),style:TypeRole.Emphasis,tone:layouts.Tone.Deep })
+        page.say(p,page.spot(p,b,x,y,cell,line+strong),joined(w,part_name(k),": ",facts.size(w,v[k])),at.NativeRole.Label)
+        i += 1
+    }
+}
+
+// ---- Graphics ----
+
+fn users(p: *page.Put, what: facts.Of, r: *page.Rows) {
+    var all: [4]facts.User
+    var least = 1
+    if what == facts.Of.Graphics { least = 5000 }
+    if what == facts.Of.Drive { least = 1024 }
+    let n = facts.users(p.m.shot,what,least,all[..])
+    for u in all[..n] {
+        let a = &p.m.shot.apps[u.app]
+        var one = page.Row { icon:icon_of(a),name:&a.name }
+        let l = look_of(p.m,a)
+        if l != null && (l.picture != null || l.icon_path[0] != 0) { one.look = l }
+        match what {
+            facts.Of.Processor => { one.value = said(p.w,says.tenths,share(p.m,u.value)) }
+            facts.Of.Graphics => { one.value = facts.percent(p.w,(u.value+500)/1000); one.small = facts.size(p.w,a.card_memory) }
+            _ => { one.value = facts.rate(p.w,u.value) }
+        }
+        page.row(r,one)
+    }
+}
+fn graphics_page(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let pc = &m.shot.pc
+    let i = max_i64(0,min_i64(m.part,pc.card_count-1))
+    if pc.card_count == 0 { page.head(p,"No graphics card","Linux shows none","–"); return }
+    let c = &pc.cards[i]
+    let l = &c.load
+    if l.sleeping {
+        page.head(p,&c.name,joined(w,&c.driver,", asleep to save power",""),"–")
+        let words_ = "It is not woken just to be read. Its numbers come back when a program uses it."
+        let b = page.card(p,page.whole(p,24+page.high_of(p,words_,TypeRole.Body,p.box.w-2*page.PAD)))
+        page.mark(p,b,layouts.Mark { name:words_,style:TypeRole.Body,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,wrap:true })
+        page.say(p,b,words_,at.NativeRole.Label)
+        return
+    }
+    page.head(p,&c.name,&c.driver,facts.percent(w,l.busy))
+    page.chart_card(p,page.Line { id:Id.Chart,name:"Graphics",said:facts.percent(w,l.busy),first:page.series(p,&m.past.cards[i].busy),most:1000,high:140 })
+    var r: page.Rows
+    users(p,facts.Of.Graphics,&r)
+    let two = page.pair(p,page.rows_high(p,4))
+    does(p,two.one,i)
+    var none = "No app draws anything now."
+    if !m.shot.listed || !m.shot.rates { none = "Reading…" }
+    page.rows(p,two.two,"Who uses it",&r,none)
+    if l.memory_total > 0 { page.level(p,page.whole(p,page.level_high(p,"",p.box.w)),"Video memory","",facts.of(w,l.memory,l.memory_total),l.memory*1000/l.memory_total,"") }
+    var f: page.Facts
+    if l.speed >= 0 { page.fact(&f,"Speed now",said(w,says.mega,l.speed)) }
+    if l.heat >= 0 { page.fact(&f,"Temperature",facts.heat(m,w,l.heat,true)) }
+    let hot = facts.hottest(pc,&c.driver)
+    if hot >= 0 && pc.sensors.list[hot].value > l.heat && pc.card_count == 1 { page.fact(&f,"Hottest spot",facts.heat(m,w,pc.sensors.list[hot].value,true)) }
+    if l.power >= 0 { page.fact(&f,"Power",said(w,says.watts,l.power)) }
+    if l.fan >= 0 { page.fact(&f,"Fan",joined(w,facts.number(w,l.fan)," per minute","")) }
+    if l.memory_speed >= 0 { page.fact(&f,"Memory speed",said(w,says.mega,l.memory_speed)) }
+    if l.borrowed_total > 0 { page.fact(&f,"Of the computer’s memory",facts.size(w,l.borrowed)) }
+    page.facts(p,&f)
+}
+// Its two parts, and how busy each one is.
+fn does(p: *page.Put, box: Box, card: i64) {
+    let l = &p.m.shot.pc.cards[card].load
+    let b = page.card(p,box)
+    page.title(p,b,"What it does","","")
+    if p.dry { return }
+    let names_ = ["Drawing","Video"]
+    let v = [l.busy,l.video]
+    var y = b.y+page.title_high(p)+8
+    let label = min_i64(130,b.w/3)
+    for i in 0..2 {
+        let value = facts.percent(p.w,v[i])
+        page.mark(p,page.spot(p,b,0,y,label,page.ROW),layouts.Mark { name:names_[i],style:TypeRole.Body,tone:layouts.Tone.Deep })
+        charts.level(p.w,page.spot(p,b,label+12,y+page.ROW/2-2,b.w-label-68,4),v[i])
+        page.mark(p,page.spot(p,b,b.w-46,y,46,page.ROW),layouts.Mark { name:value,style:TypeRole.Numeric,tone:layouts.Tone.Deep,end:true })
+        page.say(p,Box { x:b.x,y:y,w:b.w,h:page.ROW },joined(p.w,names_[i],": ",value),at.NativeRole.Label)
+        y += page.ROW
+    }
+    if l.video < 0 { page.mark(p,Box { x:b.x,y:y,w:b.w,h:page.ROW },layouts.Mark { name:"The driver does not say it for video.",style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep }) }
+}
+
+// ---- Drives ----
+
+// The upper edge of a chart with traffic, and how it is said.
+fn edge_of(a: []const i64, b: []const i64, least: i64) -> i64 {
+    // Steps of 1024, so that "up to 5 MB/s" is one.
+    var most = max_i64(least,max_i64(charts.greatest(a),charts.greatest(b)))
+    var unit = 1024
+    while most >= unit*1024 { unit *= 1024 }
+    return charts.round_up((most+unit-1)/unit)*unit
+}
+fn drive_page(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let pc = &m.shot.pc
+    if pc.drive_count == 0 { page.head(p,"No drive","Linux shows none","–"); return }
+    let i = max_i64(0,min_i64(m.part,pc.drive_count-1))
+    let d = &pc.drives[i]
+    var b: [200]u8
+    var t = txt.Text { at:&b,room:200 }
+    txt.add(&t,facts.drive_kind(d.facts.kind))
+    if d.facts.size > 0 { txt.add(&t,", "); words.size(&t,d.facts.size) }
+    if d.free >= 0 { txt.add(&t,", "); words.size(&t,d.free); txt.add(&t," free") }
+    if d.main && d.facts.model[0] != 0 { txt.add(&t,", "); txt.add(&t,&d.facts.model) }
+    let now = facts.rate(w,facts.traffic(pc,i))
+    page.head(p,facts.drive_name(w,pc,i),kit.text(w,b[..t.len]),now)
+    let q = past.drive_of(&m.past,&d.name)
+    let one = page.series(p,&q.taken)
+    let two_ = page.series(p,&q.written)
+    let most = edge_of(one,two_,1048576)
+    page.chart_card(p,page.Line { id:Id.Chart,name:"Traffic",small:joined(w,"up to ",facts.rate(w,most),""),value:"",said:now,first:one,second:two_,one:"Read",two:"Written",most:most,high:140 })
+    var r: page.Rows
+    users(p,facts.Of.Drive,&r)
+    let two = page.pair(p,page.rows_high(p,4))
+    page.small_chart(p,two.one,page.Line { id:Id.Chart2,name:"Busy",small:"part of the time with work waiting",value:facts.percent(w,d.busy),said:facts.percent(w,d.busy),first:page.series(p,&q.busy),most:1000 })
+    var name = "Who uses it"
+    if pc.drive_count > 1 { name = "Who uses the drives" }
+    var none = "No app reads or writes now."
+    if !m.shot.listed || !m.shot.rates { none = "Reading…" }
+    page.rows(p,two.two,name,&r,none)
+    var f: page.Facts
+    page.fact(&f,"Reading",facts.rate(w,d.taken))
+    page.fact(&f,"Writing",facts.rate(w,d.written))
+    if d.wait >= 0 && d.requests > 0 { page.fact(&f,"Answers in",answer(w,d.wait)) }
+    if d.requests >= 0 { page.fact(&f,"Requests in a second",facts.number(w,d.requests)) }
+    if pc.drive_count == 1 { let hot = facts.hottest(pc,"nvme"); if hot >= 0 { page.fact(&f,"Temperature",facts.heat(m,w,pc.sensors.list[hot].value,true)) } }
+    page.facts(p,&f)
+}
+// Microseconds as "0.21 ms".
+fn answer(w: *kit.Window, us: i64) -> *const u8 {
+    var b: [40]u8
+    var t = txt.Text { at:&b,room:40 }
+    if us >= 10000 { words.count(&t,(us+500)/1000) }
+    else { let n = (us+5)/10; txt.add_number(&t,n/100); txt.add(&t,"."); if n%100 < 10 { txt.add(&t,"0") }; txt.add_number(&t,n%100) }
+    txt.add(&t," ms")
+    return kit.text(w,b[..t.len])
+}
+
+// ---- Network ----
+
+fn network_page(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let pc = &m.shot.pc
+    let i = computer.main_device(pc)
+    if i < 0 {
+        page.head(p,"Not connected","No cable and no Wi-Fi","0")
+    } else {
+        let d = &pc.devices[i]
+        var small = joined(w,&d.name,", connected","")
+        if d.facts.speed > 0 { small = joined(w,&d.name,joined(w,", ",said(w,says.line_speed,d.facts.speed),""),", connected") }
+        let now = facts.rate(w,facts.plus(d.received,d.sent))
+        page.head(p,facts.device_name(d),small,now)
+        let q = past.net_of(&m.past,&d.name)
+        let one = page.series(p,&q.received)
+        let two = page.series(p,&q.sent)
+        let most = edge_of(one,two,102400)
+        page.chart_card(p,page.Line { id:Id.Chart,name:"Traffic",small:joined(w,"up to ",facts.rate(w,most),""),value:"",said:now,first:one,second:two,one:"Received",two:"Sent",most:most,high:150 })
+        var f: page.Facts
+        page.fact(&f,"Receiving",facts.rate(w,d.received))
+        page.fact(&f,"Sending",facts.rate(w,d.sent))
+        page.fact(&f,"Received since start",facts.size(w,d.all_received))
+        page.fact(&f,"Sent since start",facts.size(w,d.all_sent))
+        page.facts(p,&f)
+    }
+    var r: page.Rows
+    for j in 0..pc.device_count {
+        let d = &pc.devices[j]
+        // Those without a cable or a name for people are only the inside of something.
+        if j == i || d.facts.kind == network.Kind.Other { continue }
+        var one = page.Row { icon:facts.device_icon(d),name:joined(w,facts.device_name(d)," ",&d.name),value:"Not connected" }
+        if d.facts.up { one.value = facts.rate(w,facts.plus(d.received,d.sent)); if !d.counts { one.value = joined(w,one.value,", runs through the others","") } }
+        page.row(&r,one)
+    }
+    if r.count > 0 { page.rows(p,page.whole(p,page.rows_high(p,r.count)),"Other connections",&r,"") }
+    let why = "Linux tells the network use of an app only to the administrator, so it is not shown."
+    let b = page.card(p,page.whole(p,24+page.title_high(p)+8+page.high_of(p,why,TypeRole.Auxiliary,p.box.w-2*page.PAD)))
+    page.title(p,b,"Who uses it","","")
+    let at_ = Box { x:b.x,y:b.y+page.title_high(p)+8,w:b.w,h:b.h-page.title_high(p)-8 }
+    page.mark(p,at_,layouts.Mark { name:why,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,wrap:true })
+    page.say(p,at_,why,at.NativeRole.Label)
+}
+
+// ---- Sensors ----
+
+// One of each chip that people know gets a chart. The others are rows.
+fn first_of(pc: *const computer.Computer, i: i64) -> bool {
+    let q = &pc.sensors.list[i]
+    if q.kind != sensors.Kind.Heat || !q.known { return false }
+    if !facts.processor_chip(&q.chip) && !facts.graphics_chip(&q.chip) && !facts.starts(&q.chip,"nvme") { return false }
+    for j in 0..i { let o = &pc.sensors.list[j]; if o.group == q.group && o.kind == q.kind && o.known { return false } }
+    return true
+}
+fn sensors_page(p: *page.Put) {
+    let m = p.m
+    let w = p.w
+    let pc = &m.shot.pc
+    if pc.sensors.count == 0 { page.head(p,"No sensors","Linux knows none in this computer","–"); return }
+    var heats: page.Rows
+    var fans: page.Rows
+    var power: page.Rows
+    for i in 0..pc.sensors.count {
+        let q = &pc.sensors.list[i]
+        let name = facts.sensor_name(w,q)
+        match q.kind {
+            sensors.Kind.Fan => { if q.known && q.value > 0 { page.row(&fans,page.Row { name:name,value:joined(w,facts.number(w,q.value)," per minute","") }) } }
+            sensors.Kind.Power => { if q.known { page.row(&power,page.Row { name:name,value:said(w,says.watts,q.value) }) } }
+            _ => {
+                if !q.known { continue }
+                let v = facts.heat(m,w,q.value,true)
+                if !first_of(pc,i) { page.row(&heats,page.Row { name:name,value:v }); continue }
+                var most = 100000
+                if q.limit > 40000 { most = q.limit }
+                page.small_chart(p,page.whole(p,page.small_chart_high(p,66)),page.Line { id:HEAT+i,name:name,small:&q.chip,value:v,said:v,first:page.series(p,&m.past.heat[i]),most:most })
+            }
+        }
+    }
+    if heats.count > 0 { page.rows(p,page.whole(p,page.rows_high(p,heats.count)),"Other temperatures",&heats,"") }
+    if fans.count+power.count == 0 { return }
+    let n = max_i64(1,max_i64(fans.count,power.count))
+    let two = page.pair(p,page.rows_high(p,n))
+    page.rows(p,two.one,"Fans",&fans,"No fan says how fast it is.")
+    page.rows(p,two.two,"Power",&power,"Linux tells it only to the administrator.")
+}

@@ -1,0 +1,281 @@
+// The computer as a whole: counters of lopix.system in, rates out. What cannot be
+// read is UNKNOWN. A device that is new, or was away, has no rate at first.
+import std.math
+import std.mem
+import lopix.system.drives as drives
+import lopix.system.graphics as graphics
+import lopix.system.memory as memory
+import lopix.system.mounts as mounts
+import lopix.system.network as network
+import lopix.system.nvidia as nvidia
+import lopix.system.processor as processor
+import lopix.system.reading as r
+import lopix.system.sensors as sensors
+
+const UNKNOWN = -1
+const CORES = 256
+// Dear or slow things are looked for so often.
+const LOOK_NS = 30000000000
+const HEAT_NS = 4000000000
+
+struct Drive {
+    name: [32]u8, facts: drives.Facts,
+    // Bytes and requests in a second, thousandths of the time busy, microseconds for a request.
+    taken: i64, written: i64, requests: i64, busy: i64, wait: i64,
+    // Of all its file systems together, or UNKNOWN. Main: the system is on it.
+    total: i64, free: i64, main: bool,
+}
+struct Device { name: [32]u8, facts: network.Facts, counts: bool, received: i64, sent: i64, all_received: i64, all_sent: i64 }
+struct Card { slot: [16]u8, name: [96]u8, driver: [24]u8, maker: graphics.Maker, load: graphics.Load }
+struct Computer {
+    // Thousandths of all processors.
+    busy: i64, kernel: i64,
+    core_count: i64, index: [CORES]i32, core: [CORES]i32,
+    // Hertz: the fastest one now.
+    speed: i64, since: processor.Since,
+    memory_known: bool, memory: memory.Memory,
+    // Hundredths of a percent of the last ten seconds: processor, memory, drives.
+    pressure: [3]i64,
+    drive_count: i64, drives: [drives.MOST]Drive,
+    device_count: i64, devices: [network.MOST]Device,
+    card_count: i64, cards: [graphics.MOST]Card,
+    sensors: sensors.Sensors,
+    // The same in millionths of one processor: for what no program explains.
+    worked: i64,
+}
+struct Want { cores: bool, heat: bool }
+struct Meter {
+    proc: [128]u8, sys: [128]u8, page: r.Page,
+    facts: processor.Facts,
+    at: i64, looked: i64, heated: i64,
+    now_times: processor.Processors, old_times: processor.Processors, times: bool,
+    now_drives: drives.Drives, old_drives: drives.Drives,
+    now_net: network.Devices, old_net: network.Devices,
+    places: mounts.Mounts,
+    cards: graphics.Cards, nvidia: nvidia.Library, tried: bool, since: [graphics.MOST]u64,
+    found: sensors.Sensors,
+}
+fn open(m: *Meter, proc: *const u8, sys: *const u8) -> bool {
+    if str_len(proc) > 100 || str_len(sys) > 100 { return false }
+    mem_copy_bytes(&m.proc,proc,str_len(proc)+1)
+    mem_copy_bytes(&m.sys,sys,str_len(sys)+1)
+    let _ = processor.facts(&m.page,proc,&m.facts)
+    return true
+}
+// After a pause the next reading is the first one.
+fn rest(m: *Meter) { m.at = 0 }
+fn per_second(old: i64, new: i64, ns: i64) -> i64 { return r.rate(old,new,ns) }
+
+fn step(m: *Meter, now: i64, want: Want, out: *Computer) {
+    let ns = now-m.at
+    let again = m.at != 0 && ns > 0
+    let look = m.looked == 0 || now-m.looked >= LOOK_NS
+    if look {
+        m.looked = now
+        let _ = mounts.read(&m.page,&m.proc,&m.sys,&m.places)
+        graphics.find(&m.page,&m.sys,&m.cards)
+        for &c in m.cards.list[..m.cards.count] { graphics.call(c,"/usr/share/libdrm/amdgpu.ids","/usr/share/hwdata/pci.ids") }
+        sensors.find(&m.sys,&m.found)
+        m.heated = 0
+    }
+    processors(m,want.cores,again,ns,out)
+    out.memory_known = memory.read(&m.page,&m.proc,&m.sys,&out.memory)
+    out.pressure[0] = processor.pressure(&m.proc,"cpu")
+    out.pressure[1] = processor.pressure(&m.proc,"memory")
+    out.pressure[2] = processor.pressure(&m.proc,"io")
+    all_drives(m,ns,again,look,out)
+    all_devices(m,ns,again,out)
+    all_cards(m,out)
+    if m.heated == 0 || want.heat || now-m.heated >= HEAT_NS {
+        m.heated = now
+        for i in 0..m.found.count { sensors.read(&m.found.list[i]) }
+    }
+    out.sensors = m.found
+    m.at = now
+}
+fn processors(m: *Meter, every: bool, again: bool, ns: i64, out: *Computer) {
+    m.old_times = m.now_times
+    let had = m.times && again
+    m.times = processor.read(&m.page,&m.proc,every,&m.now_times)
+    out.busy = UNKNOWN
+    out.kernel = UNKNOWN
+    out.worked = 0
+    out.core_count = 0
+    out.speed = UNKNOWN
+    let _ = processor.since(&m.proc,&out.since)
+    if !m.times { return }
+    let new = &m.now_times
+    let old = &m.old_times
+    if had {
+        out.busy = processor.busy(&old.whole,&new.whole,m.facts.threads,ns)
+        out.kernel = processor.in_kernel(&old.whole,&new.whole)
+        out.worked = max_i64(0,out.busy)*m.facts.threads*1000
+    }
+    for i in 0..min_i64(new.count,CORES) {
+        out.index[i] = new.index[i]
+        out.core[i] = UNKNOWN as i32
+        // The same place most of the time. One may have been switched off meanwhile.
+        for j in 0..old.count {
+            let k = (i+j)%old.count
+            if old.index[k] == new.index[i] { if had { out.core[i] = processor.busy(&old.core[k],&new.core[i],1,ns) as i32 }; break }
+        }
+        out.core_count += 1
+    }
+    // Asking every core for its speed is dear on a big machine.
+    var most = min_i64(m.facts.threads,16)
+    if every { most = min_i64(m.facts.threads,64) }
+    for i in 0..most { out.speed = max_i64(out.speed,processor.speed(&m.sys,i)) }
+}
+fn all_drives(m: *Meter, ns: i64, again: bool, look: bool, out: *Computer) {
+    m.old_drives = m.now_drives
+    out.drive_count = 0
+    if !drives.read(&m.page,&m.proc,&m.now_drives) { m.now_drives.count = 0; return }
+    for i in 0..m.now_drives.count {
+        let d = &m.now_drives.list[i]
+        let q = &out.drives[i]
+        let known = str_equal(&q.name,&d.name)
+        if !known { *q = Drive {}; mem_copy_bytes(&q.name,&d.name,32) }
+        if !known || look || q.facts.size == 0 { drives.facts(&m.sys,&d.name,&q.facts) }
+        q.taken = UNKNOWN; q.written = UNKNOWN; q.requests = UNKNOWN; q.busy = UNKNOWN; q.wait = UNKNOWN
+        q.total = UNKNOWN; q.free = UNKNOWN; q.main = false
+        for j in 0..m.old_drives.count {
+            let o = &m.old_drives.list[j]
+            if !again || !str_equal(&o.name,&d.name) { continue }
+            q.taken = per_second(o.taken,d.taken,ns)
+            q.written = per_second(o.written,d.written,ns)
+            q.requests = per_second(o.requests,d.requests,ns)
+            let busy = per_second(o.busy,d.busy,ns)
+            if busy >= 0 { q.busy = min_i64(1000,busy) }
+            let n = d.requests-o.requests
+            if n > 0 && d.waited >= o.waited { q.wait = (d.waited-o.waited)*1000/n } else if n == 0 { q.wait = 0 }
+        }
+        for j in 0..m.places.count {
+            let p = &m.places.list[j]
+            if !str_equal(&p.drive,&d.name) { continue }
+            q.total = max_i64(0,q.total)+p.total
+            q.free = max_i64(0,q.free)+p.free
+            if str_equal(&p.path,"/") { q.main = true }
+        }
+        out.drive_count += 1
+    }
+}
+fn all_devices(m: *Meter, ns: i64, again: bool, out: *Computer) {
+    m.old_net = m.now_net
+    out.device_count = 0
+    if !network.read(&m.page,&m.proc,&m.now_net) { m.now_net.count = 0; return }
+    for i in 0..m.now_net.count {
+        let d = &m.now_net.list[i]
+        if str_equal(&d.name,"lo") { continue }
+        let q = &out.devices[out.device_count]
+        *q = Device { counts:d.counts,received:UNKNOWN,sent:UNKNOWN,all_received:d.received,all_sent:d.sent }
+        mem_copy_bytes(&q.name,&d.name,32)
+        network.facts(&m.sys,&d.name,&q.facts)
+        for j in 0..m.old_net.count {
+            let o = &m.old_net.list[j]
+            if !again || !str_equal(&o.name,&d.name) { continue }
+            q.received = per_second(o.received,d.received,ns)
+            q.sent = per_second(o.sent,d.sent,ns)
+        }
+        out.device_count += 1
+    }
+}
+fn all_cards(m: *Meter, out: *Computer) {
+    out.card_count = 0
+    for i in 0..m.cards.count {
+        let c = &m.cards.list[i]
+        let q = &out.cards[out.card_count]
+        mem_copy_bytes(&q.slot,&c.slot,16)
+        mem_copy_bytes(&q.name,&c.name,96)
+        mem_copy_bytes(&q.driver,&c.driver,24)
+        q.maker = c.maker
+        if c.maker == graphics.Maker.Nvidia {
+            // The library would wake the card, so it waits until somebody else has.
+            if !m.tried && !graphics.sleeps(&m.sys,c) { m.tried = true; let _ = nvidia.open(&m.nvidia) }
+            nvidia.read(&m.nvidia,&m.sys,c,&q.load)
+        } else { graphics.read(&m.sys,c,&q.load) }
+        out.card_count += 1
+    }
+}
+// NVIDIA's cards say it of all programs at once, in percent. The files of a program
+// say nothing there.
+struct Said { pid: i64, draw: i64, video: i64, memory: i64 }
+struct Asked { count: i64, list: [2*nvidia.SAMPLES]Said }
+fn program_of(a: *Asked, pid: i64) -> *Said {
+    for i in 0..a.count { if a.list[i].pid == pid { return &a.list[i] } }
+    if a.count == 2*nvidia.SAMPLES { return null }
+    a.count += 1
+    a.list[a.count-1] = Said { pid:pid,draw:UNKNOWN,video:UNKNOWN,memory:UNKNOWN }
+    return &a.list[a.count-1]
+}
+fn use_of(a: *Asked, all: []const nvidia.Sample) {
+    for s in all {
+        // Some drivers leave rubbish behind the last one.
+        if s.pid == 0 || s.card > 100 || s.encoder > 100 || s.decoder > 100 { continue }
+        let q = program_of(a,s.pid as i64)
+        if q == null { return }
+        q.draw = max_i64(q.draw,s.card as i64*10000)
+        q.video = max_i64(q.video,min_i64(100,s.encoder as i64+s.decoder as i64)*10000)
+    }
+}
+fn memory_of(a: *Asked, all: []const nvidia.Holder) {
+    for h in all {
+        if h.pid == 0 { continue }
+        let q = program_of(a,h.pid as i64)
+        if q == null { return }
+        // It is there, so what was not said of it is nothing, once anything was said.
+        q.draw = max_i64(q.draw,0)
+        q.video = max_i64(q.video,0)
+        if h.used != nvidia.NOT_SAID { q.memory = max_i64(q.memory,h.used as i64) }
+    }
+}
+// False: the card sleeps, or there is no library.
+fn ask_card(m: *Meter, i: i64, out: *Asked) -> bool {
+    let c = &m.cards.list[i]
+    out.count = 0
+    if c.maker != graphics.Maker.Nvidia || !m.nvidia.ready || graphics.sleeps(&m.sys,c) { return false }
+    var used: [nvidia.SAMPLES]nvidia.Sample
+    let first = m.since[i] == 0
+    let n = nvidia.use_by_program(&m.nvidia,c,&m.since[i],used[..])
+    // The first time it tells of all the time before.
+    if !first { use_of(out,used[..n]) }
+    var held: [nvidia.SAMPLES]nvidia.Holder
+    for compute in [false,true] {
+        let k = nvidia.memory_by_program(&m.nvidia,c,compute,held[..])
+        memory_of(out,held[..k])
+    }
+    return true
+}
+
+// ---- Sums ----
+
+fn traffic(c: *const Computer, out: *i64) -> i64 {
+    var taken = UNKNOWN
+    var written = UNKNOWN
+    for &d in c.drives[..c.drive_count] {
+        if d.taken >= 0 { taken = max_i64(0,taken)+d.taken }
+        if d.written >= 0 { written = max_i64(0,written)+d.written }
+    }
+    *out = written
+    return taken
+}
+// The one that is used: the busiest real one that is connected, or -1.
+fn main_device(c: *const Computer) -> i64 {
+    var best = -1
+    for i in 0..c.device_count {
+        let d = &c.devices[i]
+        if !d.counts || !d.facts.up { continue }
+        if best < 0 || d.all_received+d.all_sent > c.devices[best].all_received+c.devices[best].all_sent { best = i }
+    }
+    return best
+}
+fn main_drive(c: *const Computer) -> i64 {
+    for i in 0..c.drive_count { if c.drives[i].main { return i } }
+    if c.drive_count > 0 { return 0 }
+    return -1
+}
+// The busiest one that is awake, or the first.
+fn main_card(c: *const Computer) -> i64 {
+    var best = -1
+    for i in 0..c.card_count { if best < 0 || c.cards[i].load.busy > c.cards[best].load.busy { best = i } }
+    return best
+}

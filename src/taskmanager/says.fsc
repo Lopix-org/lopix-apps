@@ -1,0 +1,76 @@
+// Numbers as words. What is not known is "–", never 0.
+import std.math
+import shared.text as txt
+import shared.words as words
+
+const UNKNOWN = -1
+fn unknown(t: *txt.Text) { txt.add(t,"–") }
+// Tenths: 214 is 21.4%.
+fn tenths(t: *txt.Text, n: i64) {
+    if n < 0 { unknown(t); return }
+    if n == 0 { txt.add(t,"0%"); return }
+    txt.add_number(t,n/10); txt.add(t,"."); txt.add_number(t,n%10); txt.add(t,"%")
+}
+// Of thousandths, whole.
+fn percent(t: *txt.Text, n: i64) {
+    if n < 0 { unknown(t); return }
+    txt.add_number(t,(n+5)/10); txt.add(t,"%")
+}
+fn size(t: *txt.Text, n: i64) {
+    if n < 0 { unknown(t) } else if n == 0 { txt.add(t,"0") } else { words.size(t,n) }
+}
+// Bytes in a second. Some bytes now and then are no traffic to speak of.
+fn rate(t: *txt.Text, n: i64) {
+    if n < 0 { unknown(t); return }
+    if n < 512 { txt.add(t,"0"); return }
+    words.size(t,max_i64(1024,n))
+    txt.add(t,"/s")
+}
+// Two parts at most: "3 d 2 h", "1 h 24 min", "41 s".
+fn lasts(t: *txt.Text, seconds: i64) {
+    if seconds < 0 { unknown(t); return }
+    let units = [86400,3600,60,1]
+    let names = [" d"," h"," min"," s"]
+    for i in 0..4 {
+        if seconds < units[i] && i < 3 { continue }
+        words.count(t,seconds/units[i]); txt.add(t,names[i])
+        // Seconds beside minutes only change all the time.
+        if i >= 2 { return }
+        let rest = seconds%units[i]/units[i+1]
+        if rest > 0 { txt.add(t," "); txt.add_number(t,rest); txt.add(t,names[i+1]) }
+        return
+    }
+}
+// Thousandths of a degree Celsius. A temperature can be below zero, so UNKNOWN is said by known.
+fn heat(t: *txt.Text, n: i64, known: bool, fahrenheit: bool) {
+    if !known { unknown(t); return }
+    var v = n
+    if fahrenheit { v = n*9/5+32000 }
+    var whole = (v+500)/1000
+    if v < 0 { whole = (v-500)/1000 }
+    txt.add_number(t,whole)
+    if fahrenheit { txt.add(t," °F") } else { txt.add(t," °C") }
+}
+fn speed(t: *txt.Text, hertz: i64) {
+    if hertz < 0 { unknown(t); return }
+    if hertz < 1000000000 { txt.add_number(t,(hertz+500000)/1000000); txt.add(t," MHz"); return }
+    let n = (hertz+50000000)/100000000
+    txt.add_number(t,n/10); txt.add(t,"."); txt.add_number(t,n%10); txt.add(t," GHz")
+}
+// Graphics cards are compared in MHz.
+fn mega(t: *txt.Text, hertz: i64) { if hertz < 0 { unknown(t) } else { words.count(t,(hertz+500000)/1000000); txt.add(t," MHz") } }
+fn watts(t: *txt.Text, millionths: i64) {
+    if millionths < 0 { unknown(t); return }
+    txt.add_number(t,(millionths+500000)/1000000); txt.add(t," W")
+}
+fn line_speed(t: *txt.Text, bits: i64) {
+    if bits < 0 { unknown(t); return }
+    if bits >= 1000000000 {
+        let n = bits/100000000
+        txt.add_number(t,n/10)
+        if n%10 != 0 { txt.add(t,"."); txt.add_number(t,n%10) }
+        txt.add(t," Gbit/s")
+        return
+    }
+    txt.add_number(t,bits/1000000); txt.add(t," Mbit/s")
+}

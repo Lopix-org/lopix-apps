@@ -1,0 +1,326 @@
+// The thread that talks to systemd while the page with the services is seen: what there is, what each
+// one needs, and what you ask it to do. The password is asked for by systemd, in a window of the
+// desktop, and that can take minutes. Meanwhile the list goes on.
+import std.math
+import std.mem
+import std.os
+import std.process
+import std.sync
+import lopix.service.bus
+import lopix.system.reading as r
+import lopix.system.services as systemd
+import shared.text as txt
+
+const MS = 1000000
+// All of them are asked for so often, what they need as often as the rest of the program reads.
+const LIST_NS = 5000000000
+const SOON_NS = 700000000
+const AGAIN_NS = 5000000000
+const NEVER_US = 0xffffffffffffffffu64
+const LOG = 262144
+const LINES = "400"
+struct Service { unit: systemd.Unit, cpu: i64 }
+// Off: there is no systemd here, or it does not answer.
+enum Health { Reading, Fine, Off }
+struct Units {
+    lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64, tell: fn(*void), receiver: *void,
+    // What the window wants.
+    seen: bool, system: bool, every_ms: i64, ask: systemd.Do, name: [systemd.NAME]u8, asked: bool, log_name: [systemd.NAME]u8, log_asked: bool,
+    // What the thread says. The window copies it.
+    shown: *Service, shown_count: i64, shown_system: bool, health: Health, number: i64,
+    busy: bool, refused: [200]u8, has_refused: bool,
+    log: *u8, log_length: i64, log_number: i64,
+    // Of the thread alone.
+    bus: *void, of_system: bool, files: systemd.Files, fresh: bool, list: systemd.List, old: systemd.List, at: i64, listed: i64, tried: i64,
+    slot: *void, doing: systemd.Do, reloading: bool, page: r.Page, root: [128]u8,
+}
+struct Poll { fd: i32, events: i16, back: i16 }
+
+// Whether this computer runs on systemd at all.
+fn here() -> bool {
+    let fd = os_open("/run/systemd/system",OS_O_RDONLY,0)
+    if fd < 0 { return false }
+    let _ = os_close(fd)
+    return true
+}
+fn open(u: *Units, tell: fn(*void), receiver: *void) -> bool {
+    u.tell = tell
+    u.receiver = receiver
+    u.system = true
+    u.every_ms = 1000
+    u.shown = heap_alloc_zeroed(systemd.MOST*sizeof(Service)) as *Service
+    u.log = heap_alloc(LOG)
+    u.list.units = heap_alloc_zeroed(systemd.MOST*sizeof(systemd.Unit)) as *systemd.Unit
+    u.old.units = heap_alloc_zeroed(systemd.MOST*sizeof(systemd.Unit)) as *systemd.Unit
+    u.files.list = heap_alloc_zeroed(systemd.MOST*sizeof(systemd.Known)) as *systemd.Known
+    u.bell = @syscall(290,0,0x80800)
+    if u.shown == null || u.log == null || u.list.units == null || u.old.units == null || u.files.list == null || u.bell < 0 { close(u); return false }
+    mem_enable_mt()
+    u.thread = thread_spawn(work,u)
+    u.started = thread_valid(u.thread)
+    if !u.started { close(u) }
+    return u.started
+}
+fn close(u: *Units) {
+    if u.started {
+        mutex_lock(&u.lock)
+        u.stop = true
+        u.tell = null
+        mutex_unlock(&u.lock)
+        ring(u)
+        let _ = thread_join(&u.thread)
+    }
+    heap_free(u.shown as *u8)
+    heap_free(u.log)
+    heap_free(u.list.units as *u8)
+    heap_free(u.old.units as *u8)
+    heap_free(u.files.list as *u8)
+    if u.bell > 0 { @syscall(3,u.bell) }
+    *u = Units {}
+}
+fn ring(u: *Units) { var one = 1; @syscall(1,u.bell,&one,8) }
+
+// ---- For the window ----
+
+fn watch(u: *Units, seen: bool, system: bool, every_ms: i64) {
+    if !u.started { return }
+    mutex_lock(&u.lock)
+    let other = u.seen != seen || u.system != system || u.every_ms != every_ms
+    u.seen = seen
+    u.system = system
+    u.every_ms = every_ms
+    if other && seen && u.shown_system != system { u.health = Health.Reading; u.shown_count = 0 }
+    mutex_unlock(&u.lock)
+    if other { ring(u) }
+}
+// False while another question is still open.
+fn change(u: *Units, what: systemd.Do, name: *const u8) -> bool {
+    if !u.started || str_len(name) >= systemd.NAME { return false }
+    mutex_lock(&u.lock)
+    let free = !u.busy && !u.asked
+    if free { u.ask = what; mem_copy_bytes(&u.name,name,str_len(name)+1); u.asked = true }
+    mutex_unlock(&u.lock)
+    if free { ring(u) }
+    return free
+}
+fn ask_log(u: *Units, name: *const u8) {
+    if !u.started || str_len(name) >= systemd.NAME { return }
+    mutex_lock(&u.lock)
+    mem_copy_bytes(&u.log_name,name,str_len(name)+1)
+    u.log_asked = true
+    mutex_unlock(&u.lock)
+    ring(u)
+}
+
+// ---- The thread ----
+
+fn say(u: *Units) {
+    mutex_lock(&u.lock)
+    let tell = u.tell
+    let to = u.receiver
+    mutex_unlock(&u.lock)
+    if tell != null { tell(to) }
+}
+fn work(u: *Units) {
+    loop {
+        mutex_lock(&u.lock)
+        let seen = u.seen
+        let stop = u.stop
+        let system = u.system
+        let every = max_i64(1000,u.every_ms)*MS
+        let log = u.log_asked
+        u.log_asked = false
+        mutex_unlock(&u.lock)
+        if stop { break }
+        if u.bus != null && system != u.of_system && u.slot == null { let_go(u) }
+        let now = os_clock_ns()
+        if seen && u.bus == null && (u.tried == 0 || now-u.tried >= AGAIN_NS) { connect(u,system) }
+        if u.bus != null {
+            if log { read_log(u) }
+            ask_it(u)
+            if seen && (u.listed == 0 || now-u.listed >= LIST_NS) { list(u,now) }
+            else if seen && now-u.at >= every { needs(u,now) }
+        }
+        // What comes back.
+        while u.bus != null {
+            let rc = sd_bus_process(u.bus,null)
+            if rc < 0 { let_go(u); u.tried = os_clock_ns(); break }
+            if rc == 0 { break }
+        }
+        var wait = -1
+        if seen {
+            var due = u.tried+AGAIN_NS
+            if u.bus != null { due = min_i64(u.at+every,u.listed+LIST_NS) }
+            wait = max_i64(0,(due-os_clock_ns()+MS-1)/MS)
+        }
+        var p = [Poll { fd:u.bell as i32,events:1 },Poll { fd:-1 }]
+        if u.bus != null { p[1].fd = sd_bus_get_fd(u.bus); p[1].events = max_i64(0,sd_bus_get_events(u.bus) as i64) as i16 }
+        if @syscall(7,&p,2,wait) > 0 && p[0].back != 0 { var n: i64; @syscall(0,u.bell,&n,8) }
+    }
+    let_go(u)
+}
+fn connect(u: *Units, system: bool) {
+    u.tried = os_clock_ns()
+    u.of_system = system
+    if !systemd.open(&u.bus,system) { u.bus = null; health(u,Health.Off); return }
+    var t = txt.Text { at:&u.root,room:128 }
+    if system { txt.add(&t,"/sys/fs/cgroup/system.slice") }
+    else {
+        let me = @syscall(102)
+        txt.add(&t,"/sys/fs/cgroup/user.slice/user-"); txt.add_number(&t,me); txt.add(&t,".slice/user@"); txt.add_number(&t,me); txt.add(&t,".service")
+    }
+    u.listed = 0
+    u.at = 0
+    u.fresh = false
+    u.list.count = 0
+}
+fn let_go(u: *Units) {
+    if u.slot != null { u.slot = sd_bus_slot_unref(u.slot); free_again(u,null) }
+    if u.bus != null { systemd.shut(&u.bus) }
+    u.tried = 0
+}
+fn health(u: *Units, h: Health) {
+    mutex_lock(&u.lock)
+    u.health = h
+    if h != Health.Fine { u.shown_count = 0 }
+    u.shown_system = u.of_system
+    u.number += 1
+    mutex_unlock(&u.lock)
+    say(u)
+}
+fn list(u: *Units, now: i64) {
+    if !u.fresh { u.fresh = systemd.files(u.bus,&u.files) }
+    let keep = u.old
+    u.old = u.list
+    u.list = keep
+    if !systemd.read(u.bus,&u.files,&u.list) { let_go(u); u.tried = now; health(u,Health.Off); return }
+    u.listed = now
+    systemd.groups(&u.list,&u.root)
+    show(u,now)
+}
+// Only what they need, without a word to systemd.
+fn needs(u: *Units, now: i64) {
+    u.old.count = u.list.count
+    mem_copy_bytes(u.old.units as *u8,u.list.units as *u8,u.list.count*sizeof(systemd.Unit))
+    show(u,now)
+}
+fn show(u: *Units, now: i64) {
+    let passed = now-u.at
+    let again = u.at != 0 && passed > 0
+    u.at = now
+    for &q in u.list.units[..u.list.count] { let _ = systemd.measure(&u.page,&u.root,q) }
+    var moving = false
+    mutex_lock(&u.lock)
+    for i in 0..u.list.count {
+        let q = &u.list.units[i]
+        let s = &u.shown[i]
+        s.unit = *q
+        s.cpu = r.UNKNOWN
+        if q.state == systemd.State.Starting || q.state == systemd.State.Stopping { moving = true }
+        if !again || q.time < 0 { continue }
+        var j = i
+        if j >= u.old.count || !str_equal(&u.old.units[j].name,&q.name) { j = systemd.at(&u.old,&q.name) }
+        if j < 0 { continue }
+        // One that was started again counts from zero.
+        let before = u.old.units[j].time
+        if before >= 0 && q.time >= before { s.cpu = (q.time-before)*1000/max_i64(1,passed/1000) }
+    }
+    u.shown_count = u.list.count
+    u.shown_system = u.of_system
+    u.health = Health.Fine
+    u.number += 1
+    mutex_unlock(&u.lock)
+    // Something starts or stops: look again soon.
+    if moving { u.listed = min_i64(u.listed,now-LIST_NS+SOON_NS) }
+    say(u)
+}
+
+// ---- Changing ----
+
+fn ask_it(u: *Units) {
+    if u.slot != null { return }
+    var name: [systemd.NAME]u8
+    mutex_lock(&u.lock)
+    let has = u.asked
+    let what = u.ask
+    if has { u.asked = false; u.busy = true; u.has_refused = false; name = u.name }
+    mutex_unlock(&u.lock)
+    if !has { return }
+    u.doing = what
+    u.reloading = false
+    send(u,systemd.change(u.bus,what,&name))
+}
+fn send(u: *Units, m: *void) {
+    if m == null || sd_bus_call_async(u.bus,&u.slot,m,done,u as *void,NEVER_US) < 0 { u.slot = null; free_again(u,"systemd did not take it") }
+    if m != null { let _ = sd_bus_message_unref(m) }
+}
+fn done(m: *void, data: *void, err: *void) -> i32 {
+    let u = data as *Units
+    u.slot = sd_bus_slot_unref(u.slot)
+    let e = sd_bus_message_get_error(m)
+    if e != null {
+        // Whoever closes the window for the password knows that.
+        if str_equal(e.name,"org.freedesktop.DBus.Error.InteractiveAuthorizationRequired") || str_equal(e.name,"org.freedesktop.DBus.Error.AccessDenied") ||
+            str_equal(e.name,"org.freedesktop.PolicyKit1.Error.Cancelled") { free_again(u,"It was not allowed") }
+        else if e.message != null { free_again(u,e.message) }
+        else { free_again(u,"systemd could not do it") }
+        return 1
+    }
+    if (u.doing == systemd.Do.On || u.doing == systemd.Do.Off) && !u.reloading {
+        u.reloading = true
+        send(u,systemd.reload(u.bus))
+        return 1
+    }
+    free_again(u,null)
+    return 1
+}
+// Why is null when it went well.
+fn free_again(u: *Units, why: *const u8) {
+    mutex_lock(&u.lock)
+    u.busy = false
+    u.has_refused = why != null
+    if why != null { let _ = r.tidy(why[..str_len(why)],u.refused[..]) }
+    mutex_unlock(&u.lock)
+    u.fresh = false
+    u.listed = 0
+    say(u)
+}
+
+// ---- The log ----
+
+// journalctl is a part of systemd. It says only what this person may read.
+fn read_log(u: *Units) {
+    var name: [systemd.NAME+8]u8
+    mutex_lock(&u.lock)
+    mem_copy_bytes(&name,"--unit=",7)
+    mem_copy_bytes(&name[7],&u.log_name,systemd.NAME)
+    mutex_unlock(&u.lock)
+    var whose = "--system"
+    if !u.of_system { whose = "--user"; mem_copy_bytes(&name,"--unit=",7) }
+    let words = ["/usr/bin/journalctl",whose,&name as *const u8,"--no-pager","--quiet","--output=short-unix","--lines",LINES]
+    let options = ProcOpts { stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL,stdin_mode:PROC_STDIO_NULL }
+    let p = proc_spawn(words[..],&options)
+    var n = 0
+    if p != null {
+        let into = heap_alloc(LOG)
+        while into != null && n < LOG-1 {
+            let got = os_read(p.stdout_fd,&into[n],LOG-1-n)
+            if got <= 0 { break }
+            n += got
+        }
+        let _ = proc_kill(p)
+        let _ = proc_wait(p,null)
+        if into != null {
+            mutex_lock(&u.lock)
+            mem_copy_bytes(u.log,into,n)
+            u.log_length = n
+            mutex_unlock(&u.lock)
+        }
+        heap_free(into)
+    }
+    mutex_lock(&u.lock)
+    if n == 0 { u.log_length = 0 }
+    u.log_number += 1
+    mutex_unlock(&u.lock)
+    say(u)
+}

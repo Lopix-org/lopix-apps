@@ -1,0 +1,84 @@
+// Where the cards of the overview stand, and what editing does to them. No window.
+import std.math
+import taskmanager.settings as settings
+
+const ACROSS = 6
+const TALLEST = 6
+const LINES = 200
+const STEPS = 24
+struct Spot { x: i64, y: i64, wide: i64, high: i64 }
+struct Set { cards: [settings.CARDS]settings.Placed, count: i64 }
+// What was before each change, the newest at the end.
+struct Past { sets: [STEPS]Set, count: i64 }
+
+fn copy(s: *const settings.Settings, out: *Set) { out.cards = s.cards; out.count = s.card_count }
+fn put_back(s: *settings.Settings, from: *const Set) { s.cards = from.cards; s.card_count = from.count }
+fn keep(p: *Past, s: *const settings.Settings) {
+    if p.count == STEPS { for i in 1..STEPS { p.sets[i-1] = p.sets[i] }; p.count -= 1 }
+    copy(s,&p.sets[p.count])
+    p.count += 1
+}
+fn undo(p: *Past, s: *settings.Settings) -> bool {
+    if p.count == 0 { return false }
+    p.count -= 1
+    put_back(s,&p.sets[p.count])
+    return true
+}
+
+// Each one at the first place where there is room, from the top, so that no hole stays that a later
+// card could fill. Returns how many lines are used.
+fn lay(s: *const settings.Settings, across: i64, out: []Spot) -> i64 {
+    var taken: [LINES]u8
+    var used = 0
+    for i in 0..min_i64(s.card_count,out.len) {
+        let wide = max_i64(1,min_i64(across,s.cards[i].wide))
+        let high = max_i64(1,min_i64(TALLEST,s.cards[i].high))
+        var found = false
+        for y in 0..LINES-high {
+            for x in 0..across-wide+1 {
+                let bits = ((1 << wide)-1) << x
+                var free = true
+                for k in y..y+high { if (taken[k] as i64 & bits) != 0 { free = false } }
+                if !free { continue }
+                for k in y..y+high { taken[k] = (taken[k] as i64 | bits) as u8 }
+                out[i] = Spot { x:x,y:y,wide:wide,high:high }
+                used = max_i64(used,y+high)
+                found = true
+                break
+            }
+            if found { break }
+        }
+    }
+    return used
+}
+fn move(s: *settings.Settings, from: i64, to: i64) {
+    if from < 0 || to < 0 || from >= s.card_count || to >= s.card_count { return }
+    let one = s.cards[from]
+    var i = from
+    while i < to { s.cards[i] = s.cards[i+1]; i += 1 }
+    while i > to { s.cards[i] = s.cards[i-1]; i -= 1 }
+    s.cards[to] = one
+}
+fn remove(s: *settings.Settings, at: i64) {
+    if at < 0 || at >= s.card_count { return }
+    for i in at+1..s.card_count { s.cards[i-1] = s.cards[i] }
+    s.card_count -= 1
+}
+fn add(s: *settings.Settings, k: settings.Card) -> i64 {
+    if s.card_count >= settings.CARDS { return -1 }
+    var c = settings.Placed { kind:k,wide:2,high:2 }
+    if k == settings.Card.Memory { c.look = settings.Look.Bars }
+    s.cards[s.card_count] = c
+    s.card_count += 1
+    return s.card_count-1
+}
+fn resize(s: *settings.Settings, at: i64, wide: i64, high: i64) -> bool {
+    if at < 0 || at >= s.card_count { return false }
+    let c = &s.cards[at]
+    let w = max_i64(1,min_i64(ACROSS,wide))
+    let h = max_i64(1,min_i64(TALLEST,high))
+    if w == c.wide && h == c.high { return false }
+    c.wide = w
+    c.high = h
+    return true
+}

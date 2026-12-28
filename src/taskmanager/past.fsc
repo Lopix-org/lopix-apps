@@ -1,0 +1,119 @@
+// The lines of everything that is shown with one, filled from each snapshot.
+import std.math
+import std.mem
+import lopix.system.graphics as graphics
+import lopix.system.memory as memory
+import lopix.system.sensors as sensors
+import lopix.system.drives as drives
+import lopix.system.network as network
+import taskmanager.computer as computer
+import taskmanager.history as history
+import taskmanager.sampler as sampler
+
+const CORES = 256
+// Apps and programs with a line of their own, by key. The one that was not seen for longest goes first.
+const OWN = 192
+struct Own { key: u64, seen: i64, cpu: history.Series, draw: history.Series }
+struct CardPast { busy: history.Series, video: history.Series, memory: history.Series }
+struct DrivePast { name: [32]u8, taken: history.Series, written: history.Series, busy: history.Series }
+struct NetPast { name: [32]u8, received: history.Series, sent: history.Series }
+struct Past {
+    at: i64, number: i64,
+    busy: history.Series, kernel: history.Series, memory: history.Series, swap: history.Series, power: history.Series,
+    pressure: [3]history.Series,
+    core: [CORES]history.Series,
+    cards: [graphics.MOST]CardPast, drives: [drives.MOST]DrivePast, net: [network.MOST]NetPast,
+    heat: [sensors.MOST]history.Series,
+    all_received: history.Series, all_sent: history.Series,
+    own: [OWN]Own,
+}
+fn used(m: *const memory.Memory) -> i64 {
+    let p = memory.parts(m)
+    return p.programs+p.packed+p.kernel
+}
+fn drive_of(p: *Past, name: *const u8) -> *DrivePast {
+    for &d in p.drives[..] {
+        if d.name[0] == 0 { mem_copy_bytes(&d.name,name,min_i64(31,str_len(name))) }
+        if str_equal(&d.name,name) { return d }
+    }
+    // One that was taken out makes room.
+    let d = &p.drives[drives.MOST-1]
+    *d = DrivePast {}
+    mem_copy_bytes(&d.name,name,min_i64(31,str_len(name)))
+    return d
+}
+fn net_of(p: *Past, name: *const u8) -> *NetPast {
+    for &d in p.net[..] {
+        if d.name[0] == 0 { mem_copy_bytes(&d.name,name,min_i64(31,str_len(name))) }
+        if str_equal(&d.name,name) { return d }
+    }
+    let d = &p.net[network.MOST-1]
+    *d = NetPast {}
+    mem_copy_bytes(&d.name,name,min_i64(31,str_len(name)))
+    return d
+}
+fn own_of(p: *Past, key: u64, make: bool) -> *Own {
+    var oldest = 0
+    for i in 0..OWN {
+        if p.own[i].key == key { return &p.own[i] }
+        if p.own[i].seen < p.own[oldest].seen { oldest = i }
+    }
+    if !make { return null }
+    p.own[oldest] = Own { key:key }
+    return &p.own[oldest]
+}
+fn add_own(p: *Past, key: u64, cpu: i64, draw: i64, covers: i64) {
+    let o = own_of(p,key,true)
+    o.seen = p.at
+    history.add(&o.cpu,p.at,cpu,covers)
+    history.add(&o.draw,p.at,draw,covers)
+}
+// Once for each snapshot.
+fn take(p: *Past, s: *const sampler.Snapshot) {
+    if s.number == p.number { return }
+    let covers = max_i64(0,s.at-p.at)
+    p.number = s.number
+    p.at = s.at
+    let c = &s.pc
+    let now = s.at
+    history.add(&p.busy,now,c.busy,covers)
+    history.add(&p.kernel,now,c.kernel,covers)
+    if c.memory_known && c.memory.total > 0 {
+        history.add(&p.memory,now,used(&c.memory)*1000/c.memory.total,covers)
+        history.add(&p.swap,now,c.memory.swap-c.memory.swap_free,covers)
+    }
+    for i in 0..3 { history.add(&p.pressure[i],now,c.pressure[i],covers) }
+    for i in 0..min_i64(CORES,c.core_count) { let n = c.index[i] as i64; if n >= 0 && n < CORES { history.add(&p.core[n],now,c.core[i] as i64,covers) } }
+    for i in 0..c.card_count {
+        let l = &c.cards[i].load
+        history.add(&p.cards[i].busy,now,l.busy,covers)
+        history.add(&p.cards[i].video,now,l.video,covers)
+        history.add(&p.cards[i].memory,now,l.memory,covers)
+    }
+    for i in 0..c.drive_count {
+        let d = &c.drives[i]
+        let q = drive_of(p,&d.name)
+        history.add(&q.taken,now,d.taken,covers)
+        history.add(&q.written,now,d.written,covers)
+        history.add(&q.busy,now,d.busy,covers)
+    }
+    var received = history.GAP
+    var sent = history.GAP
+    for i in 0..c.device_count {
+        let d = &c.devices[i]
+        let q = net_of(p,&d.name)
+        history.add(&q.received,now,d.received,covers)
+        history.add(&q.sent,now,d.sent,covers)
+        if d.counts && d.received >= 0 { received = max_i64(0,received)+d.received; sent = max_i64(0,sent)+max_i64(0,d.sent) }
+    }
+    history.add(&p.all_received,now,received,covers)
+    history.add(&p.all_sent,now,sent,covers)
+    for i in 0..c.sensors.count {
+        let q = &c.sensors.list[i]
+        var v = history.GAP
+        if q.known { v = max_i64(0,q.value) }
+        history.add(&p.heat[i],now,v,covers)
+    }
+    if !s.listed { return }
+    for &a in s.apps[..s.app_count] { add_own(p,a.hash,a.cpu,a.draw,covers) }
+}

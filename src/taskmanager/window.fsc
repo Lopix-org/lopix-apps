@@ -1,0 +1,355 @@
+// The window: the toolbar, the places at the side, and which page is there.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.metrics
+import lopix.ui.choice
+import lopix.ui.commands as strip
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.push_button
+import lopix.system.services as systemd
+import shared.text as txt
+import taskmanager.about as about
+import taskmanager.act as act
+import taskmanager.apps as apps
+import taskmanager.commands as commands
+import taskmanager.computer as computer
+import taskmanager.model
+import taskmanager.past as past
+import taskmanager.pages as pages
+import taskmanager.rows as rows
+import taskmanager.sampler as sampler
+import taskmanager.says as says
+import taskmanager.services as services
+import taskmanager.settings as settings
+import taskmanager.units as units
+
+const LOOK_MS = 700
+fn program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:1060,height:760,least_width:340,least_height:260,view:view,act:act_on,closing:closing }
+}
+fn new_model() -> *Model {
+    let m = heap_alloc_zeroed(sizeof(Model)) as *Model
+    if m == null { return null }
+    settings.load(&m.set)
+    m.page = m.set.first as settings.Page
+    if m.set.hidden[m.set.first] { m.page = settings.Page.Apps }
+    m.side.width = 224
+    if m.set.side > 0 { m.side.width = m.set.side }
+    apps.set_columns(m)
+    m.v.here = units.here()
+    m.v.all = heap_alloc_zeroed(systemd.MOST*sizeof(units.Service)) as *units.Service
+    m.v.log = heap_alloc(units.LOG)
+    if m.v.log == null { heap_free(m.v.all as *u8); m.v.all = null }
+    return m
+}
+fn forget(m: *Model) {
+    if m == null { return }
+    rows.close(&m.lines)
+    long_close(&m.list)
+    long_close(&m.v.list)
+    long_close(&m.v.log_list)
+    heap_free(m.v.all as *u8)
+    heap_free(m.v.log)
+    heap_free(m as *u8)
+}
+
+// ---- The side ----
+
+fn place(own: []layouts.Place, n: *i64, page: settings.Page, part: i64, name: *const u8, icon: i64, value: *const u8) {
+    if *n >= own.len { return }
+    own[*n] = layouts.Place { row:page as i64*PARTS+part,name:name,icon:icon,value:value }
+    *n += 1
+}
+fn side(m: *Model, w: *kit.Window, room: *Box) {
+    let own = kit.many[layouts.Place](w,64)
+    if own.len == 0 { return }
+    var n = 0
+    // The heading stands above the first page of its kind that is there.
+    var group = 0
+    for p in m.set.order[..settings.PAGES-1] {
+        if m.set.hidden[p] || !pages.there(m,p as settings.Page) { continue }
+        var kind = 1
+        if p == settings.Page.Apps as i64 || p == settings.Page.Overview as i64 { kind = 0 }
+        if p == settings.Page.Services as i64 { kind = 2 }
+        if kind != group && n < own.len {
+            group = kind
+            if kind == 1 { own[n] = layouts.Place { name:"Computer",heading:true }; n += 1 }
+            if kind == 2 { own[n] = layouts.Place { name:"System",heading:true }; n += 1 }
+        }
+        pages.places(m,w,p as settings.Page,own,&n)
+    }
+    let s = layouts.Side { id:Id.Side,name:"Pages",places:own[..n],selected:m.page as i64*PARTS+m.part }
+    layouts.sidebar(w,room,&s,&m.side)
+}
+
+// ---- The toolbar ----
+
+fn tool(id: Id, part: strip.CommandPart, name: *const u8, icon: i64) -> strip.Command {
+    return strip.Command { key:kit.key(id,1),part:part as i64,name:name,icon:icon }
+}
+fn tools(m: *Model, w: *kit.Window, room: *Box) {
+    var items: [4]strip.Command
+    var n = 0
+    let narrow = !layouts.sidebar_fits(w)
+    if narrow { items[0] = tool(Id.SideShow,strip.CommandPart.Navigation,"Pages",icons.Icon.Panel); n = 1 }
+    if m.page == settings.Page.Options || m.page == settings.Page.Services && m.v.reading { items[n] = tool(Id.Back,strip.CommandPart.Navigation,"Back",icons.Icon.Back); n += 1 }
+    if m.page == settings.Page.Apps {
+        items[n] = tool(Id.Details,strip.CommandPart.Context,"Details",icons.Icon.SidePanel)
+        items[n].toggle = true
+        items[n].on = m.set.details
+        items[n].sym = 0xff0d; items[n].modifiers = strip.COMMAND_ALT; items[n].shortcut = "Alt+Enter"
+        items[n].folds = 1
+        n += 1
+    }
+    if m.page == settings.Page.Overview && !m.editing { items[n] = tool(Id.Small,strip.CommandPart.Context,"Small window",icons.Icon.Pinned); n += 1 }
+    if !(m.page == settings.Page.Overview && m.editing) { items[n] = tool(Id.More,strip.CommandPart.More,"Menu",icons.Icon.Dots); n += 1 }
+    var middle = layouts.toolbar(w,room,items[..n],230)
+    if m.page != settings.Page.Apps { pages.title(m,w,middle); return }
+    let l = chosen(m)
+    let button = PushButton { name:apps.end_name(l) }
+    let line = Box { x:middle.x,y:middle.y,w:middle.w,h:middle.h }
+    var b = line
+    let end_ = kit.cut_end(w,&b,kit.button_width(w,button)+12)
+    let at_ = layouts.part_at(w,end_,4,end_.y+1,end_.w-12,end_.h-2)
+    kit.button(w,Id.End,at_,button,apps.may_not_end(m,l))
+    let modes = [Choice { key:kit.key(Id.Mode,1),name:"Apps",checked:!m.set.all },Choice { key:kit.key(Id.Mode,2),name:"All programs",value:1,checked:m.set.all }]
+    let wide = kit.options_width(w,ChoiceRole.Joined,modes[..])
+    if b.w > wide+190 {
+        let c = kit.cut_end(w,&b,wide+8)
+        kit.options(w,layouts.part_at(w,c,0,c.y,wide,c.h),ChoiceRole.Joined,"What the list shows",modes[..])
+    }
+    var words_ = "Search by name, command or number"
+    if b.w < 300 { words_ = "Search" }
+    let s = layouts.SearchSpec { name:"Search",placeholder:words_ }
+    layouts.search(w,Id.Search,b,&s,&m.query)
+}
+
+// ---- All of it ----
+
+fn view(d: *void, w: *kit.Window) {
+    let m = d as *Model
+    var room = w.area
+    tools(m,w,&room)
+    side(m,w,&room)
+    if m.page == settings.Page.Apps {
+        apps.aside(m,w,&room)
+        kit.pane(w)
+        apps.status(m,w,&room)
+        apps.list(m,w,room)
+        commands.cores_panel(m,w)
+    } else { pages.show(m,w,room) }
+    keys(m,w)
+}
+fn keys(m: *const Model, w: *kit.Window) {
+    if m.page == settings.Page.Apps {
+        kit.shortcut(w,Id.Find,'f',strip.COMMAND_CTRL)
+        kit.shortcut(w,Id.Copy,'c',strip.COMMAND_CTRL)
+        kit.shortcut(w,Id.End,0xffff,0)
+        kit.shortcut(w,Id.Force,0xffff,strip.COMMAND_SHIFT)
+    }
+    if m.page == settings.Page.Services && !m.v.reading { kit.shortcut(w,Id.Find,'f',strip.COMMAND_CTRL); kit.shortcut(w,Id.Copy,'c',strip.COMMAND_CTRL) }
+}
+
+// ---- What happens ----
+
+fn tell(d: *void) {
+    let a = kit.Message { id:Id.News }
+    let _ = kit.post(d as *kit.App,&a)
+}
+// The reading goes on as long as one of the two windows is there.
+fn begin(m: *Model, w: *kit.Window) {
+    m.w = w
+    m.main = w
+    if m.trial || m.started { return }
+    if !sampler.open(&m.s,tell,w.app as *void) { return }
+    sampler.correct(&m.s,m.set.words[..m.set.word_count])
+    wish(m)
+    m.started = sampler.start(&m.s)
+    if !m.started { sampler.close(&m.s) }
+}
+fn finish(m: *Model) {
+    keep(m)
+    m.main = null
+    m.w = null
+    if m.tiny != null { wish(m); return }
+    stop(m)
+}
+fn stop(m: *Model) {
+    if m.v.u.started { units.close(&m.v.u) }
+    if m.started { m.shot = null; sampler.close(&m.s); m.started = false }
+}
+fn keep(m: *Model) {
+    apps.keep_widths(m)
+    m.set.side = m.side.width
+    let _ = settings.save(&m.set)
+}
+fn look(m: *Model, w: *kit.Window) {
+    let sees = m.main != null && !m.hidden
+    let small = m.tiny != null && !m.tiny_hidden
+    if m.main != null { m.hidden = kit.out_of_sight(m.main) }
+    if m.tiny != null { m.tiny_hidden = kit.out_of_sight(m.tiny) }
+    let sees_ = m.main != null && !m.hidden
+    let small_ = m.tiny != null && !m.tiny_hidden
+    // While nothing is read nobody else would ask again.
+    if !sees_ && !small_ { let _ = kit.after(w,Id.Look,LOOK_MS) }
+    if sees != sees_ || small != small_ { wish(m) }
+}
+fn news(m: *Model, w: *kit.Window) {
+    let s = sampler.take(&m.s)
+    if s == null || s == m.shot && s.number == m.past.number { kit.still(w); return }
+    arrived(m,w,s)
+}
+fn arrived(m: *Model, w: *kit.Window, s: *const sampler.Snapshot) {
+    m.shot = s
+    past.take(&m.past,s)
+    let l = chosen_key(m)
+    apps.relist(m,true)
+    if l != 0 && m.set.details { extra(m,l,s.at) }
+    look(m,w)
+    // Only the window that is seen is drawn again.
+    kit.still(w)
+    if m.main != null && !m.hidden { kit.refresh(m.main) }
+    if m.tiny != null && !m.tiny_hidden { kit.refresh(m.tiny) }
+}
+// A program has a line in Details, too, but only since it was chosen.
+fn chosen_key(m: *const Model) -> u64 {
+    let i = long_next_selected(&m.list,0)
+    if i < 0 || i >= m.lines.count { return 0u64 }
+    return m.lines.lines[i].key
+}
+fn extra(m: *Model, key: u64, now: i64) {
+    let l = chosen(m)
+    if l == null || l.key != key || l.kind == rows.Kind.App || l.kind == rows.Kind.Heading { return }
+    past.add_own(&m.past,key,l.v.cpu,l.v.draw,m.set.every*1000000)
+}
+fn go(m: *Model, w: *kit.Window, page: settings.Page, part: i64) {
+    m.page = page
+    m.part = part
+    m.scroll = 0
+    if page == settings.Page.Apps { kit.focus(w,Id.List) }
+    if page == settings.Page.Services { m.v.reading = false; kit.focus(w,Id.Services) }
+    wish(m)
+}
+// ---- The small window ----
+
+fn small_program() -> kit.Program {
+    return kit.Program { id:about.ID,name:about.NAME,width:320,height:176,least_width:220,least_height:90,view:small_view,act:small_act,forget:true }
+}
+fn open_small(m: *Model, w: *kit.Window) {
+    if m.tiny != null { return }
+    var p = small_program()
+    p.style = w.program.style
+    let v = kit.open_window(w.app,&p,m as *void)
+    if v == null { kit.notice(w,Id.News,"Couldn’t open the small window",null); return }
+    if !kit.stay_in_front(v,true) { kit.notice(w,Id.News,"This desktop cannot keep it in front of other windows",null) }
+}
+fn small_view(d: *void, w: *kit.Window) { pages.small(d as *Model,w,w.area) }
+fn small_act(d: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = d as *Model
+    match a.kind {
+        kit.ActionKind.Start => { m.tiny = w; wish(m) }
+        kit.ActionKind.Stop => { m.tiny = null; if m.main == null { stop(m) } else { wish(m) } }
+        kit.ActionKind.Message => { if a.id == Id.News { news(m,w) } }
+        kit.ActionKind.Timer => { if a.id == Id.Look { look(m,w); kit.still(w) } }
+        kit.ActionKind.Escape => { kit.close(w) }
+        _ => {}
+    }
+}
+fn closing(d: *void, w: *kit.Window) -> bool { return true }
+fn of_services(m: *const Model, a: *const kit.Action) -> bool {
+    if m.page != settings.Page.Services { return false }
+    if a.kind != kit.ActionKind.Press { return a.kind == kit.ActionKind.Change && a.id != Id.List || a.kind == kit.ActionKind.Sort || a.kind == kit.ActionKind.Context || a.kind == kit.ActionKind.Answer || a.kind == kit.ActionKind.Escape }
+    return a.id == Id.Find || a.id == Id.Copy || a.id == Id.Services || a.id >= Id.ServiceStart && a.id <= Id.ServiceDismiss
+}
+fn act_on(d: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = d as *Model
+    if of_services(m,a) { services.act_on(m,w,a); return }
+    match a.kind {
+        kit.ActionKind.Start => { begin(m,w); return }
+        kit.ActionKind.Stop => { finish(m); return }
+        kit.ActionKind.Message => { if a.id == Id.News { news(m,w) } else { pages.heard(m,w,a) }; return }
+        kit.ActionKind.Timer => {
+            if a.id == Id.Look { look(m,w); kit.still(w) } else if a.id == Id.Late { commands.late(m,w); kit.still(w) } else { pages.timer(m,w,a) }
+            return
+        }
+        kit.ActionKind.Answer => {
+            if a.id == Id.AskDesktop || a.id == Id.AskPart || a.id == Id.AskEnd { if a.value == 1 { commands.end_wanted(m,w) }; return }
+        }
+        kit.ActionKind.Undo => { if a.id == Id.Force { commands.finish(m,w); return } }
+        kit.ActionKind.Escape => {
+            if m.page == settings.Page.Apps && m.query.edit.line.text.len > 0 { m.query = fields_empty(); apps.relist(m,false); return }
+        }
+        kit.ActionKind.Toggle => {
+            if a.id == Id.List && a.row > 0 && a.row <= m.lines.count { rows.set_open(&m.lines,m.lines.lines[a.row-1].key,a.value == 1); apps.relist(m,true); return }
+        }
+        kit.ActionKind.Sort => { if a.id == Id.List { apps.sort_by(m,a.row); return } }
+        kit.ActionKind.Move => { if a.id == Id.List { apps.move_column(m,a.row-2,a.value-2); return } }
+        kit.ActionKind.Context => {
+            if a.id == Id.List { if a.row > 0 { commands.line_menu(m,w) } else if a.value > 0 { commands.column_menu(m,w) }; return }
+        }
+        kit.ActionKind.Change => { if change(m,w,a) { return } }
+        kit.ActionKind.Press => { if press(m,w,a) { return } }
+        _ => {}
+    }
+    pages.act_on(m,w,a)
+    if m.save_words { m.save_words = false; sampler.correct(&m.s,m.set.words[..m.set.word_count]) }
+}
+fn fields_empty() -> fields.FieldState { return fields.FieldState {} }
+fn change(m: *Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    match a.id {
+        Id.List => { wish(m) }
+        Id.Search => { apps.relist(m,false) }
+        Id.Mode => {
+            apps.keep_widths(m)
+            m.set.all = a.value == 1
+            apps.set_columns(m)
+            long_reset(&m.list,0)
+            m.lines.count = 0
+            apps.relist(m,false)
+        }
+        Id.CoreTick => { act.core_set(&m.cores,a.row-1,!act.core_on(&m.cores,a.row-1)) }
+        _ => { return false }
+    }
+    return true
+}
+fn press(m: *Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    match a.id {
+        Id.Side => { go(m,w,(a.row/PARTS) as settings.Page,a.row%PARTS) }
+        Id.SideShow => { layouts.show_sidebar(w,Id.Side,Id.SideShow,m.page as i64*PARTS+m.part) }
+        Id.List => {
+            if a.row > 0 && a.row <= m.lines.count {
+                let l = &m.lines.lines[a.row-1]
+                if l.opens { rows.set_open(&m.lines,l.key,!l.open); apps.relist(m,true) } else { m.set.details = true; wish(m) }
+            }
+        }
+        Id.Find => { kit.focus(w,Id.Search) }
+        Id.End => { commands.end(m,w,false) }
+        Id.Force => { commands.end(m,w,true) }
+        Id.Pause => { commands.pause(m,w) }
+        Id.Priority => { if a.row > 1 { commands.set_level(m,w,(a.row-2) as act.Level) } }
+        Id.Cores => { commands.open_cores(m,w) }
+        Id.CoresAll => { for i in 0..threads(m) { act.core_set(&m.cores,i,true) } }
+        Id.CoresUse => { commands.use_cores(m,w) }
+        Id.Leave => { kit.close_panel(w) }
+        Id.Show => { commands.show_window(m,w) }
+        Id.File => { commands.show_file(m,w) }
+        Id.Copy => { commands.copy(m,w) }
+        Id.Belongs => { if a.row == 2 { commands.belongs(m,w,-1) } else if a.row >= 10 { commands.belongs(m,w,a.row-10) }; sampler.correct(&m.s,m.set.words[..m.set.word_count]) }
+        Id.Details => { m.set.details = !m.set.details; wish(m) }
+        Id.ShowColumn => { if a.row <= rows.COLUMNS { apps.toggle_column(m,(a.row-1) as rows.Column); wish(m); apps.relist(m,false) } }
+        Id.Colored => { m.set.colored = !m.set.colored }
+        Id.Usual => { settings.usual_columns(&m.set); m.set.sort = rows.Column.Processor; m.set.down = true; apps.set_columns(m); wish(m); apps.relist(m,false) }
+        Id.Small => { open_small(m,w) }
+        Id.More => { commands.window_menu(m,w) }
+        Id.Options => { go(m,w,settings.Page.Options,0) }
+        Id.Back => { if m.page == settings.Page.Services && m.v.reading { services.leave_log(m,w); return true }; go(m,w,settings.Page.Apps,0) }
+        _ => { return false }
+    }
+    return true
+}

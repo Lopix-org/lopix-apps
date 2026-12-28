@@ -1,0 +1,491 @@
+// The page that you put together yourself, and the small window. Cards stand on a grid of six columns.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.charts as charts
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.panels as panels
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text as text_draw
+import lopix.system.sensors as sensors
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.choice
+import lopix.ui.commands
+import lopix.ui.layout
+import lopix.ui.push_button
+import shared.text as txt
+import taskmanager.cards as cards
+import taskmanager.computer as computer
+import taskmanager.facts as facts
+import taskmanager.hardware as hardware
+import taskmanager.history as history
+import taskmanager.model
+import taskmanager.page as page
+import taskmanager.past as past
+import taskmanager.says as says
+import taskmanager.settings as settings
+
+const UNIT = 88
+const GAP = 12
+const EDGE = 16
+const GALLERY = 236
+const GRIP = 12
+const CHART = 3000
+
+fn name_of(k: settings.Card) -> *const u8 {
+    let all = ["Processor","Each core","Memory","Graphics","Video memory","Drive","Network","Temperatures","Power","Busiest apps","Shortages"]
+    return all[k as i64]
+}
+fn picture_of(k: settings.Card) -> i64 {
+    let all = [icons.Icon.Chip,icons.Icon.Chip,icons.Icon.Ram,icons.Icon.GraphicsCard,icons.Icon.GraphicsCard,icons.Icon.Drive,icons.Icon.Network,icons.Icon.Thermometer,icons.Icon.Bolt,icons.Icon.List,icons.Icon.Clock]
+    return all[k as i64]
+}
+// Whether it has a line that can also be bars or a number.
+fn has_line(k: settings.Card) -> bool {
+    match k {
+        settings.Card.Cores, settings.Card.Heat, settings.Card.Power, settings.Card.Busiest, settings.Card.Pressure => { return false }
+        _ => { return true }
+    }
+}
+
+// ---- The toolbar ----
+
+fn tools(m: *Model, w: *kit.Window, b: *Box) {
+    if !m.editing {
+        let e = PushButton { name:"Edit",icon:icons.Icon.Edit }
+        let r = kit.cut_end(w,b,kit.button_width(w,e)+12)
+        kit.button(w,Id.Edit,layouts.part_at(w,r,4,r.y+1,r.w-12,r.h-2),e,null)
+        return
+    }
+    let all = [PushButton { name:"Done",primary:true },PushButton { name:"Cancel" },PushButton { name:"Usual cards" }]
+    let ids = [Id.EditDone,Id.EditCancel,Id.EditUsual]
+    for i, one in all {
+        let wide = kit.button_width(w,one)
+        if b.w < wide+120 { break }
+        let r = kit.cut_end(w,b,wide+8)
+        kit.button(w,ids[i],layouts.part_at(w,r,0,r.y+1,wide,r.h-2),one,null)
+    }
+    var why: *const u8
+    if m.undone.count == 0 { why = "Nothing was changed" }
+    let r = kit.cut_end(w,b,b.h+8)
+    kit.button(w,Id.EditUndo,layouts.part_at(w,r,0,r.y,r.h,r.h),PushButton { name:"Undo",icon:icons.Icon.Undo,symbol:true,plain:true },why)
+}
+
+// ---- The grid ----
+
+struct Grid { box: Box, across: i64, cell: i64, spots: [settings.CARDS]cards.Spot, lines: i64 }
+var grid: Grid
+fn arrange(m: *const Model, w: *kit.Window, room: Box) {
+    grid.across = cards.ACROSS
+    if room.w < 640 { grid.across = 4 }
+    if room.w < 380 { grid.across = 2 }
+    grid.cell = (room.w-2*EDGE-GAP*(grid.across-1))/grid.across
+    grid.lines = cards.lay(&m.set,grid.across,grid.spots[..])
+}
+fn box_of(w: *kit.Window, i: i64) -> Box {
+    let s = &grid.spots[i]
+    return layouts.part_at(w,grid.box,s.x*(grid.cell+GAP),grid.box.y+s.y*(UNIT+GAP),s.wide*(grid.cell+GAP)-GAP,s.high*(UNIT+GAP)-GAP)
+}
+fn show(m: *Model, w: *kit.Window, whole: Box) {
+    var room = whole
+    if m.editing && room.w > GALLERY+300 { gallery(m,w,kit.cut_end(w,&room,GALLERY)) }
+    layouts.ground(w,room,layouts.Ground {})
+    if m.set.card_count == 0 && !m.editing {
+        let b = [layouts.Button { id:Id.Edit,name:"Edit",primary:true }]
+        let q = layouts.Screen { id:Id.Page,icon:icons.Icon.Gauge,title:"No cards",text:"Put together what you want to see first.",buttons:b[..] }
+        layouts.screen(w,room,&q)
+        return
+    }
+    arrange(m,w,room)
+    let high = max_i64(room.h,grid.lines*(UNIT+GAP)-GAP+2*EDGE)
+    let b = kit.begin_scroll(w,Id.Overview,room,"Cards",high,&m.scroll)
+    grid.box = Box { x:room.x+EDGE,y:b.y+EDGE,w:room.w-2*EDGE,h:high-2*EDGE }
+    for i in 0..m.set.card_count {
+        if m.editing && m.drag == Drag.Card && m.moved && i == m.card { continue }
+        let r = box_of(w,i)
+        // What is not in sight costs nothing.
+        if r.y > room.y+room.h || r.y+r.h < room.y { continue }
+        card(m,w,r,i)
+    }
+    if m.editing {
+        let a = kit.Area { name:"Cards",draw:paint_edit,input:edit_input,keys:kit.Keys.Some,data:m as *void,role:at.NativeRole.List,value:spoken(m,w) }
+        kit.area(w,Id.CardOne,Box { x:room.x,y:b.y,w:room.w,h:high },&a)
+    }
+    kit.end_scroll(w)
+    if m.editing { card_panel(m,w,room) }
+}
+fn spoken(m: *const Model, w: *kit.Window) -> *const u8 {
+    if m.card < 0 || m.card >= m.set.card_count { return "No card is chosen" }
+    let c = &m.set.cards[m.card]
+    var s = joined(w,name_of(c.kind),", card ",said(w,number,m.card+1))
+    s = joined(w,s," of ",said(w,number,m.set.card_count))
+    s = joined(w,s,", ",said(w,number,c.wide))
+    return joined(w,s," columns wide, ",joined(w,said(w,number,c.high)," lines high",""))
+}
+fn number(t: *txt.Text, n: i64) { txt.add_number(t,n) }
+
+// ---- One card ----
+
+fn card(m: *Model, w: *kit.Window, box: Box, i: i64) {
+    let c = &m.set.cards[i]
+    let pc = &m.shot.pc
+    var p = page.Put { m:m,w:w,box:box,y:box.y,said:100*(i+1) }
+    layouts.ground(w,box,layouts.Ground { tone:layouts.Tone.Deep,card:true })
+    let b = Box { x:box.x+13,y:box.y+11,w:box.w-26,h:box.h-22 }
+    let l = &m.past
+    var one = page.Line { id:CHART+i,name:name_of(c.kind),small:"",value:"",most:1000 }
+    match c.kind {
+        settings.Card.Processor => { one.value = facts.percent(w,pc.busy); one.first = page.series_of(&p,&l.busy,c.span) }
+        settings.Card.Memory => {
+            if pc.memory_known {
+                let used = past.used(&pc.memory)
+                one.value = facts.of(w,used,pc.memory.total)
+                if c.look == settings.Look.Number || b.w < 170 { one.value = facts.percent(w,used*1000/max_i64(1,pc.memory.total)) }
+            } else { one.value = "–" }
+            one.first = page.series_of(&p,&l.memory,c.span)
+            if c.look == settings.Look.Bars { memory_card(m,&p,b,&one); return }
+        }
+        settings.Card.Graphics, settings.Card.CardMemory => {
+            let k = computer.main_card(pc)
+            if k < 0 { one.value = "None" }
+            else if c.kind == settings.Card.Graphics { one.value = facts.percent(w,pc.cards[k].load.busy); one.first = page.series_of(&p,&l.cards[k].busy,c.span) }
+            else { one.value = facts.of(w,pc.cards[k].load.memory,pc.cards[k].load.memory_total); one.most = max_i64(1,pc.cards[k].load.memory_total); one.first = page.series_of(&p,&l.cards[k].memory,c.span) }
+        }
+        settings.Card.Drive => {
+            let k = computer.main_drive(pc)
+            if k < 0 { one.value = "None" }
+            else {
+                let q = past.drive_of(&m.past,&pc.drives[k].name)
+                one.name = facts.drive_name(w,pc,k)
+                one.value = facts.rate(w,facts.traffic(pc,k))
+                one.first = kit.many[i64](w,history.POINTS)
+                let _ = history.sum(&q.taken,&q.written,c.span,l.at,one.first)
+                one.most = hardware.edge_of(one.first,one.second,1048576)
+            }
+        }
+        settings.Card.Network => {
+            one.value = facts.rate(w,facts.net_traffic(pc))
+            one.first = page.series_of(&p,&l.all_received,c.span)
+            one.second = page.series_of(&p,&l.all_sent,c.span)
+            one.one = "Received"; one.two = "Sent"
+            one.most = hardware.edge_of(one.first,one.second,102400)
+        }
+        settings.Card.Cores => { cores_card(m,&p,b); return }
+        _ => { rows_card(m,&p,b,c.kind); return }
+    }
+    one.said = one.value
+    one.bars = c.look == settings.Look.Bars
+    if c.look == settings.Look.Number { number_card(&p,b,&one); return }
+    page.title(&p,b,one.name,"",one.value)
+    var top = page.title_high(&p)+8
+    if one.one != null && b.h > top+90 && !one.bars { page.legend(&p,b,0,b.y+top,&one); top += page.title_high(&p)+8 }
+    if b.h-top >= 16 { page.chart(&p,Box { x:b.x,y:b.y+top,w:b.w,h:b.h-top },one) }
+}
+fn number_card(p: *page.Put, b: Box, l: *const page.Line) {
+    page.title(p,b,l.name,"","")
+    let top = page.title_high(p)
+    var role = TypeRole.Figure
+    if page.width_of(p,l.value,role) > b.w || b.h-top < 40 { role = TypeRole.Headline }
+    let r = Box { x:b.x,y:b.y+top,w:b.w,h:b.h-top }
+    page.mark(p,r,layouts.Mark { name:l.value,style:role,tone:layouts.Tone.Deep,center:true })
+    page.say(p,r,l.value,at.NativeRole.Label)
+}
+fn memory_card(m: *Model, p: *page.Put, b: Box, l: *const page.Line) {
+    let c = &m.shot.pc.memory
+    page.title(p,b,l.name,"",l.value)
+    if !m.shot.pc.memory_known { return }
+    var y = b.y+page.title_high(p)+14
+    let high = min_i64(26,b.y+b.h-y)
+    if high < 6 { return }
+    hardware.stack(p.w,Box { x:b.x,y:y,w:b.w,h:high },c)
+    y += 26+14
+    let line = page.line_of(p,TypeRole.Auxiliary)
+    if y+line > b.y+b.h { return }
+    var words_ = "No swap"
+    let swap = c.swap-c.swap_free
+    if c.swap > 0 { words_ = "Swap is empty" }
+    if swap > 0 { words_ = joined(p.w,"Swap ",facts.size(p.w,swap),"") }
+    let n = m.shot.pc.pressure[1]
+    if n == 0 { words_ = joined(p.w,words_,", no shortage","") } else if n > 0 { words_ = joined(p.w,words_,", shortage ",said(p.w,says.tenths,max_i64(1,(n+5)/10))) }
+    let r = Box { x:b.x,y:y,w:b.w,h:line }
+    page.mark(p,r,layouts.Mark { name:words_,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+    page.say(p,r,words_,at.NativeRole.Label)
+}
+// A bar for each core.
+fn cores_card(m: *Model, p: *page.Put, b: Box) {
+    let pc = &m.shot.pc
+    page.title(p,b,"Each core","",joined(p.w,said(p.w,number,pc.core_count)," threads",""))
+    let top = page.title_high(p)+8
+    let all = kit.many[i64](p.w,pc.core_count)
+    if pc.core_count == 0 || b.h-top < 16 { return }
+    for i in 0..all.len { all[i] = pc.core[i] as i64 }
+    page.chart(p,Box { x:b.x,y:b.y+top,w:b.w,h:b.h-top },page.Line { id:CHART+p.said/100-1,name:"Each core",said:facts.percent(p.w,pc.busy),first:all,most:1000,bars:true })
+}
+fn rows_card(m: *Model, p: *page.Put, b: Box, k: settings.Card) {
+    let pc = &m.shot.pc
+    let w = p.w
+    var r: page.Rows
+    var none = "Reading…"
+    match k {
+        settings.Card.Busiest => { hardware.users(p,facts.Of.Processor,&r); if m.shot.listed && m.shot.rates { none = "No app does anything now." } }
+        settings.Card.Heat => {
+            for i in 0..pc.sensors.count { if hardware.first_of(pc,i) { let q = &pc.sensors.list[i]; page.row(&r,page.Row { name:facts.sensor_name(w,q),value:facts.heat(m,w,q.value,true) }) } }
+            none = "No sensor says it."
+        }
+        settings.Card.Power => {
+            for i in 0..pc.sensors.count { let q = &pc.sensors.list[i]; if q.kind == sensors.Kind.Power && q.known { page.row(&r,page.Row { name:facts.sensor_name(w,q),value:said(w,says.watts,q.value) }) } }
+            none = "Linux tells it only to the administrator."
+        }
+        _ => {
+            let names_ = ["Processor","Memory","Drives"]
+            for i in 0..3 {
+                var v = "–"
+                if pc.pressure[i] == 0 { v = "None" }
+                if pc.pressure[i] > 0 { v = said(w,says.tenths,max_i64(1,(pc.pressure[i]+5)/10)) }
+                page.row(&r,page.Row { name:names_[i],value:v })
+            }
+        }
+    }
+    page.title(p,b,name_of(k),"","")
+    page.rows_in(p,b,b.y+page.title_high(p)+6,&r,none)
+}
+
+// ---- Editing ----
+
+fn gallery(m: *Model, w: *kit.Window, box: Box) {
+    layouts.ground(w,box,layouts.Ground { tone:layouts.Tone.Face,start:true })
+    let line = kit.line(w)
+    let words_ = "Press one to add it. Then drag it to its place, or pull its corner."
+    let high = layouts.measure(w,words_,TypeRole.Auxiliary,box.w-32).h
+    let b = kit.begin_scroll(w,Id.CardMenu,Box { x:box.x+1,y:box.y,w:box.w-1,h:box.h },"Add a card",14+line+high+10+settings.CARD_KINDS*(line+8)+6,&m.aside)
+    var y = b.y+10
+    layouts.mark(w,layouts.part_at(w,box,16,y,box.w-32,line),layouts.Mark { name:"Add a card",style:TypeRole.Emphasis,tone:layouts.Tone.Face })
+    layouts.speak(w,Id.CardMenu,1,at.NativeRole.Heading,"Add a card",layouts.part_at(w,box,16,y,box.w-32,line))
+    y += line
+    layouts.mark(w,layouts.part_at(w,box,16,y,box.w-32,high),layouts.Mark { name:words_,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Face,wrap:true })
+    y += high+10
+    var why: *const u8
+    if m.set.card_count >= settings.CARDS { why = "There is no room for more cards" }
+    for i in 0..settings.CARD_KINDS {
+        let k = i as settings.Card
+        kit.place_button(w,kit.key(Id.Add,i+1),layouts.part_at(w,box,12,y,box.w-24,line+2),PushButton { name:name_of(k),icon:picture_of(k),start:true },why)
+        y += line+8
+    }
+    kit.end_scroll(w)
+}
+fn card_panel(m: *Model, w: *kit.Window, room: Box) {
+    if m.card < 0 || m.card >= m.set.card_count { return }
+    let c = &m.set.cards[m.card]
+    let line = kit.line(w)
+    let lines = has_line(c.kind)
+    let cores = c.kind == settings.Card.Processor || c.kind == settings.Card.Cores
+    let rows_ = 2*(lines as i64)+cores as i64
+    let r = box_of(w,m.card)
+    let high = 14+28+rows_*(line+12)+6+line+14
+    let wide = 330
+    // Below the title of its card, so that the card can be seen while it changes.
+    let hang = panels.PanelAt { id:Id.CardPanel,name:name_of(c.kind),at:Id.CardOne,width:wide,height:high,part:Box { x:r.x+13,y:r.y,w:r.w-26,h:min_i64(40,r.h) } }
+    var box: Box
+    if !kit.hanging_panel(w,&hang,&box) { return }
+    var b = Box { x:box.x+16,y:box.y+14,w:box.w-32,h:box.h-28 }
+    kit.heading(w,Id.CardTitle,kit.cut_top(w,&b,28),name_of(c.kind))
+    if lines {
+        var middle = "Bars"
+        if c.kind == settings.Card.Memory { middle = "Parts" }
+        let looks = [Choice { key:kit.key(Id.CardLook,1),name:"Line",checked:c.look == settings.Look.Line },Choice { key:kit.key(Id.CardLook,2),name:middle,value:1,checked:c.look == settings.Look.Bars },Choice { key:kit.key(Id.CardLook,3),name:"Number",value:2,checked:c.look == settings.Look.Number }]
+        choice_row(w,&b,"Shows",looks[..])
+        let spans = [Choice { key:kit.key(Id.CardSpan,1),name:"1 min",checked:c.span == 0 },Choice { key:kit.key(Id.CardSpan,2),name:"10 min",value:1,checked:c.span == 1 },Choice { key:kit.key(Id.CardSpan,3),name:"1 h",value:2,checked:c.span == 2 }]
+        choice_row(w,&b,"Goes back",spans[..])
+    }
+    if cores {
+        let q = kit.cut_top(w,&b,line+12)
+        kit.toggle(w,Id.CardWide,Box { x:q.x,y:q.y+6,w:q.w,h:line },"Each core on its own",c.kind == settings.Card.Cores)
+    }
+    let _ = kit.cut_top(w,&b,6)
+    kit.button(w,Id.CardGone,layouts.part_at(w,b,0,b.y,kit.button_width(w,PushButton { name:"Remove card" }),line),PushButton { name:"Remove card" },null)
+    kit.end_panel(w)
+}
+fn choice_row(w: *kit.Window, b: *Box, name: *const u8, all: []const Choice) {
+    let line = kit.line(w)
+    let q = kit.cut_top(w,b,line+12)
+    let wide = min_i64(q.w-70,kit.options_width(w,ChoiceRole.Joined,all))
+    layouts.mark(w,layouts.part_at(w,q,0,q.y+6,q.w-wide-8,line),layouts.Mark { name:name,style:TypeRole.Body,tone:layouts.Tone.Face })
+    kit.options(w,layouts.part_at(w,q,q.w-wide,q.y+6,wide,line),ChoiceRole.Joined,name,all)
+}
+// Over the cards while they are edited: frames, the corner, and the one that is dragged.
+fn paint_edit(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let m = v.data as *Model
+    let t = v.theme
+    let key = indicator_ink(t.deep,t.key)
+    if m.card < 0 || m.card >= m.set.card_count { return }
+    let r = box_of(w,m.card)
+    if m.drag == Drag.Card && m.moved {
+        // Where it will stand, and itself below the pointer.
+        edge_fill(c,r,v.percent,6,2,key,wash(t,t.base,Wash.Tint))
+        let b = Box { x:v.box.x+m.drag_x-m.off_x,y:v.box.y+m.drag_y-m.off_y,w:r.w,h:r.h }
+        edge_fill(c,b,v.percent,6,1,key,t.deep)
+        let s = text_style(t,TypeRole.Emphasis)
+        text_draw.paint_text_centered(c,b,b.x,name_of(m.set.cards[m.card].kind),s,text_draw.TextOptions { width:b.w,align:text_draw.TextAlign.Center },readable_ink(t.deep,t.ink))
+        return
+    }
+    // Four lines, so that the card itself stays.
+    let n = 2
+    for one in [Box { x:r.x,y:r.y,w:r.w,h:n },Box { x:r.x,y:r.y+r.h-n,w:r.w,h:n },Box { x:r.x,y:r.y,w:n,h:r.h },Box { x:r.x+r.w-n,y:r.y,w:n,h:r.h }] { device_fill(c,snapped(one,v.percent),v.percent,key) }
+    device_round(c,snapped(grip(w,r),v.percent),v.percent,3,key)
+}
+fn grip(w: *kit.Window, r: Box) -> Box { return layouts.part_at(w,r,r.w-GRIP/2-1,r.y+r.h-GRIP/2-1,GRIP,GRIP) }
+fn inside(b: Box, x: i64, y: i64, more: i64) -> bool { return x >= b.x-more && y >= b.y-more && x < b.x+b.w+more && y < b.y+b.h+more }
+// Area coordinates count from its corner, which is EDGE away from the grid.
+fn hit(m: *const Model, w: *kit.Window, x: i64, y: i64) -> i64 {
+    for i in 0..m.set.card_count { if inside(box_of(w,i),x,y,0) { return i } }
+    return -1
+}
+fn change(m: *Model) { if !m.kept { cards.keep(&m.undone,&m.set); m.kept = true } }
+fn edit_input(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let m = e.data as *Model
+    let x = e.x+grid.box.x-EDGE
+    let y = e.y+grid.box.y-EDGE
+    match e.kind {
+        kit.AreaKind.Down => {
+            if e.button != 1 { return false }
+            m.moved = false
+            m.kept = false
+            m.drag_x = e.x; m.drag_y = e.y
+            if m.card >= 0 && m.card < m.set.card_count && inside(grip(w,box_of(w,m.card)),x,y,5) { m.drag = Drag.Edge; return true }
+            m.card = hit(m,w,x,y)
+            if m.card < 0 { return true }
+            let r = box_of(w,m.card)
+            m.off_x = x-r.x; m.off_y = y-r.y
+            m.drag = Drag.Card
+            return true
+        }
+        kit.AreaKind.Move => {
+            if m.drag == Drag.None { return false }
+            if !m.moved && abs(e.x-m.drag_x)+abs(e.y-m.drag_y) < 6 { return true }
+            m.moved = true
+            m.drag_x = e.x; m.drag_y = e.y
+            if m.drag == Drag.Edge {
+                let r = box_of(w,m.card)
+                var wide = x-r.x
+                if w.view.rtl { wide = r.x+r.w-x }
+                let a = (wide+GAP+(grid.cell+GAP)/2)/(grid.cell+GAP)
+                let b = (y-r.y+GAP+(UNIT+GAP)/2)/(UNIT+GAP)
+                if a != m.set.cards[m.card].wide || b != m.set.cards[m.card].high { change(m); let _ = cards.resize(&m.set,m.card,a,b) }
+                return true
+            }
+            let over = hit(m,w,x,y)
+            if over >= 0 && over != m.card { change(m); cards.move(&m.set,m.card,over); m.card = over }
+            return true
+        }
+        kit.AreaKind.Up => {
+            let was = m.drag
+            m.drag = Drag.None
+            if was == Drag.Card && !m.moved && e.button == 1 { kit.open_panel(w,Id.CardPanel,Id.CardOne,Id.CardLook) }
+            m.moved = false
+            return was != Drag.None
+        }
+        kit.AreaKind.Leave, kit.AreaKind.Blur => { if m.drag != Drag.None && e.kind == kit.AreaKind.Blur { m.drag = Drag.None; m.moved = false; return true }; return false }
+        kit.AreaKind.Key => { return edit_key(m,w,e) }
+        _ => { return false }
+    }
+    return false
+}
+fn abs(n: i64) -> i64 { if n < 0 { return -n }; return n }
+// Arrows go from card to card, with Ctrl they move it, with Shift they change its size.
+fn edit_key(m: *Model, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let n = m.set.card_count
+    if n == 0 { return false }
+    if m.card < 0 || m.card >= n { if e.sym >= 0xff51u32 && e.sym <= 0xff54u32 { m.card = 0; return true }; return false }
+    var dx = 0
+    var dy = 0
+    match e.sym {
+        0xff51 => { dx = -1 }
+        0xff53 => { dx = 1 }
+        0xff52 => { dy = -1 }
+        0xff54 => { dy = 1 }
+        0xff0d, 0x20 => { kit.open_panel(w,Id.CardPanel,Id.CardOne,Id.CardLook); return true }
+        0xffff => { m.kept = false; change(m); cards.remove(&m.set,m.card); m.card = min_i64(m.card,m.set.card_count-1); wish(m); return true }
+        _ => { return false }
+    }
+    if w.view.rtl { dx = -dx }
+    if (e.mods & COMMAND_SHIFT) != 0u32 {
+        m.kept = false
+        let c = m.set.cards[m.card]
+        change(m)
+        if !cards.resize(&m.set,m.card,c.wide+dx,c.high+dy) { m.undone.count -= 1 }
+    }
+    else if (e.mods & COMMAND_CTRL) != 0u32 {
+        let to = m.card+dx+dy
+        if to >= 0 && to < n { m.kept = false; change(m); cards.move(&m.set,m.card,to); m.card = to }
+    }
+    else { m.card = max_i64(0,min_i64(n-1,m.card+dx+dy)) }
+    kit.say(w,Id.CardOne)
+    return true
+}
+fn act_on(m: *Model, w: *kit.Window, a: *const kit.Action) -> bool {
+    if a.kind == kit.ActionKind.Escape && m.editing { m.card = -1; return true }
+    let one = m.card >= 0 && m.card < m.set.card_count
+    m.kept = false
+    if a.kind == kit.ActionKind.Change && one {
+        let c = &m.set.cards[m.card]
+        match a.id {
+            Id.CardLook => { change(m); c.look = a.value as settings.Look }
+            Id.CardSpan => { change(m); c.span = a.value }
+            Id.CardWide => { change(m); if c.kind == settings.Card.Cores { c.kind = settings.Card.Processor } else { c.kind = settings.Card.Cores }; wish(m) }
+            _ => { return false }
+        }
+        return true
+    }
+    if a.kind != kit.ActionKind.Press { return false }
+    match a.id {
+        Id.Edit => { m.editing = true; m.card = -1; m.undone.count = 0; cards.copy(&m.set,&m.before); kit.focus(w,Id.CardOne) }
+        Id.EditDone => { m.editing = false; let _ = settings.save(&m.set); wish(m) }
+        Id.EditCancel => { m.editing = false; cards.put_back(&m.set,&m.before); wish(m) }
+        Id.EditUsual => { change(m); settings.usual_cards(&m.set); m.card = -1; wish(m) }
+        Id.EditUndo => { let _ = cards.undo(&m.undone,&m.set); m.card = -1; wish(m) }
+        Id.Add => { change(m); m.card = cards.add(&m.set,(a.row-1) as settings.Card); wish(m); m.scroll = 1000000 }
+        Id.CardGone => { kit.close_panel(w); change(m); cards.remove(&m.set,m.card); m.card = -1; wish(m) }
+        _ => { return false }
+    }
+    return true
+}
+
+// ---- The small window ----
+
+struct Tiny { name: *const u8, value: *const u8, first: []i64, most: i64 }
+fn small(m: *Model, w: *kit.Window, room: Box) {
+    layouts.ground(w,room,layouts.Ground {})
+    if m.shot == null { return }
+    let pc = &m.shot.pc
+    let p = page.Put { m:m,w:w,box:room }
+    var all: [5]Tiny
+    var n = 0
+    all[n] = Tiny { name:"Processor",value:facts.percent(w,pc.busy),first:page.series_of(&p,&m.past.busy,0),most:1000 }; n += 1
+    let k = computer.main_card(pc)
+    if k >= 0 && !pc.cards[k].load.sleeping { all[n] = Tiny { name:"Graphics",value:facts.percent(w,pc.cards[k].load.busy),first:page.series_of(&p,&m.past.cards[k].busy,0),most:1000 }; n += 1 }
+    if pc.memory_known { all[n] = Tiny { name:"Memory",value:facts.percent(w,past.used(&pc.memory)*1000/max_i64(1,pc.memory.total)),first:page.series_of(&p,&m.past.memory,0),most:1000 }; n += 1 }
+    let d = computer.main_drive(pc)
+    if d >= 0 {
+        let q = past.drive_of(&m.past,&pc.drives[d].name)
+        let s = kit.many[i64](w,history.POINTS)
+        let _ = history.sum(&q.taken,&q.written,0,m.past.at,s)
+        let none: []const i64 = s[..0]
+        all[n] = Tiny { name:"Drive",value:facts.rate(w,facts.traffic(pc,d)),first:s,most:hardware.edge_of(s,none,1048576) }; n += 1
+    }
+    let inner = Box { x:room.x+14,y:room.y+10,w:room.w-28,h:room.h-20 }
+    let each = min_i64(60,(inner.h+9)/n)
+    let high = max_i64(10,each-9)
+    var y = inner.y+(inner.h-each*n+9)/2
+    for i in 0..n {
+        let q = &all[i]
+        layouts.mark(w,layouts.part_at(w,inner,0,y,72,high),layouts.Mark { name:q.name,style:TypeRole.Body })
+        let c = charts.Chart { name:q.name,value:q.value,first:q.first,most:q.most,bare:true }
+        charts.chart(w,CHART+i,layouts.part_at(w,inner,82,y,inner.w-82-76,high),&c)
+        layouts.mark(w,layouts.part_at(w,inner,inner.w-70,y,70,high),layouts.Mark { name:q.value,style:TypeRole.Emphasis,end:true })
+        y += each
+    }
+}

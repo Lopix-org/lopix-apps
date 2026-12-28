@@ -3,6 +3,7 @@
 #   make -j2 -f desktop.mk explorer-lopix explorer-sonic
 #   make -j2 -f desktop.mk lopad-lopix lopad-sonic
 #   make -j2 -f desktop.mk crisp-lopix crisp-sonic helix-lopix helix-sonic
+#   make -j2 -f desktop.mk taskmanager-lopix taskmanager-sonic
 # Pictures are in build/desktop.
 include Makefile
 SERVER ?= ../lopix-server/build/lopix-server

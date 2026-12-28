@@ -1,0 +1,159 @@
+// Rates of programs from written files and an own clock: short programs, children that
+// ended, numbers that are used again, a card with one connection behind two files.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import shared.text as txt
+import lopix.system.nvidia as nvidia
+import taskmanager.computer as computer
+import taskmanager.ledger as ledger
+
+const S = 1000000000
+var failed: bool
+var l: ledger.Ledger
+var dropped: i64
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("ledger: FAIL ")
+    io_println(what)
+    failed = true
+}
+fn write(path: *const u8, text: *const u8) {
+    let fd = os_open(path,OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC,420)
+    check(fd >= 0,path)
+    if fd < 0 { return }
+    check(os_write(fd,text,str_len(text)) == str_len(text),"written")
+    let _ = os_close(fd)
+}
+fn at(t: *txt.Text, pid: i64, name: *const u8) { t.len = 0; txt.add(t,"/tmp/proc/"); txt.add_number(t,pid); txt.add(t,name) }
+fn program(pid: i64, parent: i64, start: i64, ticks: i64, ended: i64, traffic: i64) {
+    var p: [128]u8
+    var b: [512]u8
+    var path = txt.Text { at:&p,room:128 }
+    at(&path,pid,"")
+    check(fs_mkdir_p(&p,493) >= 0,"folder")
+    at(&path,pid,"/stat")
+    var t = txt.Text { at:&b,room:512 }
+    txt.add_number(&t,pid); txt.add(&t," (p) S "); txt.add_number(&t,parent); txt.add(&t," 0 0 0 0 4194304 0 0 0 0 ")
+    txt.add_number(&t,ticks); txt.add(&t," 0 "); txt.add_number(&t,ended); txt.add(&t," 0 20 0 1 0 "); txt.add_number(&t,start); txt.add(&t," 0 0 0\n")
+    write(&p,&b)
+    at(&path,pid,"/statm"); write(&p,"500 30 10 0 0 0 0\n")
+    at(&path,pid,"/io")
+    if traffic < 0 { fs_unlink(&p); return }
+    t.len = 0
+    txt.add(&t,"read_bytes: "); txt.add_number(&t,traffic); txt.add(&t,"\nwrite_bytes: 0\n")
+    write(&p,&b)
+}
+fn gone(pid: i64) {
+    let names = ["/stat","/statm","/io",""]
+    var p: [128]u8
+    var path = txt.Text { at:&p,room:128 }
+    for i in 0..4 { at(&path,pid,names[i]); if i < 3 { fs_unlink(&p) } else { fs_rmdir(&p) } }
+}
+fn drop(note: *void) { dropped += 1 }
+fn step(now: i64) { check(ledger.step(&l,now,ledger.Want { memory:true,traffic:true }),"reading") }
+fn of(pid: i64) -> *ledger.Program {
+    let i = ledger.place(&l.now,pid)
+    check(i >= 0,"program is there")
+    return &l.now.list[max_i64(0,i)]
+}
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+var note: i64
+
+fn rates() {
+    program(1,0,1,100,1000,0); program(50,1,500,10,0,4096); program(60,50,600,0,0,-1)
+    step(S)
+    check(of(50).cpu == ledger.UNKNOWN && of(50).taken == ledger.UNKNOWN,"one reading is no rate")
+    check(of(50).up == 0 && of(60).up == 1 && of(50).p.own == 20*os_page_size(),"parents and memory")
+    of(50).note = (&note) as *void
+    program(50,1,500,60,0,4096+1000)
+    // Two seconds passed, not one.
+    step(3*S)
+    check(of(50).cpu == 250000 && of(50).late == 0,"half a second of work in two seconds is a quarter")
+    check(of(50).taken == 500 && of(60).taken == ledger.UNKNOWN,"bytes, and the program of another user")
+    check(of(50).note == (&note) as *void && dropped == 0,"its note moves along")
+}
+fn ended_ones() {
+    // 60 worked for 40 ticks before our eyes, 5 more until it ended. Its parent has all 45,
+    // and 30 more from programs that nobody saw.
+    program(60,50,600,40,0,7000)
+    step(4*S)
+    check(of(60).cpu == 400000,"seen")
+    program(60,50,600,40,0,7000); step(5*S)
+    gone(60)
+    program(50,1,500,60,75,4096+1000+7100)
+    step(6*S)
+    check(of(50).cpu == 0 && of(50).late == 350000,"what nobody saw stays, what was seen does not come twice")
+    check(of(50).taken == 100,"the same with traffic")
+    // The whole family ends. 1 gets the counters of both.
+    program(61,50,900,0,0,0); step(7*S)
+    program(61,50,900,20,0,0); step(8*S)
+    gone(61); gone(50)
+    program(1,0,1,100,1000+60+75+20+4,20000)
+    step(9*S)
+    check(of(1).late == 40000,"a family that ended together")
+    check(dropped == 1,"a note without its program is given back")
+}
+fn orphans() {
+    // 71 is a child of 70. 70 ends first, so 71 goes to 1, which waits for it.
+    program(70,1,1000,0,0,0); program(71,70,1001,0,0,0); step(10*S)
+    program(71,70,1001,50,0,0); step(11*S)
+    gone(70); gone(71)
+    program(1,0,1,100,1159+50,20000)
+    step(12*S)
+    check(of(1).late == 0,"an orphan is not counted twice")
+}
+fn used_again() {
+    program(80,1,2000,5000,0,0); step(13*S)
+    program(80,1,2500,10,0,0); step(14*S)
+    check(of(80).born && of(80).cpu == 100000,"the same number with another start is another program")
+    program(80,1,2500,5,0,0); step(15*S)
+    check(of(80).cpu == 0,"never below zero")
+    ledger.rest(&l)
+    program(80,1,2500,500000,0,0); step(500*S)
+    check(of(80).cpu == ledger.UNKNOWN,"the time nobody looked is no rate")
+    program(80,1,2500,500100,0,0); step(501*S)
+    check(of(80).cpu == ledger.WHOLE,"one whole processor")
+}
+fn many() {
+    for i in 0..1500 { program(2000+i,1,3000+i,i,0,-1) }
+    step(502*S)
+    check(l.now.count == 1502 && of(3499).p.ticks == 1499,"more than there was room for")
+    for i in 0..1500 { gone(2000+i) }
+    step(503*S)
+}
+fn cards() {
+    program(90,1,9000,0,0,0)
+    check(fs_mkdir_p("/tmp/proc/90/fd",493) >= 0 && fs_mkdir_p("/tmp/proc/90/fdinfo",493) >= 0,"folders")
+    check(@syscall(88,"/dev/dri/renderD128","/tmp/proc/90/fd/5") == 0 && @syscall(88,"/dev/dri/renderD128","/tmp/proc/90/fd/6") == 0,"doors")
+    let a = "drm-client-id: 9\ndrm-pdev: 0000:03:00.0\ndrm-resident-vram: 10 KiB\ndrm-engine-gfx: 1000 ns\ndrm-engine-enc: 0 ns\n"
+    write("/tmp/proc/90/fdinfo/5",a); write("/tmp/proc/90/fdinfo/6",a)
+    let want = ledger.Want { graphics:true }
+    check(ledger.step(&l,504*S,want),"cards")
+    check(of(90).draw == ledger.UNKNOWN && of(90).card_memory == 10240,"one connection behind two files")
+    let b = "drm-client-id: 9\ndrm-pdev: 0000:03:00.0\ndrm-resident-vram: 10 KiB\ndrm-engine-gfx: 250001000 ns\ndrm-engine-enc: 500000000 ns\n"
+    write("/tmp/proc/90/fdinfo/5",b); write("/tmp/proc/90/fdinfo/6",b)
+    check(ledger.step(&l,505*S,want),"cards again")
+    check(of(90).draw == 250000 && of(90).video == 500000,"drawing and video, counted once")
+    check(of(1).draw == ledger.UNKNOWN,"no connection")
+    // A card that tells of all programs itself.
+    ledger.others(&l,"0000:03:00.0")
+    check(ledger.step(&l,506*S,want) && of(90).draw == ledger.UNKNOWN && of(90).card_memory == ledger.UNKNOWN,"its files are not counted")
+    var a: computer.Asked
+    let used = [nvidia.Sample { pid:90,card:30,encoder:80,decoder:40 },nvidia.Sample { pid:90,card:20 },nvidia.Sample { pid:1,card:4000000000 },nvidia.Sample {}]
+    computer.use_of(&a,used[..])
+    let held = [nvidia.Holder { pid:90,used:4096 },nvidia.Holder { pid:1,used:nvidia.NOT_SAID }]
+    computer.memory_of(&a,held[..]); computer.memory_of(&a,held[..1])
+    for &q in a.list[..a.count] { ledger.told(&l,q.pid,q.draw,q.video,q.memory) }
+    check(of(90).draw == 300000 && of(90).video == 1000000 && of(90).card_memory == 4096,"what the card told")
+    check(of(1).draw == 0 && of(1).card_memory == ledger.UNKNOWN,"not said is not nothing")
+}
+fn main() -> i64 {
+    check(ledger.open(&l,"/tmp/proc",drop),"open")
+    rates(); ended_ones(); orphans(); used_again(); many(); cards()
+    ledger.close(&l)
+    if failed { return 1 }
+    io_println("ledger passed")
+    return 0
+}

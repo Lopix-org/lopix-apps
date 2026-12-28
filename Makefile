@@ -19,7 +19,7 @@ ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr -
 PREFIX ?= /usr/local
 SHARE := $(DESTDIR)$(PREFIX)/share
 
-APPS := larp explorer lopad crisp helix
+APPS := larp explorer lopad crisp helix taskmanager
 .PHONY: all clean $(APPS) run $(APPS:%=run-%) install $(APPS:%=install-%)
 all: $(APPS)
 $(APPS): %: $(BUILD)/src/%/main
@@ -33,6 +33,7 @@ NAME_explorer := Explorer
 NAME_lopad := Lopad
 NAME_crisp := Crisp
 NAME_helix := Helix
+NAME_taskmanager := TaskManager
 $(APPS:%=install-%): install-%: %
 	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop

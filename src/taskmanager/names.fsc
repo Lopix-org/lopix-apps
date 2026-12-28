@@ -1,0 +1,273 @@
+// The installed apps: which desktop entry is meant by a window class, a systemd group,
+// a file or a program. Reading them takes some milliseconds, so the reading thread
+// does it. Everything else works on the list alone.
+import std.mem
+import lopix.files.handlers as handlers
+import shared.apps as apps
+import shared.names as clean
+import shared.text as txt
+
+extern "libgio-2.0.so.0" fn g_app_info_get_commandline(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_startup_wm_class(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_categories(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_boolean(app: *void, key: *const u8) -> i32
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_nodisplay(app: *void) -> i32
+
+const NONE = -1
+const MOST = 2048
+struct Entry {
+    // The id has no ".desktop" behind it.
+    id: [128]u8, name: [96]u8, class: [96]u8,
+    // The file name of what it starts.
+    program: [64]u8,
+    // A game that Steam starts, as "440".
+    steam: [16]u8,
+    // It runs in a terminal, it is one, it starts its program in a way of its own.
+    inside: bool, terminal: bool, special: bool, hidden: bool,
+}
+struct Entries { list: *Entry, count: i64, room: i64 }
+
+fn close(e: *Entries) {
+    heap_free(e.list as *u8)
+    *e = Entries {}
+}
+fn add(e: *Entries, one: *const Entry) -> bool {
+    if e.count == MOST { return false }
+    if e.count == e.room {
+        let room = e.room+256
+        if room < 256 || room > MOST { return false }
+        let more = heap_realloc(e.list as *u8,room*sizeof(Entry))
+        if more == null { return false }
+        e.list = more as *Entry
+        e.room = room
+    }
+    e.list[e.count] = *one
+    e.count += 1
+    return true
+}
+// Takes the place of the old list.
+fn read(e: *Entries) {
+    e.count = 0
+    let head = apps.g_app_info_get_all()
+    var q = head
+    while q != null {
+        var one: Entry
+        if describe(q.data,&one) { let _ = add(e,&one) }
+        apps.g_object_unref(q.data)
+        q = q.next
+    }
+    apps.g_list_free(head)
+}
+fn describe(app: *void, out: *Entry) -> bool {
+    let id = apps.g_app_info_get_id(app)
+    if id == null { return false }
+    let name = apps.g_app_info_get_display_name(app)
+    if name != null { clean.shown(name[..str_len(name)],out.name[..]) }
+    let class = g_desktop_app_info_get_startup_wm_class(app)
+    if class != null { copy(class,out.class[..]) }
+    let kinds = g_desktop_app_info_get_categories(app)
+    out.terminal = kinds != null && has(kinds,"TerminalEmulator")
+    out.inside = g_desktop_app_info_get_boolean(app,"Terminal") != 0
+    out.hidden = g_desktop_app_info_get_nodisplay(app) != 0
+    let line = g_app_info_get_commandline(app)
+    if line != null { command(line,out) }
+    return named(id,out)
+}
+fn named(id: *const u8, out: *Entry) -> bool {
+    let n = str_len(id)
+    var size = n
+    if n > 8 && str_equal(id+n-8,".desktop") { size = n-8 }
+    if size == 0 || size > 127 { return false }
+    mem_copy_bytes(&out.id,id,size)
+    out.id[size] = 0
+    if out.name[0] == 0 { copy(&out.id,out.name[..]) }
+    return true
+}
+fn copy(s: *const u8, out: []u8) {
+    var i = 0
+    while s[i] != 0 && i < out.len-1 { out[i] = s[i]; i += 1 }
+    out[i] = 0
+}
+// "env A=1 /usr/bin/prog --flag %u"
+fn command(line: *const u8, out: *Entry) {
+    var at = 0
+    var first = true
+    while line[at] != 0 {
+        while line[at] == ' ' { at += 1 }
+        let quote = line[at] == '"'
+        if quote { at += 1 }
+        let from = at
+        while line[at] != 0 && line[at] != '"' && (quote || line[at] != ' ') { at += 1 }
+        let word = line[from..at]
+        if quote && line[at] == '"' { at += 1 }
+        if word.len == 0 { continue }
+        if first {
+            var base = 0
+            var setting = false
+            for i in 0..word.len { if word[i] == '/' { base = i+1 }; if word[i] == '=' { setting = true } }
+            if setting || same(word[base..],"env") { continue }
+            let n = word.len-base
+            if n > 0 && n < 64 { mem_copy_bytes(&out.program,&word[base],n); out.program[n] = 0 }
+            first = false
+            // The app stands behind these. Their own name says nothing.
+            if str_equal(&out.program,"flatpak") || str_equal(&out.program,"snap") { out.special = true }
+            continue
+        }
+        let game = "steam://rungameid/"
+        if word.len > 18 && word.len < 34 && mem_cmp_bytes(word.ptr,game,18) == 0 { mem_copy_bytes(&out.steam,&word[18],word.len-18) }
+        if word[0] != '%' { out.special = true }
+    }
+}
+fn same(s: []const u8, with: *const u8) -> bool { return s.len == str_len(with) && mem_cmp_bytes(s.ptr,with,s.len) == 0 }
+fn has(s: *const u8, word: *const u8) -> bool {
+    let n = str_len(word)
+    var i = 0
+    while s[i] != 0 {
+        var j = 0
+        while j < n && s[i+j] == word[j] { j += 1 }
+        if j == n { return true }
+        i += 1
+    }
+    return false
+}
+fn alike(a: *const u8, b: *const u8) -> bool {
+    var i = 0
+    while apps.low(a[i]) == apps.low(b[i]) { if a[i] == 0 { return true }; i += 1 }
+    return false
+}
+// "dolphin" of "org.kde.dolphin".
+fn last_part(id: *const u8) -> *const u8 {
+    var from = 0
+    var i = 0
+    while id[i] != 0 { if id[i] == '.' { from = i+1 }; i += 1 }
+    return id+from
+}
+
+// ---- Which one is meant ----
+
+fn by_id(e: *const Entries, id: *const u8) -> i64 {
+    if id[0] == 0 { return NONE }
+    for i in 0..e.count { if alike(&e.list[i].id,id) { return i } }
+    return NONE
+}
+fn by_steam(e: *const Entries, number: *const u8) -> i64 {
+    for i in 0..e.count { if e.list[i].steam[0] != 0 && str_equal(&e.list[i].steam,number) { return i } }
+    return NONE
+}
+// As the taskbar does it: what the entry says itself, then its id, then its program.
+fn by_class(e: *const Entries, class: *const u8, instance: *const u8) -> i64 {
+    let words = [class,instance]
+    for w in words {
+        if w[0] == 0 { continue }
+        for i in 0..e.count { if e.list[i].class[0] != 0 && alike(&e.list[i].class,w) { return i } }
+        let i = by_id(e,w)
+        if i >= 0 { return i }
+    }
+    for w in words {
+        if w[0] == 0 { continue }
+        for i in 0..e.count { if !e.list[i].hidden && alike(last_part(&e.list[i].id),w) { return i } }
+        let i = by_program(e,w)
+        if i >= 0 { return i }
+    }
+    return NONE
+}
+// Only entries that simply start it. "browser --app=mail" is not the browser.
+fn by_program(e: *const Entries, name: *const u8) -> i64 {
+    var found = NONE
+    if name[0] == 0 { return NONE }
+    for i in 0..e.count {
+        let q = &e.list[i]
+        if q.inside || !str_equal(&q.program,name) { continue }
+        if alike(last_part(&q.id),name) || alike(&q.id,name) { return i }
+        if !q.special && !q.hidden && found < 0 { found = i }
+    }
+    return found
+}
+fn by_file(e: *const Entries, path: *const u8) -> i64 {
+    var from = 0
+    let n = str_len(path)
+    for i in 0..n { if path[i] == '/' { from = i+1 } }
+    if n-from < 9 || !str_equal(path+n-8,".desktop") { return NONE }
+    var id: [128]u8
+    if n-8-from > 127 { return NONE }
+    mem_copy_bytes(&id,path+from,n-8-from)
+    return by_id(e,&id)
+}
+// The words of a systemd group: "app-gnome-org.mozilla.firefox-1234.scope" or
+// "app-org.kde.kate@a1b2.service". Out has the id that was in it, for who knows no entry.
+fn by_unit(e: *const Entries, unit: *const u8, out: []u8) -> i64 {
+    var b: [256]u8
+    var n = 0
+    var i = 0
+    // "\x2d" is a minus.
+    while unit[i] != 0 && n < 255 {
+        if unit[i] == '\\' && unit[i+1] == 'x' && unit[i+2] != 0 && unit[i+3] != 0 {
+            b[n] = (digit(unit[i+2])*16+digit(unit[i+3])) as u8
+            if b[n] < 32 { b[n] = '?' }
+            i += 4
+        } else { b[n] = unit[i]; i += 1 }
+        n += 1
+    }
+    var end = n
+    for k in 0..n { if b[k] == '.' { end = k } }
+    // What systemd makes itself has a number behind the @, or before the end.
+    for k in 0..end { if b[k] == '@' { end = k; break } }
+    if end < 1 { return NONE }
+    b[end] = 0
+    var from = 0
+    if end > 4 && mem_cmp_bytes(&b,"app-",4) == 0 { from = 4 }
+    else { copy(&b,out); return by_id(e,&b) }
+    var tail = end
+    for k in from..end { if b[k] == '-' { tail = k } }
+    var number = tail < end-1
+    for k in tail+1..end { if !hex(b[k]) { number = false } }
+    if number { b[tail] = 0; end = tail }
+    copy(&b[from],out)
+    // One of its beginnings may be the desktop that started it.
+    loop {
+        let found = by_id(e,&b[from])
+        if found >= 0 { copy(&b[from],out); return found }
+        while from < end && b[from] != '-' { from += 1 }
+        from += 1
+        if from >= end { break }
+    }
+    let last = by_class(e,out.ptr,"")
+    return last
+}
+fn digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b-'0') as i64 }
+    let c = apps.low(b)
+    if c >= 'a' && c <= 'f' { return (c-'a') as i64+10 }
+    return 0
+}
+fn hex(b: u8) -> bool { return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+
+// ---- Games of Steam without an entry ----
+
+// "name"		"Harbour Lights"
+fn manifest(folder: *const u8, number: *const u8, out: []u8) -> bool {
+    var p: [600]u8
+    var t = txt.Text { at:&p,room:600 }
+    txt.add(&t,folder); txt.add(&t,"/appmanifest_"); txt.add(&t,number); txt.add(&t,".acf")
+    out[0] = 0
+    if t.cut { return false }
+    let fd = @syscall(257,-100,&p,0x80800,0)
+    if fd < 0 { return false }
+    var b: [4096]u8
+    let n = @syscall(0,fd,&b,4095)
+    @syscall(3,fd)
+    if n <= 0 { return false }
+    let key = "\"name\""
+    for i in 0..n-6 {
+        if mem_cmp_bytes(&b[i],key,6) != 0 { continue }
+        var at = i+6
+        while at < n && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at >= n || b[at] != '"' { return false }
+        at += 1
+        let from = at
+        while at < n && b[at] != '"' && b[at] != '\n' { at += 1 }
+        clean.shown(b[from..at],out)
+        return out[0] != 0
+    }
+    return false
+}

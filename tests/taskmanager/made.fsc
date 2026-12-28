@@ -1,0 +1,175 @@
+// A made-up computer: the one of the reference layouts. Its numbers add up.
+import std.math
+import std.mem
+import lopix.system.drives as drives
+import lopix.system.graphics as graphics
+import lopix.system.network as network
+import lopix.system.sensors as sensors
+import taskmanager.computer as computer
+import taskmanager.model
+import taskmanager.owner as owner
+import taskmanager.past as past
+import taskmanager.sampler as sampler
+
+const MB = 1048576
+const S = 1000000000
+const AT = 7200*S
+var s: sampler.Snapshot
+var rows: [256]sampler.Row
+var apps: [24]owner.App
+
+fn put(out: []u8, w: *const u8) { let n = min_i64(out.len-1,str_len(w)); mem_copy_bytes(out.ptr,w,n); out[n] = 0 }
+fn app(key: *const u8, name: *const u8, g: owner.Group, how: owner.How) -> i64 {
+    let a = &apps[s.app_count]
+    *a = owner.App { group:g,how:how,entry:-1,first:-1,window:-1,cpu:0,memory:0,taken:0,written:0,draw:0,video:0,card_memory:0,swapped:0 }
+    put(a.key[..],key); put(a.name[..],name)
+    a.hash = hash_fnv1a(key,str_len(key))
+    s.app_count += 1
+    return s.app_count-1
+}
+// Processor in thousandths of a percent of the whole computer, megabytes, graphics in percent, tenths of MB/s.
+fn program(up: i64, a: i64, title: *const u8, words: *const u8, cpu: i64, memory: i64, draw: i64, drive: i64) -> i64 {
+    let i = s.row_count
+    let q = &rows[i]
+    let o = &apps[a]
+    let each = o.group != owner.Group.System
+    *q = sampler.Row { pid:2300+i*7,start:1000+i,up:up,app:a,state:'S',mine:each || a == 9,user:0,cpu:cpu*160,memory:memory*MB,taken:drive*MB/10,written:0,draw:draw*10000,video:0,card_memory:draw*95*MB,swapped:0,threads:3,window:-1 }
+    put(q.title[..],title); put(q.words[..],words); put(q.comm[..],title)
+    if o.first < 0 { o.first = i }
+    o.count += 1; o.threads += 3; o.cpu += q.cpu; o.memory += q.memory; o.taken += q.taken; o.draw += q.draw; o.card_memory += q.card_memory
+    s.row_count += 1
+    return i
+}
+fn idle(a: i64, n: i64) { for i in 0..n { let _ = program(apps[a].first,a,"helper","",0,0,0,0) } }
+fn sensor(kind: sensors.Kind, chip: *const u8, label: *const u8, group: i64, v: i64, limit: i64) {
+    let q = &s.pc.sensors.list[s.pc.sensors.count]
+    *q = sensors.Sensor { kind:kind,group:group,number:1,limit:limit,known:true,value:v }
+    put(q.chip[..],chip); put(q.label[..],label)
+    s.pc.sensors.count += 1
+}
+fn computer_of() {
+    let c = &s.pc
+    c.busy = 460; c.kernel = 90; c.speed = 5100000000; c.since.up = 22320
+    c.since.load[0] = 740; c.since.load[1] = 590; c.since.load[2] = 410
+    let v = [88,41,63,22,57,12,71,30,94,38,52,18,44,9,66,31]
+    c.core_count = 16
+    for i in 0..16 { c.index[i] = i as i32; c.core[i] = (v[i]*10) as i32 }
+    c.memory_known = true
+    let g = 1024*MB
+    c.memory.total = 32*g; c.memory.available = 189*g/10; c.memory.free = 62*g/10; c.memory.cache = 127*g/10
+    c.memory.kernel = 14*g/10; c.memory.packed_room = 21*g/10; c.memory.packed = 53*g/10
+    c.memory.swap = 32*g; c.memory.swap_free = 32*g-53*g/10
+    c.pressure[0] = 40
+    c.drive_count = 1
+    let d = &c.drives[0]
+    *d = computer.Drive { taken:179*MB/10,written:46*MB/10,requests:900,busy:90,wait:210,total:1000000000000,free:182*g,main:true }
+    put(d.name[..],"nvme0n1"); d.facts.kind = drives.Kind.Nvme; d.facts.size = 1000204886016; put(d.facts.model[..],"Example 990")
+    c.device_count = 3
+    c.devices[0] = computer.Device { counts:true,received:27*MB/10,sent:4*MB/10,all_received:82*g/10,all_sent:11*g/10 }
+    c.devices[0].facts = network.Facts { kind:network.Kind.Wired,up:true,speed:1000000000 }
+    put(c.devices[0].name[..],"enp10s0")
+    c.devices[1] = computer.Device { counts:true,received:0,sent:0 }
+    c.devices[1].facts = network.Facts { kind:network.Kind.Wireless,speed:-1 }
+    put(c.devices[1].name[..],"wlan0")
+    c.devices[2] = computer.Device { received:90000,sent:12000,all_received:g/20,all_sent:g/90 }
+    c.devices[2].facts = network.Facts { kind:network.Kind.Tunnel,up:true,speed:-1 }
+    put(c.devices[2].name[..],"wg-office")
+    c.card_count = 1
+    let k = &c.cards[0]
+    k.maker = graphics.Maker.Amd
+    put(k.slot[..],"0000:03:00.0"); put(k.name[..],"Radeon RX 7800 XT"); put(k.driver[..],"amdgpu")
+    k.load = graphics.nothing()
+    k.load.busy = 710; k.load.video = 120; k.load.memory = 69*g/10; k.load.memory_total = 16*g; k.load.borrowed = g/4; k.load.borrowed_total = 16*g
+    k.load.heat = 66000; k.load.power = 188000000; k.load.speed = 2412000000; k.load.memory_speed = 2425000000; k.load.fan = 1240
+    sensor(sensors.Kind.Heat,"k10temp","Tctl",1,71000,95000)
+    sensor(sensors.Kind.Heat,"amdgpu","edge",2,66000,100000)
+    sensor(sensors.Kind.Heat,"amdgpu","junction",2,81000,110000)
+    sensor(sensors.Kind.Heat,"nvme","Composite",3,44000,84000)
+    sensor(sensors.Kind.Fan,"nct6799","fan2",4,1180,-1)
+    sensor(sensors.Kind.Fan,"amdgpu","fan1",2,1240,-1)
+    sensor(sensors.Kind.Power,"amdgpu","PPT",2,188000000,245000000)
+}
+fn make() {
+    s = sampler.Snapshot { number:1,at:AT,rates:true,listed:true,rows:&rows,apps:&apps,rest:0,fair:-1,swapped:-1,cost:2400 }
+    computer_of()
+    let A = owner.Group.Apps
+    let B = owner.Group.Background
+    let Y = owner.Group.System
+    let game = app("steam:1","Harbour Lights",A,owner.How.Steam)
+    let term = app("entry:org.lopix.Larp","Larp",A,owner.How.Window)
+    let web = app("entry:org.lopix.Web","Lopix Web",A,owner.How.Window)
+    let music = app("entry:music","Music Player",A,owner.How.Window)
+    let mail = app("entry:mail","Mail",A,owner.How.Window)
+    let files = app("entry:org.lopix.Explorer","Explorer",A,owner.How.Window)
+    let pad = app("entry:org.lopix.Lopad","Lopad",A,owner.How.Window)
+    let steam = app("entry:steam","Steam",B,owner.How.Group)
+    let sync = app("entry:sync","Cloud sync",B,owner.How.Group)
+    let desk = app("desktop","Lopix desktop",Y,owner.How.Group)
+    let sound = app("sound","Sound",Y,owner.How.Group)
+    let serve = app("services","System services",Y,owner.How.Group)
+    let kernel = app("kernel","Kernel",Y,owner.How.Parent)
+    apps[term].terminal = true
+    let g = program(-1,game,"Harbour.exe","",21400,4210,61,31)
+    put(rows[g].file[..],"/home/sam/.local/share/Steam/steamapps/common/harbour/Harbour.exe")
+    rows[g].start = (22320-5040)*100
+    rows[g].card_memory = 5800*MB
+    apps[game].card_memory = 5800*MB
+    idle(game,5)
+    let l = program(-1,term,"larp","",600,218,0,0)
+    let fish = program(l,term,"fish","",0,14,0,0)
+    let make_ = program(fish,term,"make","test",200,6,0,0)
+    let f = program(make_,term,"ficshc","src/route.fsc",7100,402,0,122)
+    rows[make_].late = 4900*160
+    apps[term].cpu += 4900*160
+    rows[make_].written = 62*MB/10; apps[term].written = 62*MB/10
+    put(rows[f].file[..],"/usr/bin/ficshc")
+    let w = program(-1,web,"lopix-web","",1400,866,3,4)
+    let _ = program(w,web,"lopix-web-engine","",2900,612,3,0)
+    let _ = program(w,web,"lopix-web-engine","",700,344,0,0)
+    let _ = program(w,web,"lopix-web-engine","",200,1108,0,0)
+    let _ = program(-1,music,"music","",600,140,0,1)
+    let _ = program(-1,mail,"lopix-mail","",300,310,0,0)
+    let _ = program(-1,files,"explorer","",100,92,0,0)
+    let _ = program(-1,pad,"lopad","",0,58,0,0)
+    let _ = program(-1,steam,"steam","",400,420,0,0); idle(steam,3)
+    let _ = program(-1,sync,"sync","",100,86,0,2)
+    let _ = program(-1,desk,"lopix-shell","",2100,384,4,0); idle(desk,4)
+    let _ = program(-1,sound,"pipewire","",400,41,0,0)
+    let _ = program(-1,serve,"NetworkManager","",1100,512,0,3); idle(serve,30)
+    let k = program(-1,kernel,"kworker/u64:3","",1300,0,0,0)
+    rows[k].memory = -1; apps[kernel].memory = -1; rows[k].mine = false
+    idle(kernel,212-s.row_count)
+}
+fn turn(n: *i64) -> i64 { *n = *n*48271%2147483647; return *n%1000 }
+// A minute that ends now, moving about the numbers of now.
+fn before(p: *past.Past) {
+    let end_ = s
+    var seed = 77
+    for i in 0..60 {
+        let back = 59-i
+        s.number = i+1
+        s.at = AT-back*S
+        let c = &s.pc
+        if back > 0 {
+            c.busy = max_i64(20,end_.pc.busy-130+turn(&seed)*26/100)
+            c.memory.cache = end_.pc.memory.cache+(turn(&seed)-300)*MB
+            for j in 0..16 { c.core[j] = max_i64(0,min_i64(1000,end_.pc.core[j] as i64-150+turn(&seed)*3/10)) as i32 }
+            c.cards[0].load.busy = min_i64(1000,620+turn(&seed)*18/100)
+            c.drives[0].taken = (4+turn(&seed)*26/1000)*MB
+            c.drives[0].written = (2+turn(&seed)*6/1000)*MB
+            c.drives[0].busy = 30+turn(&seed)*10/100
+            c.devices[0].received = (400+turn(&seed)*4)*1024
+            c.devices[0].sent = (200+turn(&seed)*3/10)*1024
+            for &q in c.sensors.list[..c.sensors.count] { q.value = q.value-q.value*(turn(&seed)%100)/900 }
+            apps[0].cpu = 21400*160*(700+turn(&seed)/2)/1000
+            apps[0].draw = 610000*(800+turn(&seed)*3/10)/1000
+        }
+        past.take(p,&s)
+        s.pc = end_.pc
+        apps[0].cpu = 21400*160
+        apps[0].draw = 610000
+        if back == 0 { past.take(p,&s) }
+    }
+    s = end_
+    s.number = 60
+}

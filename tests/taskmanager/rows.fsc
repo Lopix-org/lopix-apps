@@ -1,0 +1,158 @@
+// The lines of the list on a made-up computer: groups, opening, order, search, sums. And what was
+// before, in seconds and in hours. No window, no /proc.
+import std.io
+import std.mem
+import shared.text as txt
+import taskmanager.history as history
+import taskmanager.owner as owner
+import taskmanager.rows as rows
+import taskmanager.sampler as sampler
+import taskmanager.says as says
+
+var failed: bool
+var s: sampler.Snapshot
+var list: [32]sampler.Row
+var apps: [8]owner.App
+var r: rows.Rows
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("rows: FAIL "); io_println(what)
+    failed = true
+}
+fn app(name: *const u8, g: owner.Group) -> i64 {
+    let a = &apps[s.app_count]
+    *a = owner.App { group:g,hash:1000u64+s.app_count as u64*77u64,cpu:0,memory:0,taken:-1,written:-1,draw:-1,video:-1,card_memory:-1,swapped:-1 }
+    mem_copy_bytes(&a.name,name,str_len(name)+1)
+    s.app_count += 1
+    return s.app_count-1
+}
+fn program(pid: i64, up: i64, a: i64, name: *const u8, cpu: i64, late: i64) -> i64 {
+    let q = &list[s.row_count]
+    *q = sampler.Row { pid:pid,start:pid*10,up:up,app:a,cpu:cpu,late:late,memory:100,taken:-1,written:-1,draw:-1,video:-1,card_memory:-1,swapped:-1,threads:2,window:-1 }
+    mem_copy_bytes(&q.title,name,str_len(name)+1)
+    apps[a].count += 1
+    apps[a].cpu += cpu+late
+    apps[a].memory += 100
+    s.row_count += 1
+    return s.row_count-1
+}
+fn show(ask: rows.Ask) { check(rows.build(&r,&s,&ask),"build") }
+fn is(i: i64, name: *const u8, cpu: i64, level: i64, what: *const u8) {
+    if i < r.count && str_equal(rows.name_of(&r.lines[i],&s),name) && r.lines[i].v.cpu == cpu && r.lines[i].level == level { return }
+    if i < r.count { io_print("got "); io_print(rows.name_of(&r.lines[i],&s)); io_print(" "); io_print_i64(r.lines[i].v.cpu); io_println("") }
+    check(false,what)
+}
+fn lines() {
+    s.rows = &list; s.apps = &apps
+    let term = app("Larp",owner.Group.Apps)
+    let web = app("Lopix Web",owner.Group.Apps)
+    let sync = app("Cloud sync",owner.Group.Background)
+    let shell = program(10,-1,term,"larp",6,0)
+    let fish = program(11,shell,term,"fish",0,0)
+    let make = program(12,fish,term,"make test",1,49)
+    let _ = program(13,make,term,"ficshc",71,0)
+    let one = program(20,-1,web,"lopix-web",30,0)
+    // Started by the terminal, but an app of its own.
+    list[one].up = fish
+    let _ = program(30,-1,sync,"sync",2,0)
+    s.rest = 11
+    let most = rows.Ask { sort:rows.Column.Processor,down:true }
+    show(most)
+    check(r.count == 7 && r.apps == 2 && r.programs == 6,"groups")
+    is(0,"Apps",0,0,"heading"); is(1,"Larp",127,0,"the greatest first"); is(2,"Lopix Web",30,0,"second"); is(6,"Not from a program",11,0,"what nobody explains")
+    check(r.lines[1].opens && !r.lines[2].opens && r.lines[0].v.count == 2,"what opens")
+    var all = 0
+    for l in r.lines[..r.count] { if l.kind != rows.Kind.Heading { all += l.v.cpu } }
+    check(all == 170,"together it is everything")
+    rows.set_open(&r,r.lines[1].key,true)
+    show(most)
+    is(2,"fish",121,1,"a line counts what is below it"); is(3,"larp",6,1,"itself")
+    check(r.lines[3].kind == rows.Kind.Itself && r.lines[2].v.count == 3 && r.count == 9,"inside")
+    check(r.moved[1] == 1 && r.moved[2] == 4 && r.moved[0] == 0,"where the old ones went")
+    rows.set_open(&r,r.lines[2].key,true)
+    show(most)
+    is(3,"make test",121,2,"deeper")
+    rows.set_open(&r,r.lines[3].key,true)
+    show(most)
+    is(4,"ficshc",71,3,"deepest"); is(5,"Programs that ended meanwhile",49,3,"ended ones"); is(6,"make test",1,3,"the program alone"); is(7,"fish",0,2,"back up")
+    is(9,"Lopix Web",30,0,"what follows stays behind")
+    var in_it: [8]i64
+    check(rows.processes(&r,&s,&r.lines[2],in_it[..]) == 3 && in_it[0] == fish && rows.processes(&r,&s,&r.lines[1],in_it[..]) == 4,"what ends with it")
+    // More to do for the other one, but the pointer is over the list.
+    apps[web].cpu = 500; list[one].cpu = 500
+    var hold = most
+    hold.hold = true
+    show(hold)
+    is(1,"Larp",127,0,"lines hold still")
+    show(most)
+    is(1,"Lopix Web",500,0,"and move afterwards")
+    show(rows.Ask { sort:rows.Column.Name,query:"ficsh"[..] })
+    check(r.count == 3 && r.lines[1].open,"search opens")
+    is(2,"ficshc",71,1,"only what was found")
+    show(rows.Ask { sort:rows.Column.Name,query:"30"[..] })
+    check(r.count == 2 || r.count == 3,"search by number")
+    is(1,"Cloud sync",2,0,"the one with it")
+    show(rows.Ask { sort:rows.Column.Processor,down:true,query:"web"[..] })
+    is(1,"Lopix Web",500,0,"search by app")
+    show(rows.Ask { all:true,sort:rows.Column.Name })
+    check(r.count == 8,"all programs")
+    is(0,"ficshc",71,0,"by name")
+    all = 0
+    for l in r.lines[..r.count] { all += l.v.cpu }
+    check(all == 640,"together it is everything here, too")
+    // A parent that is below its own child must not hang.
+    list[shell].up = make
+    show(most)
+    list[shell].up = -1
+    s.row_count = 0; s.app_count = 0; s.rest = 0
+    show(most)
+    check(r.count == 0,"nothing")
+    rows.close(&r)
+}
+const S = 1000000000
+var line: history.Series
+fn before() {
+    var out: [60]i64
+    let t = 1000*S
+    check(!history.read(&line,0,t,false,out[..]) && out[59] == history.GAP,"nothing yet")
+    for i in 0..5 { history.add(&line,t+i*S,10*i,S) }
+    check(history.read(&line,0,t+4*S,false,out[..]) && out[59] == 40 && out[55] == 0 && out[54] == history.GAP,"seconds")
+    history.read(&line,1,t+4*S,false,out[..])
+    check(out[59] == 20,"an average of them")
+    history.read(&line,1,t+4*S,true,out[..])
+    check(out[59] == 40,"with the greatest")
+    // One reading in five seconds is true for all five.
+    history.add(&line,t+9*S,7,5*S)
+    history.read(&line,0,t+9*S,false,out[..])
+    check(out[59] == 7 && out[55] == 7 && out[54] == 40,"seldom readings leave no gap")
+    // The window was hidden.
+    history.add(&line,t+30*S,3,S)
+    history.read(&line,0,t+30*S,false,out[..])
+    check(out[59] == 3 && out[58] == history.GAP && out[38] == 7,"a pause is a gap")
+    history.add(&line,t+31*S,history.GAP,S)
+    history.read(&line,0,t+31*S,false,out[..])
+    check(out[59] == history.GAP && out[58] == 3,"unknown is a gap")
+    history.add(&line,t+90000*S,1,S)
+    history.read(&line,0,t+90000*S,false,out[..])
+    check(out[59] == 1 && out[0] == history.GAP,"after a day")
+}
+fn word(f: fn(*txt.Text, i64), n: i64, is_: *const u8) {
+    var b: [64]u8
+    var t = txt.Text { at:&b,room:64 }
+    f(&t,n)
+    if !str_equal(&b,is_) { io_print("got "); io_println(&b); check(false,is_) }
+}
+fn words() {
+    word(says.tenths,214,"21.4%"); word(says.tenths,0,"0%"); word(says.tenths,-1,"–"); word(says.percent,714,"71%")
+    word(says.rate,0,"0"); word(says.rate,3250586,"3.1 MB/s"); word(says.rate,-1,"–"); word(says.size,0,"0")
+    word(says.lasts,41,"41 s"); word(says.lasts,5040,"1 h 24 min"); word(says.lasts,90061,"1 d 1 h"); word(says.lasts,125,"2 min"); word(says.lasts,3600,"1 h")
+    word(says.speed,5100000000,"5.1 GHz"); word(says.speed,800000000,"800 MHz"); word(says.line_speed,1000000000,"1 Gbit/s"); word(says.watts,65400000,"65 W")
+}
+fn main() -> i64 {
+    lines()
+    before()
+    words()
+    if failed { return 1 }
+    io_println("rows passed")
+    return 0
+}

@@ -1,0 +1,241 @@
+// What the pages about the computer are made of. A page is written once from top to bottom and called
+// twice: dry, to find out how high it is, and then to be drawn.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.charts as charts
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.files.looks as looks
+import lopix.theme.metrics
+import lopix.ui.layout
+import taskmanager.history as history
+import taskmanager.model
+
+const EDGE = 22
+const GAP = 16
+const PAD = 14
+const ROW = 28
+struct Put { m: *Model, w: *kit.Window, box: Box, y: i64, dry: bool, said: i64 }
+type Body = fn(*Put)
+
+fn show(m: *Model, w: *kit.Window, room: Box, name: *const u8, body: Body) {
+    var edge = EDGE
+    if room.w < 520 { edge = 12 }
+    var p = Put { m:m,w:w,box:Box { x:room.x+edge,w:max_i64(120,room.w-2*edge) },y:18,dry:true }
+    layouts.ground(w,room,layouts.Ground {})
+    body(&p)
+    let b = kit.begin_scroll(w,Id.Scroll,room,name,p.y+18-GAP,&m.scroll)
+    p = Put { m:m,w:w,box:Box { x:room.x+edge,w:p.box.w },y:b.y+18 }
+    body(&p)
+    kit.end_scroll(w)
+}
+// Of a row that begins here.
+fn spot(p: *const Put, box: Box, start: i64, y: i64, wide: i64, high: i64) -> Box { return layouts.part_at(p.w,box,start,y,wide,high) }
+fn say(p: *Put, box: Box, name: *const u8, role: at.NativeRole) {
+    p.said += 1
+    if !p.dry { layouts.speak(p.w,Id.Fact,p.said,role,name,box) }
+}
+fn mark(p: *const Put, box: Box, m: layouts.Mark) { if !p.dry { layouts.mark(p.w,box,m) } }
+fn width_of(p: *const Put, s: *const u8, role: TypeRole) -> i64 { return layouts.measure(p.w,s,role,0).w+1 }
+fn high_of(p: *const Put, s: *const u8, role: TypeRole, wide: i64) -> i64 { return layouts.measure(p.w,s,role,wide).h }
+fn line_of(p: *const Put, role: TypeRole) -> i64 { return layouts.measure(p.w,"Ag",role,0).h }
+
+// ---- Head ----
+
+fn head(p: *Put, name: *const u8, small: *const u8, figure: *const u8) {
+    let top = line_of(p,TypeRole.Headline)
+    let low = line_of(p,TypeRole.Auxiliary)
+    let big = line_of(p,TypeRole.Figure)
+    let wide = min_i64(p.box.w/2,width_of(p,figure,TypeRole.Figure))
+    let high = max_i64(big,top+2+low)
+    let room = p.box.w-wide-14
+    mark(p,spot(p,p.box,0,p.y,room,top),layouts.Mark { name:name,style:TypeRole.Headline })
+    mark(p,spot(p,p.box,0,p.y+top+2,room,low),layouts.Mark { name:small,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub })
+    mark(p,spot(p,p.box,p.box.w-wide,p.y+high-big,wide,big),layouts.Mark { name:figure,style:TypeRole.Figure,end:true })
+    say(p,spot(p,p.box,0,p.y,p.box.w,high),joined(p.w,name,", ",figure),at.NativeRole.Heading)
+    p.y += high+GAP
+}
+
+// ---- Cards ----
+
+fn card(p: *const Put, box: Box) -> Box {
+    if !p.dry { layouts.ground(p.w,box,layouts.Ground { tone:layouts.Tone.Deep,card:true }) }
+    return Box { x:box.x+PAD,y:box.y+12,w:box.w-2*PAD,h:box.h-24 }
+}
+fn title_high(p: *const Put) -> i64 { return line_of(p,TypeRole.Emphasis) }
+// The words at the top of a card: a name, something quiet beside it, a value at the end.
+fn title(p: *Put, b: Box, name: *const u8, small: *const u8, value: *const u8) {
+    let high = title_high(p)
+    let n = min_i64(b.w,width_of(p,name,TypeRole.Emphasis))
+    let v = min_i64(b.w-n,width_of(p,value,TypeRole.Emphasis))
+    mark(p,spot(p,b,0,b.y,n,high),layouts.Mark { name:name,style:TypeRole.Emphasis,tone:layouts.Tone.Deep })
+    mark(p,spot(p,b,b.w-v,b.y,v,high),layouts.Mark { name:value,style:TypeRole.Emphasis,tone:layouts.Tone.Deep,end:true })
+    if b.w-n-v > 50 { mark(p,spot(p,b,n+10,b.y,b.w-n-v-20,high),layouts.Mark { name:small,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep }) }
+    if value[0] != 0 { say(p,spot(p,b,0,b.y,b.w,high),joined(p.w,name,": ",value),at.NativeRole.Label) } else { say(p,spot(p,b,0,b.y,b.w,high),name,at.NativeRole.Label) }
+}
+// Two boxes beside each other, or below each other when it is narrow.
+struct Pair { one: Box, two: Box }
+fn pair(p: *Put, high: i64) -> Pair {
+    if p.box.w < 460 {
+        let one = Box { x:p.box.x,y:p.y,w:p.box.w,h:high }
+        let two = Box { x:p.box.x,y:p.y+high+GAP,w:p.box.w,h:high }
+        p.y += 2*high+2*GAP
+        return Pair { one:one,two:two }
+    }
+    let half = (p.box.w-PAD)/2
+    let out = Pair { one:spot(p,p.box,0,p.y,half,high),two:spot(p,p.box,half+PAD,p.y,p.box.w-half-PAD,high) }
+    p.y += high+GAP
+    return out
+}
+fn whole(p: *Put, high: i64) -> Box {
+    let b = Box { x:p.box.x,y:p.y,w:p.box.w,h:high }
+    p.y += high+GAP
+    return b
+}
+
+// ---- Lines ----
+
+fn before(span: i64) -> *const u8 {
+    match span {
+        history.Span.Ten as i64 => { return "10 minutes ago" }
+        history.Span.Hour as i64 => { return "An hour ago" }
+        _ => { return "60 seconds ago" }
+    }
+}
+fn series(p: *const Put, s: *const history.Series) -> []i64 { return series_of(p,s,p.m.span) }
+fn series_of(p: *const Put, s: *const history.Series, span: i64) -> []i64 {
+    let out = kit.many[i64](p.w,history.POINTS)
+    if s != null { let _ = history.read(s,span,p.m.past.at,false,out) } else { for &v in out { *v = history.GAP } }
+    return out
+}
+struct Line { id: i64, name: *const u8, small: *const u8, value: *const u8, said: *const u8, first: []i64, second: []i64, one: *const u8, two: *const u8, most: i64, high: i64, bare: bool, bars: bool }
+fn legend_wide(p: *const Put, l: *const Line) -> i64 {
+    if l.one == null { return 0 }
+    return 23+width_of(p,l.one,TypeRole.Auxiliary)+18+23+width_of(p,l.two,TypeRole.Auxiliary)
+}
+fn legend(p: *const Put, b: Box, start: i64, y: i64, l: *const Line) {
+    let high = title_high(p)
+    let a = width_of(p,l.one,TypeRole.Auxiliary)
+    let c = width_of(p,l.two,TypeRole.Auxiliary)
+    if p.dry { return }
+    let mid = y+high/2-1
+    charts.share_dot(p.w,spot(p,b,start,mid,16,2),charts.ShareLook.Full)
+    mark(p,spot(p,b,start+23,y,a,high),layouts.Mark { name:l.one,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+    for i in 0..3 { charts.share_dot(p.w,spot(p,b,start+23+a+18+i*6,mid,4,2),charts.ShareLook.Second) }
+    mark(p,spot(p,b,start+46+a+18,y,c,high),layouts.Mark { name:l.two,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+}
+fn chart(p: *const Put, box: Box, l: Line) {
+    if p.dry { return }
+    let c = charts.Chart { name:l.name,value:l.said,first:l.first,second:l.second,most:l.most,bare:l.bare,bars:l.bars }
+    charts.chart(p.w,l.id,box,&c)
+}
+// A card with a title when there is one, a chart, and what its width means.
+fn chart_card(p: *Put, l: Line) {
+    let foot = line_of(p,TypeRole.Heading)
+    var top = 0
+    if l.small != null { top = title_high(p)+8 }
+    let b = card(p,whole(p,24+top+l.high+5+foot))
+    if top > 0 {
+        title(p,b,l.name,l.small,l.value)
+        let wide = legend_wide(p,&l)
+        if wide > 0 && b.w > wide+190 { legend(p,b,b.w-wide,b.y,&l) }
+    }
+    chart(p,Box { x:b.x,y:b.y+top,w:b.w,h:l.high },l)
+    let y = b.y+top+l.high+5
+    mark(p,spot(p,b,0,y,b.w/2,foot),layouts.Mark { name:before(p.m.span),style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep })
+    mark(p,spot(p,b,b.w/2,y,b.w-b.w/2,foot),layouts.Mark { name:"now",style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,end:true })
+}
+// A title and a small chart below it, without an axis.
+fn small_chart_high(p: *const Put, chart_high: i64) -> i64 { return 24+title_high(p)+8+chart_high }
+fn small_chart(p: *Put, box: Box, l: Line) {
+    let b = card(p,box)
+    title(p,b,l.name,l.small,l.value)
+    let top = title_high(p)+8
+    chart(p,Box { x:b.x,y:b.y+top,w:b.w,h:b.h-top },l)
+}
+
+// ---- Facts ----
+
+struct Facts { names: [16]*const u8, values: [16]*const u8, count: i64 }
+fn fact(f: *Facts, name: *const u8, value: *const u8) {
+    if f.count == 16 || value == null || value[0] == 0 { return }
+    f.names[f.count] = name; f.values[f.count] = value; f.count += 1
+}
+fn facts(p: *Put, f: *const Facts) {
+    if f.count == 0 { return }
+    let across = max_i64(1,min_i64(4,(p.box.w+18)/170))
+    let cell = (p.box.w-18*(across-1))/across
+    let low = line_of(p,TypeRole.Auxiliary)
+    let top = line_of(p,TypeRole.Emphasis)
+    let high = low+top
+    for i in 0..f.count {
+        let y = p.y+i/across*(high+12)
+        let x = i%across*(cell+18)
+        mark(p,spot(p,p.box,x,y,cell,low),layouts.Mark { name:f.names[i],style:TypeRole.Auxiliary,ink:layouts.Ink.Sub })
+        mark(p,spot(p,p.box,x,y+low,cell,top),layouts.Mark { name:f.values[i],style:TypeRole.Emphasis })
+        say(p,spot(p,p.box,x,y,cell,high),joined(p.w,f.names[i],": ",f.values[i]),at.NativeRole.Label)
+    }
+    p.y += (f.count+across-1)/across*(high+12)-12+GAP
+}
+
+// ---- Rows in a card ----
+
+struct Row { icon: i64, look: *const looks.Look, name: *const u8, value: *const u8, small: *const u8 }
+struct Rows { list: [40]Row, count: i64 }
+fn row(r: *Rows, one: Row) { if r.count < 40 { r.list[r.count] = one; r.count += 1 } }
+fn rows_high(p: *const Put, n: i64) -> i64 { return 24+title_high(p)+8+n*ROW }
+fn rows(p: *Put, box: Box, name: *const u8, r: *const Rows, none: *const u8) {
+    let b = card(p,box)
+    title(p,b,name,"","")
+    rows_in(p,b,b.y+title_high(p)+8,r,none)
+}
+fn rows_in(p: *Put, b: Box, top: i64, r: *const Rows, none: *const u8) {
+    var y = top
+    if r.count == 0 { mark(p,spot(p,b,0,y,b.w,max_i64(ROW,high_of(p,none,TypeRole.Auxiliary,b.w))),layouts.Mark { name:none,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,wrap:true }); return }
+    // The values stand below each other.
+    var last = 0
+    for &q in r.list[..r.count] { if q.small != null { last = max_i64(last,width_of(p,q.small,TypeRole.Numeric)) } }
+    for &q in r.list[..r.count] {
+        if y+ROW > b.y+b.h+4 { return }
+        var x = 0
+        if q.look != null && !p.dry { kit.icon(p.w,spot(p,b,0,y+5,18,18),q.look) }
+        else if q.icon != 0 { mark(p,spot(p,b,0,y+5,18,18),layouts.Mark { icon:q.icon,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep }) }
+        if q.look != null || q.icon != 0 { x = 28 }
+        var end_ = b.w
+        if last > 0 { mark(p,spot(p,b,end_-last,y,last,ROW),layouts.Mark { name:q.small,style:TypeRole.Numeric,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,end:true }); end_ -= last+10 }
+        if q.value != null {
+            let v = min_i64(end_-x,width_of(p,q.value,TypeRole.Numeric))
+            var ink = layouts.Ink.Main
+            if last == 0 { ink = layouts.Ink.Sub }
+            mark(p,spot(p,b,end_-v,y,v,ROW),layouts.Mark { name:q.value,style:TypeRole.Numeric,ink:ink,tone:layouts.Tone.Deep,end:true })
+            end_ -= v+10
+        }
+        mark(p,spot(p,b,x,y,end_-x,ROW),layouts.Mark { name:q.name,style:TypeRole.Body,tone:layouts.Tone.Deep })
+        var said_ = q.name
+        if q.value != null { said_ = joined(p.w,said_,": ",q.value) }
+        if q.small != null { said_ = joined(p.w,said_,", ",q.small) }
+        say(p,spot(p,b,0,y,b.w,ROW),said_,at.NativeRole.Label)
+        y += ROW
+    }
+}
+
+// ---- How full ----
+
+fn level_high(p: *const Put, words: *const u8, wide: i64) -> i64 {
+    var h = 24+title_high(p)+8+4
+    if words[0] != 0 { h += 9+high_of(p,words,TypeRole.Auxiliary,wide-2*PAD) }
+    return h
+}
+fn level(p: *Put, box: Box, name: *const u8, small: *const u8, value: *const u8, full: i64, words: *const u8) {
+    let b = card(p,box)
+    title(p,b,name,small,value)
+    let y = b.y+title_high(p)+8
+    if p.dry { return }
+    charts.level(p.w,Box { x:b.x,y:y,w:b.w,h:4 },full)
+    if words[0] == 0 { return }
+    let r = Box { x:b.x,y:y+13,w:b.w,h:high_of(p,words,TypeRole.Auxiliary,b.w) }
+    mark(p,r,layouts.Mark { name:words,style:TypeRole.Auxiliary,ink:layouts.Ink.Sub,tone:layouts.Tone.Deep,wrap:true })
+    say(p,r,words,at.NativeRole.Label)
+}
