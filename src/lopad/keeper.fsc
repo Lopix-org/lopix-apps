@@ -19,6 +19,8 @@ struct Seat {
     next: *Seat, queued: bool, running: bool, drop: bool, snap: rescue.Snap,
     // The tab is closed. Whoever does the last of it frees the seat.
     gone: bool,
+    // How the last text went, whoever wrote it.
+    result: i64,
 }
 struct Keeper {
     // Called on the thread after a text could not be written. Then ask failed.
@@ -48,11 +50,18 @@ fn keep(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState, now: 
     mutex_lock(&k.lock)
     var old = p.snap
     p.snap = s
+    p.result = 0
     enqueue(k,p)
     mutex_unlock(&k.lock)
     codec.free_bytes(&old.text)
-    if direct || !start(k) { return settle(k,p) }
-    return 0
+    if !direct && start(k) { return 0 }
+    let e = settle(k,p)
+    if e != 0 { return e }
+    // The thread may have been quicker. Then settle only waited for it.
+    mutex_lock(&k.lock)
+    let result = p.result
+    mutex_unlock(&k.lock)
+    return result
 }
 // Whether the copy on the drive already is the text as it is now, so that saving needs no
 // other one. Waits for a copy that is being written. When in doubt it is not.
@@ -186,6 +195,7 @@ fn run(k: *Keeper, p: *Seat) -> i64 {
     p.running = false
     // Nobody wants that text any more.
     if p.drop { e = 0 }
+    p.result = e
     let free = p.gone && !p.queued
     cond_notify_all(&k.idle)
     mutex_unlock(&k.lock)
