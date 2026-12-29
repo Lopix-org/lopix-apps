@@ -1557,7 +1557,7 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     file.reason = no_new(p)
     var paste = item(Id.Paste,icons.Icon.Paste,"Paste","Ctrl+V")
     paste.reason = no_new(p)
-    if !kit.can_paste(w) { paste.reason = "No files were copied" }
+    if !kit.can_paste(w) && !kit.can_paste_picture(w) { paste.reason = "There are no files or pictures to paste" }
     var larp = item(Id.Larp,icons.Icon.Terminal,"Open Larp here",null)
     if !commands.has_larp(m) { larp.reason = "Larp is not installed" }
     var view_ = item(Id.ViewMenu,icons.Icon.Eye,"View",null)

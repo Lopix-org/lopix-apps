@@ -42,6 +42,8 @@ struct Job {
     // Set before start_job. Items and target are whole paths; for Restore
     // and Forget items are notes. Name is for Rename, Folder and File. Of is the job to undo.
     work: Work, items: Bag, target: *const u8, name: *const u8, of: *Job,
+    // A name that is taken gets a number without a question. Only for work that is done here.
+    both: bool,
     // Called from the thread of the job when there is something new to look at.
     tell: Tell, data: *void,
     lock: Mutex, turn: CondVar, thread: Thread, seen: Seen, answer: Answer, same: bool, stop: bool,
@@ -166,6 +168,7 @@ fn work_through(j: *Job) {
     let w = heap_alloc_zeroed(sizeof(Worker)) as *Worker
     if w != null {
         w.j = j
+        if j.both { w.files = Answer.Both }
         run(w)
         finish(w)
         if w.copied != null { heap_free(w.copied as *u8) }

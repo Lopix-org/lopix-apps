@@ -156,7 +156,7 @@ fn plain(w: *kit.Window, path: *const u8, whole: bool) -> *const u8 {
     if p == null { return path }
     return p
 }
-fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *const u8, moving: bool, pane: i64, cut: bool) {
+fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *const u8, moving: bool, pane: i64, cut: bool, new: bool) {
     var kind = work.Work.Copy
     if moving { kind = work.Work.Move }
     var from = paths
@@ -168,6 +168,7 @@ fn carry(m: *window.Model, w: *kit.Window, paths: []const *const u8, folder: *co
     if t == null { return }
     t.pane = pane
     t.cut = cut
+    t.job.both = new
     place_of(m,folder,t.place[..])
     places.drive_name(folder,window.all_drives(m),t.drive[..])
     // An older notice would lie over the bar that shows this.
@@ -185,12 +186,13 @@ fn all_in(paths: []const *const u8, folder: *const u8) -> bool {
     return true
 }
 fn pasted(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
-    if a.files.len == 0 { kit.notice(w,window.Id.Paste,"No files were copied",null); return }
+    if a.files.len == 0 { kit.notice(w,window.Id.Paste,"There are no files or pictures to paste",null); return }
     let why = window.no_new(p)
     if why != null { kit.notice(w,window.Id.Paste,why,null); return }
     let moving = a.value == kit.DropKind.Move as i64
     if moving && all_in(a.files,&p.path) { return }
-    carry(m,w,a.files,&p.path,moving,p.number,moving)
+    // A picture without a name of its own.
+    carry(m,w,a.files,&p.path,moving,p.number,moving,!kit.can_paste(w) && kit.can_paste_picture(w))
 }
 fn dropped(m: *window.Model, w: *kit.Window, a: *const kit.Action) {
     let t = window.current(m)
@@ -212,7 +214,7 @@ fn dropped(m: *window.Model, w: *kit.Window, a: *const kit.Action) {
     }
     let moving = a.value == kit.DropKind.Move as i64
     if moving && all_in(a.files,&folder.text) { kit.refuse_drop(w); return }
-    carry(m,w,a.files,&folder.text,moving,p.number,false)
+    carry(m,w,a.files,&folder.text,moving,p.number,false,false)
 }
 fn throw_away(m: *window.Model, w: *kit.Window, paths: []const *const u8, pane: i64) {
     if m.office != null { ask_for(m,w,paths); return }
@@ -512,7 +514,7 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.Cut => { copy(w,p,true) }
         window.Id.Copy => { copy(w,p,false) }
         window.Id.CopyPath => { copy_path(w,p) }
-        window.Id.Paste => { kit.paste_files(w,window.Id.Paste) }
+        window.Id.Paste => { kit.paste_as_files(w,window.Id.Paste) }
         window.Id.Rename => { rename(m,w) }
         window.Id.Trash => {
             if p.show == pn.Show.Trash { ask_delete(m,w,p); return }

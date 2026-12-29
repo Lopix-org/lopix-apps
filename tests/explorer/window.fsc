@@ -208,6 +208,14 @@ fn copying() {
     t.check(world.there("/other/BACKUP/Documents/Meeting 14 December.txt"),"copied")
     trial.key(w,'z',CTRL); done()
     t.check(!world.there("/other/BACKUP/Documents/Meeting 14 December.txt"),"copy undone")
+    // A screenshot has no name yet. One more gets a number, and nothing is asked.
+    var png: [57]u8
+    mem_copy_bytes(&png,"\x89PNG\r\n\x1a\n",8)
+    t.check(kit.copy_png(w,png[..]),"a picture is copied")
+    trial.key(w,'v',CTRL); done()
+    t.check(world.there("/other/BACKUP/Documents/Pasted image.png"),"a picture becomes a file")
+    trial.key(w,'v',CTRL); done()
+    t.check(world.there("/other/BACKUP/Documents/Pasted image (2).png") || world.there("/other/BACKUP/Documents/Pasted image 2.png"),"and one more")
     window.go(m,w,DOCS,null); read()
     only("Budget 2026.ods")
     trial.key(w,0xff0d,COMMAND_ALT)
