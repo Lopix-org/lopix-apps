@@ -85,6 +85,12 @@ fn ends() {
     let argv: [1]*const u8 = ["no-such-program"]
     t.check(shell.start_shell(&s,argv[..],null,80,24) == 2,"not found")
     shell.close_shell(&s)
+    var path: [shell.PATH_ROOM]u8
+    t.check(shell.from_here("/usr","bin/true",&path) && str_equal(&path,"/usr/bin/true"),"a program in this folder")
+    let near: [1]*const u8 = [&path]
+    t.check(shell.start_shell(&s,near[..],null,80,24) == 0,"starts")
+    shell.close_shell(&s)
+    t.check(!shell.from_here("/usr","true",&path) && !shell.from_here("/usr","/bin/true",&path),"others stay as they are")
     let folder: [1]*const u8 = ["/usr"]
     t.check(shell.start_shell(&s,folder[..],null,80,24) != 0,"a folder is no program")
     shell.close_shell(&s)

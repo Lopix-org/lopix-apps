@@ -12,7 +12,8 @@ import shared.text as txt
 
 // New waits for the window to tell its size.
 enum State { New, Running, Ended, Failed }
-const WORDS = 32
+// As many as shell.start_shell takes.
+const WORDS = 63
 struct Tab {
     // Never used again in this program.
     row: i64,

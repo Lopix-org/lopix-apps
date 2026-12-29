@@ -5,11 +5,14 @@ import std.mem
 import larp.about as about
 import larp.window as window
 import larp.shell as shell
+import larp.tab as tb
 import lopix.app.kit as kit
 import lopix.app.rules as rules
 
 const HELP = "larp [FOLDER]\nlarp [--folder FOLDER] -e PROGRAM [WORDS...]"
 var app: kit.App
+// The program after -e. It lives as long as Larp.
+var first: [4096]u8
 fn main(argc: i64, argv: **u8) -> i64 {
     var here: [4096]u8
     var folder: [4096]u8
@@ -28,6 +31,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if !rules.whole_path(&here,argv[i],folder[..]) || !shell.is_folder(&folder) { io_eprint("larp: not a folder: "); io_eprintln(argv[i]); return 2 }
         i += 1
     }
+    if argc-rest > tb.WORDS { io_eprintln("larp: too many words after -e, at most 63"); return 2 }
+    if rest < argc && shell.from_here(&here,argv[rest],&first) { argv[rest] = &first }
     let m = window.new_model(&folder,(argv as **const u8)[rest..argc])
     if m == null { return 1 }
     let p = window.program()
