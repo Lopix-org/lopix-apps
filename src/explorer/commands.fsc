@@ -58,7 +58,7 @@ fn no_app(w: *kit.Window, path: *const u8) {
 }
 // Files of one kind go to one start of their program.
 fn open_files(w: *kit.Window, paths: []const *const u8) {
-    if paths.len > apps.AT_ONCE { kit.notice(w,window.Id.Open,"These are too many files to open at once",null); return }
+    if too_many(w,paths) { return }
     var done: [apps.AT_ONCE]bool
     for i in 0..paths.len {
         if done[i] { continue }
@@ -80,7 +80,13 @@ fn open_files(w: *kit.Window, paths: []const *const u8) {
         start_app(w,&best[0].id,same[..n])
     }
 }
+fn too_many(w: *kit.Window, paths: []const *const u8) -> bool {
+    if paths.len <= apps.AT_ONCE { return false }
+    kit.notice(w,window.Id.Open,"These are too many files to open at once",null)
+    return true
+}
 fn start_app(w: *kit.Window, id: *const u8, paths: []const *const u8) {
+    if too_many(w,paths) { return }
     if apps.launch(id,paths) { return }
     kit.notice(w,window.Id.Open,"The program could not be started",null)
 }

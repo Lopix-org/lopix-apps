@@ -62,8 +62,9 @@ fn read_all(out: *Apps) {
     g_list_free(head)
 }
 const AT_ONCE = 64
-// All of them with one start.
+// All of them with one start. Not when these are more than AT_ONCE.
 fn launch(id: *const u8, paths: []const *const u8) -> bool {
+    if paths.len > AT_ONCE { return false }
     let kind = handlers.mime("application/octet-stream")
     let app = handlers.installed(&kind,id)
     if app == null { return false }

@@ -241,6 +241,35 @@ fn dragging() {
     m.drags = false
     m.dragged = 0
 }
+// One start takes 64 files. For more there is a word, and not only the first ones.
+fn many_with() {
+    world.folder("/tmp/w/lots")
+    for i in 0..65 {
+        var b: [64]u8
+        var path = txt.Text { at:&b,room:64 }
+        txt.add(&path,"/tmp/w/lots/"); txt.add_number(&path,100+i); txt.add(&path,".txt")
+        world.file(&b,"x")
+    }
+    window.go(m,w,"/tmp/w/lots",null); read()
+    trial.key(w,'a',CTRL)
+    t.check(window.active(m).chosen == 65,"65 files")
+    kit.close_notice(w)
+    press(window.Id.Choose)
+    t.check(!kit.panel_open(w,window.Id.Chooser),"no choice for too many")
+    t.same(trial.message(w)[..str_len(trial.message(w))],"These are too many files to open at once","and it says so")
+    kit.close_notice(w)
+    let old = m.fit_count
+    m.fit_count = 1
+    press(window.Id.With)
+    m.fit_count = old
+    t.same(trial.message(w)[..str_len(trial.message(w))],"These are too many files to open at once","also for one of the menu")
+    kit.close_notice(w)
+    long_select_none(&window.active(m).rows)
+    only("100.txt")
+    press(window.Id.Choose)
+    t.check(kit.panel_open(w,window.Id.Chooser),"but for one there is")
+    trial.key(w,0xff1b,0)
+}
 fn halves() {
     trial.key(w,'t',CTRL); read()
     t.check(m.count == 2,"two tabs")
@@ -587,6 +616,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     changing()
     copying()
     dragging()
+    many_with()
     halves()
     searching()
     the_trash()

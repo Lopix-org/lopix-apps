@@ -5,6 +5,7 @@ import std.math
 import std.mem
 import shared.apps as apps
 import explorer.admin as admin
+import explorer.commands as commands
 import explorer.drives as drives
 import explorer.icons as eicons
 import explorer.listing as listing
@@ -730,7 +731,7 @@ fn new_chooser() -> *Chooser { return heap_alloc_zeroed(sizeof(Chooser)) as *Cho
 fn open_chooser(m: *window.Model, w: *kit.Window, p: *pn.Pane) { choose_for(m,w,pn.chosen(p,w),false) }
 fn choose_for(m: *window.Model, w: *kit.Window, paths: []const *const u8, always: bool) {
     let s = &m.sheet
-    if paths.len == 0 { return }
+    if paths.len == 0 || commands.too_many(w,paths) { return }
     end_chooser(s)
     let c = new_chooser()
     if c == null { return }
