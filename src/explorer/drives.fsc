@@ -26,6 +26,7 @@ const BLOCK = "org.freedesktop.UDisks2.Block"
 const FILES = "org.freedesktop.UDisks2.Filesystem"
 const PART = "org.freedesktop.UDisks2.Partition"
 const DRIVE = "org.freedesktop.UDisks2.Drive"
+const CRYPT = "org.freedesktop.UDisks2.Encrypted"
 const DRIVES = 24
 // What is mounted. Tests have their own.
 var mounts_file: *const u8
@@ -198,12 +199,17 @@ fn call(w: *Watcher, path: *const u8, face: *const u8, name: *const u8, options:
 
 // ---- What is there ----
 
-struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, part: [64]u8, root: bool }
+struct Block { drive: Drive, usage: bool, ignore: bool, hint_system: bool, mounts: i64, mount: [1024]u8, label: [128]u8, part: [64]u8, root: bool,
+    // The encrypted part that this one is the open form of.
+    backing: [192]u8,
+}
+// An encrypted part and the drive that it is on.
+struct Crypt { name: [192]u8, whole: [192]u8 }
 struct Whole {
     name: [192]u8, ejectable: bool, removable: bool, off: bool,
     optical: bool, media_flash: bool, connection_bus: [64]u8, media: [64]u8,
 }
-struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, line: [4096]u8, source: [256]u8 }
+struct Found { blocks: [64]Block, block_count: i64, wholes: [32]Whole, whole_count: i64, crypts: [32]Crypt, crypt_count: i64, line: [4096]u8, source: [256]u8 }
 fn keep(out: []u8, s: *const u8) {
     if s == null { return }
     let n = min_i64(str_len(s),out.len-1)
@@ -294,6 +300,7 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
     var files = false
     var is_block = false
     var is_drive = false
+    var is_crypt = false
     keep(b.drive.block[..],path)
     keep(q.name[..],path)
     if sd_bus_message_enter_container(m,'a',"{sa{sv}}") <= 0 { return }
@@ -304,6 +311,7 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
         let system = str_equal(face,FILES)
         let drive = str_equal(face,DRIVE)
         let part = str_equal(face,PART)
+        if str_equal(face,CRYPT) { is_crypt = true }
         if !block && !system && !drive && !part { sd_bus_message_skip(m,"a{sv}"); sd_bus_message_exit_container(m); continue }
         if block { is_block = true }
         if system { files = true }
@@ -314,6 +322,7 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
                 sd_bus_message_read_basic(m,'s',&key)
                 if block && str_equal(key,"IdLabel") { text_of(m,'s',b.label[..]) }
                 else if block && str_equal(key,"Drive") { text_of(m,'o',b.drive.whole[..]) }
+                else if block && str_equal(key,"CryptoBackingDevice") { text_of(m,'o',b.backing[..]) }
                 else if block && str_equal(key,"Size") { b.drive.size = number_of(m) }
                 else if block && str_equal(key,"HintIgnore") { b.ignore = flag_of(m) }
                 else if block && str_equal(key,"HintSystem") { b.hint_system = flag_of(m) }
@@ -335,6 +344,12 @@ fn read_object(m: *void, path: *const u8, f: *Found) {
     }
     sd_bus_message_exit_container(m)
     if is_block && files && f.block_count < 64 { b.usage = true; f.blocks[f.block_count] = b; f.block_count += 1 }
+    if is_block && is_crypt && f.crypt_count < 32 {
+        let c = &f.crypts[f.crypt_count]
+        keep(c.name[..],path)
+        keep(c.whole[..],&b.drive.whole)
+        f.crypt_count += 1
+    }
     if is_drive && f.whole_count < 32 { f.wholes[f.whole_count] = q; f.whole_count += 1 }
 }
 fn starts(s: *const u8, with: *const u8) -> bool { return str_len(s) >= str_len(with) && mem_cmp_bytes(s,with,str_len(with)) == 0 }
@@ -513,7 +528,7 @@ fn one_mount(f: *Found, line: []const u8, list: *Drive, n: i64, service: bool) -
 fn failed(r: *Result, e: *BusError) {
     r.end = End.Failed
     if e.name != null {
-        if starts(e.name,"org.freedesktop.UDisks2.Error.DeviceBusy") { r.end = End.Busy }
+        if is_busy(e) { r.end = End.Busy }
         if starts(e.name,"org.freedesktop.UDisks2.Error.NotAuthorized") { r.end = End.Refused }
     }
     if e.message != null { names.shown(e.message[..str_len(e.message)],r.words[..]) }
@@ -545,19 +560,43 @@ fn fulfil(w: *Watcher) {
     look(w)
     say(w)
 }
+fn is_busy(e: *const BusError) -> bool { return e.name != null && starts(e.name,"org.freedesktop.UDisks2.Error.DeviceBusy") }
+// Whether a block is on the drive, also when it is an encrypted one that was opened.
+fn is_on(f: *const Found, b: *const Block, whole: *const u8) -> bool {
+    if str_equal(&b.drive.whole,whole) { return true }
+    for &c in f.crypts[..f.crypt_count] { if str_equal(&c.name,&b.backing) && str_equal(&c.whole,whole) { return true } }
+    return false
+}
+// Every place where it is mounted, then an encrypted one is shut.
+fn let_go(w: *Watcher, r: *Result, b: *const Block, e: *BusError) -> bool {
+    for i in 0..b.mounts {
+        // The drive writes what it still has first, and that may take minutes.
+        let m = call(w,&b.drive.block,FILES,"Unmount",true,600000000,e)
+        if m != null { sd_bus_message_unref(m); continue }
+        // One call may have taken them all.
+        if i > 0 && e.name != null && starts(e.name,"org.freedesktop.UDisks2.Error.NotMounted") { sd_bus_error_free(e); break }
+        failed(r,e)
+        if b.mount[0] != 0 { keep(r.drive.path[..],&b.mount) }
+        return false
+    }
+    if b.backing[0] == 0 || str_equal(&b.backing,"/") { return true }
+    let m = call(w,&b.backing,CRYPT,"Lock",true,60000000,e)
+    if m == null { failed(r,e); return false }
+    sd_bus_message_unref(m)
+    return true
+}
 // Every part of the drive, as pulling it out takes all of them. The first one
-// that is busy ends it.
+// that is busy ends it. Done is only said when the parts were known.
 fn eject(w: *Watcher, r: *Result, e: *BusError) {
     let f = heap_alloc_zeroed(sizeof(Found)) as *Found
     if f == null { r.end = End.Failed; return }
-    read_objects(w,f)
-    r.end = End.Done
-    for &b in f.blocks[..f.block_count] {
-        if b.mounts == 0 || !str_equal(&b.drive.whole,&r.drive.whole) { continue }
-        // The drive writes what it still has first, and that may take minutes.
-        let m = call(w,&b.drive.block,FILES,"Unmount",true,600000000,e)
-        if m == null { failed(r,e); if b.mount[0] != 0 { keep(r.drive.path[..],&b.mount) }; break }
-        sd_bus_message_unref(m)
+    r.end = End.Failed
+    if read_objects(w,f) {
+        for &b in f.blocks[..f.block_count] {
+            if !is_on(f,b,&r.drive.whole) { continue }
+            r.end = End.Done
+            if !let_go(w,r,b,e) { break }
+        }
     }
     if r.end == End.Done {
         for &q in f.wholes[..f.whole_count] {
@@ -566,9 +605,11 @@ fn eject(w: *Watcher, r: *Result, e: *BusError) {
             var how = "PowerOff"
             if q.ejectable && !q.off { how = "Eject" }
             if !q.ejectable && !q.off { break }
-            var ignored: BusError
-            let m = call(w,&q.name,DRIVE,how,true,60000000,&ignored)
-            sd_bus_error_free(&ignored)
+            // Other reasons do not matter, the files are safe. Busy means that they are not.
+            var other: BusError
+            let m = call(w,&q.name,DRIVE,how,true,60000000,&other)
+            if m == null && is_busy(&other) { r.end = End.Busy }
+            sd_bus_error_free(&other)
             if m != null { sd_bus_message_unref(m) }
         }
     }

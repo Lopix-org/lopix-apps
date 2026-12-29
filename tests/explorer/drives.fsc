@@ -37,6 +37,14 @@ var mounted: bool
 var busy: bool
 var refused: bool
 var poke: bool
+// It does not answer what there is, the power does not go off, the stick is mounted in
+// two places, and has an encrypted part that is open.
+var silent: bool
+var held: bool
+var twice: bool
+var vault: bool
+var vault_open: bool
+var vault_mounted: bool
 var line: *void
 var writes: i64
 var ending: bool
@@ -78,6 +86,27 @@ fn object(m: *void, path: *const u8) {
     sd_bus_message_open_container(m,'a',"{sa{sv}}")
 }
 fn part(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8) { typed(m,path,label,system,at,"0x83") }
+const VAULT = "/org/freedesktop/UDisks2/block_devices/sdz2"
+const OPENED = "/org/freedesktop/UDisks2/block_devices/dm_2d9"
+// The encrypted part, and the open form of it, which says that it is on no drive.
+fn encrypted(m: *void) {
+    object(m,VAULT)
+    begin(m,"org.freedesktop.UDisks2.Block"); text(m,"Drive",'o',WHOLE); text(m,"CryptoBackingDevice",'o',"/"); end(m)
+    begin(m,"org.freedesktop.UDisks2.Encrypted"); text(m,"CleartextDevice",'o',OPENED); end(m)
+    end(m)
+    if !@atomic_load(&vault_open,seq_cst) { return }
+    object(m,OPENED)
+    begin(m,"org.freedesktop.UDisks2.Block"); text(m,"Drive",'o',"/"); text(m,"CryptoBackingDevice",'o',VAULT); text(m,"IdLabel",'s',"VAULT"); end(m)
+    begin(m,"org.freedesktop.UDisks2.Filesystem")
+    key(m,"MountPoints","aay")
+    sd_bus_message_open_container(m,'a',"ay")
+    if @atomic_load(&vault_mounted,seq_cst) { place(m,"/run/media/me/VAULT") }
+    sd_bus_message_close_container(m)
+    end_key(m)
+    end(m)
+    end(m)
+}
+fn place(m: *void, at: *const u8) { sd_bus_message_append_array(m,'y' as i8,at as *const void,str_len(at) as u64+1) }
 fn typed(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u8, kind: *const u8) {
     object(m,path)
     begin(m,"org.freedesktop.UDisks2.Partition")
@@ -96,7 +125,8 @@ fn typed(m: *void, path: *const u8, label: *const u8, system: bool, at: *const u
     begin(m,"org.freedesktop.UDisks2.Filesystem")
     key(m,"MountPoints","aay")
     sd_bus_message_open_container(m,'a',"ay")
-    if at != null { sd_bus_message_append_array(m,'y' as i8,at as *const void,str_len(at) as u64+1) }
+    if at != null { place(m,at) }
+    if at != null && !system && @atomic_load(&twice,seq_cst) { place(m,"/run/media/me/BACKUP-2") }
     sd_bus_message_close_container(m)
     end_key(m)
     end(m)
@@ -122,6 +152,7 @@ fn objects(m: *void) {
         if @atomic_load(&mounted,seq_cst) { at = HERE }
         // Untrusted, as whoever formats a stick names it.
         part(m,STICK,"BACK\x1b\nUP",false,at)
+        if @atomic_load(&vault,seq_cst) { encrypted(m) }
         object(m,WHOLE)
         begin(m,"org.freedesktop.UDisks2.Drive")
         flag(m,"Ejectable",true); flag(m,"Removable",true); flag(m,"CanPowerOff",true)
@@ -145,8 +176,10 @@ fn asked(m: *void, data: *void, e: *void) -> i32 {
     var out: *void
     if str_equal(what,"Unmount") && @atomic_load(&busy,seq_cst) { wrong = BusError { name:"org.freedesktop.UDisks2.Error.DeviceBusy",message:"target is busy" } }
     if str_equal(what,"Mount") && @atomic_load(&refused,seq_cst) { wrong = BusError { name:"org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain",message:"Not authorized\x1b" } }
+    if str_equal(what,"GetManagedObjects") && @atomic_load(&silent,seq_cst) { wrong = BusError { name:"org.freedesktop.DBus.Error.NoReply",message:"no answer" } }
+    if str_equal(what,"PowerOff") && (@atomic_load(&held,seq_cst) || @atomic_load(&vault_open,seq_cst)) { wrong = BusError { name:"org.freedesktop.UDisks2.Error.DeviceBusy",message:"in use" } }
     if wrong.name != null { sd_bus_reply_method_error(m,&wrong); return 1 }
-    let known = str_equal(what,"GetManagedObjects") || str_equal(what,"Mount") || str_equal(what,"Unmount") || str_equal(what,"PowerOff")
+    let known = str_equal(what,"GetManagedObjects") || str_equal(what,"Mount") || str_equal(what,"Unmount") || str_equal(what,"PowerOff") || str_equal(what,"Lock")
     if !known || sd_bus_message_new_method_return(m,&out) < 0 { return 0 }
     if str_equal(what,"GetManagedObjects") { objects(out) }
     if str_equal(what,"Mount") {
@@ -155,7 +188,17 @@ fn asked(m: *void, data: *void, e: *void) -> i32 {
         changed()
         sd_bus_message_append_basic(out,'s',HERE as *const void)
     }
-    if str_equal(what,"Unmount") { os_sleep_ms(@atomic_load(&writes,seq_cst)); t.check(str_equal(path,STICK),"the right part is let go"); @atomic_store(&mounted,false,seq_cst); changed() }
+    if str_equal(what,"Unmount") {
+        os_sleep_ms(@atomic_load(&writes,seq_cst))
+        // One place for each call.
+        if str_equal(path,OPENED) { @atomic_store(&vault_mounted,false,seq_cst) }
+        else {
+            t.check(str_equal(path,STICK),"the right part is let go")
+            if @atomic_load(&twice,seq_cst) { @atomic_store(&twice,false,seq_cst) } else { @atomic_store(&mounted,false,seq_cst) }
+        }
+        changed()
+    }
+    if str_equal(what,"Lock") { t.check(str_equal(path,VAULT) && !@atomic_load(&vault_mounted,seq_cst),"the encrypted part is shut after it was let go"); @atomic_store(&vault_open,false,seq_cst); changed() }
     if str_equal(what,"PowerOff") {
         t.check(str_equal(path,WHOLE) && !@atomic_load(&mounted,seq_cst),"power goes off last")
         @atomic_store(&off,1,seq_cst)
@@ -252,6 +295,37 @@ fn stick() {
     looks_since(eject_before,2,"one look for its parts and one after it was let go")
     t.check(@atomic_load(&told,seq_cst) >= 5,"the window hears of all this")
 }
+// Nobody is told to take it out while something of it is still in use.
+fn careful() {
+    var r: drives.Result
+    @atomic_store(&inside,false,seq_cst); @atomic_store(&there,true,seq_cst); @atomic_store(&mounted,true,seq_cst); @atomic_store(&off,0,seq_cst)
+    @atomic_store(&poke,true,seq_cst)
+    until(2,true,"a stick for this")
+    let stick_ = list[1]
+    @atomic_store(&silent,true,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&stick_),"let go")
+    result(&r)
+    t.check(r.end == drives.End.Failed && @atomic_load(&mounted,seq_cst),"not when its parts are not known")
+    @atomic_store(&silent,false,seq_cst)
+    var other = stick_
+    drives.keep(other.whole[..],"/org/freedesktop/UDisks2/drives/Gone")
+    t.check(drives.wish(w,drives.Wish.Eject,&other),"let go")
+    result(&r)
+    t.check(r.end == drives.End.Failed,"nor when it has none")
+    @atomic_store(&held,true,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&stick_),"let go")
+    result(&r)
+    t.check(r.end == drives.End.Busy && @atomic_load(&off,seq_cst) == 0,"nor when the system says that it is busy")
+    @atomic_store(&held,false,seq_cst)
+    @atomic_store(&mounted,true,seq_cst); @atomic_store(&twice,true,seq_cst)
+    @atomic_store(&vault,true,seq_cst); @atomic_store(&vault_open,true,seq_cst); @atomic_store(&vault_mounted,true,seq_cst)
+    t.check(drives.wish(w,drives.Wish.Eject,&stick_),"let go")
+    result(&r)
+    t.check(r.end == drives.End.Done && @atomic_load(&off,seq_cst) == 1,"every place and the encrypted part")
+    t.check(!@atomic_load(&twice,seq_cst) && !@atomic_load(&vault_open,seq_cst),"are let go first")
+    @atomic_store(&vault,false,seq_cst)
+    until(1,false,"it is gone for good")
+}
 // The window closes while the drive still writes. It does not wait, but the program does.
 fn closing() {
     @atomic_store(&there,true,seq_cst); @atomic_store(&mounted,true,seq_cst); @atomic_store(&off,0,seq_cst)
@@ -332,6 +406,7 @@ fn main() -> i64 {
     if w != null {
         stick()
         built_in()
+        careful()
         closing()
     } else { t.check(false,"the watcher") }
     @atomic_store(&ending,true,seq_cst)
