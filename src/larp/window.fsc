@@ -288,12 +288,14 @@ fn take_out(m: *Model, w: *kit.Window, row: i64) -> *tb.Tab {
     let i = at(m,row)
     if i < 0 { return null }
     let t = m.tabs[i]
+    let on = i == m.now && t.focused
     attend(m,t,false)
     for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
     m.count -= 1
     let was = m.now
     if was > i || was == m.count { m.now -= 1 }
-    if was == i && m.count > 0 { select(m,w,m.now) }
+    // The keyboard stays with the terminal, so the kit says nothing to the next one.
+    if was == i && m.count > 0 { select(m,w,m.now); if on { attend(m,current(m),true) } }
     return t
 }
 fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
