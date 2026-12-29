@@ -102,7 +102,7 @@ fn rest(path: *const u8) -> i64 {
     if d == null { return 0 }
     var e: FsDirEntry
     while fs_dir_next(d,&e) {
-        if e.name_len == 28 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { n += 1 }
+        if e.name_len == 27 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { n += 1 }
         if e.kind != FS_KIND_DIR { continue }
         var room: [4096]u8
         var p = txt.Text { at:&room,room:4096 }

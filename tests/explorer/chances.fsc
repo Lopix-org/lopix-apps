@@ -26,7 +26,7 @@ fn collect(path: *const u8, trashed: bool) {
         var room: [4096]u8
         var p = txt.Text { at:&room,room:4096 }
         txt.add(&p,path); txt.add(&p,"/"); txt.add_bytes(&p,e.name[..e.name_len])
-        if e.name_len == 28 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { t.check(false,"an incomplete copy is left") }
+        if e.name_len == 27 && mem_cmp_bytes(&e.name,".explorer-",10) == 0 { t.check(false,"an incomplete copy is left") }
         if e.kind == FS_KIND_DIR { collect(&room,trashed); continue }
         if e.kind != FS_KIND_FILE || e.name_len > 10 && mem_cmp_bytes(&e.name[e.name_len-10],".trashinfo",10) == 0 { continue }
         let c = t.whole_file(&room)

@@ -10,6 +10,7 @@ import explorer.tasks as tasks
 import explorer.work as work
 import help.check as t
 import explorer.world as w
+import shared.text as txt
 
 fn clean(j: *work.Job, name: *const u8) { t.check(j.seen.problems == 0 && w.asked == 0,name) }
 
@@ -430,7 +431,51 @@ fn failing_drives() {
     work.end_job(j)
 }
 fn lose(data: *void) { if work.phase_of(data as *work.Job) == work.Phase.Finishing { let _ = fs_unlink("/other/x") } }
+// On a drive like FAT "a" is there when "A" is. Here something else makes the name first:
+// at the first question, so before the copy gets to it.
+fn plant(data: *void) {
+    var seen: work.Seen
+    // In the thread of the job, so also when the answer is there already.
+    work.look_at(data as *work.Job,&seen)
+    if seen.phase != work.Phase.Asking || planted[0] != 0 { return }
+    var d = fs_dir_open("/other")
+    var e: FsDirEntry
+    if d == null { return }
+    while fs_dir_next(d,&e) {
+        if e.name_len != 27 { continue }
+        for i, n in ["/file","/folder","/link","/closed"] {
+            var p = txt.Text { at:&planted,room:64 }
+            txt.add(&p,"/other/"); txt.add_bytes(&p,e.name[..27]); txt.add(&p,n)
+            if i == 1 { w.folder(&planted); txt.add(&p,"/in") }
+            w.file(&planted,"first")
+        }
+    }
+    fs_dir_close(d)
+}
+var planted: [64]u8
+fn same_names() {
+    w.fresh()
+    w.folder("/tmp/w/a/d/folder"); w.file("/tmp/w/a/d/folder/in","second"); w.file("/tmp/w/a/d/file","second")
+    w.symlink("second","/tmp/w/a/d/link"); w.file("/tmp/w/a/d/closed","second"); w.chmod("/tmp/w/a/d/closed",0)
+    // One of these is the first that is asked about, whatever the order in the folder.
+    w.file("/tmp/w/a/d/0","0"); w.chmod("/tmp/w/a/d/0",0)
+    let j = w.job(work.Work.Move,"/tmp/w/a/d","/other")
+    j.tell = plant; j.data = j as *void
+    for i in 0..8 { w.reply(work.Answer.Skip) }
+    planted[0] = 0
+    w.finish(j)
+    var n = 0
+    for i, path in ["/other/d/file","/other/d/folder/in","/other/d/link","/other/d/closed"] {
+        let old: [4]*const u8 = ["/tmp/w/a/d/file","/tmp/w/a/d/folder/in","/tmp/w/a/d/link","/tmp/w/a/d/closed"]
+        // Those that were copied before the question are whole and gone from the old place.
+        if w.has(path,"first") { n += 1; t.check(w.there(old[i]),"what was left out stays") }
+        else { t.check(w.there(path) || w.there(old[i]),"nothing is lost"); if i == 3 { t.check(false,"the first one stays, also when the second cannot be read") } }
+    }
+    t.check(n > 1,"the first ones stay")
+    work.end_job(j)
+}
 fn main() -> i64 {
+    same_names()
     failing_drives()
     resting()
     copying()

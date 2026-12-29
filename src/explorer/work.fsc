@@ -588,6 +588,8 @@ fn read_names(dir: i64, out: *Bag) -> i64 {
 
 // ---- Copying ----
 
+// After an error nothing of this try is left at the new name. What is there then was there
+// before: on a drive like FAT "a" may be the finished "A". After a stop the whole part goes.
 fn copy_tree(w: *Worker, from: i64, name: *const u8, s: *const disk.Info, to: i64, new: *const u8, moving: bool) -> i64 {
     if !go_on(w) { return STOPPED }
     match s.kind {
@@ -599,7 +601,7 @@ fn copy_tree(w: *Worker, from: i64, name: *const u8, s: *const disk.Info, to: i6
             let r = disk.new_link(&b,to,new)
             if r < 0 { return r }
             disk.set_times(to,new,s.read,s.changed)
-            if moving && !remember(w,s) { return -disk.NO_MEMORY }
+            if moving && !remember(w,s) { disk.remove(to,new,false); return -disk.NO_MEMORY }
             progress(w,1,0)
             return 0
         }
@@ -622,7 +624,7 @@ fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, 
     e = disk.new_folder(to,new,0x1c0)
     if e < 0 { return e }
     let b = disk.open_folder(to,new,false)
-    if b < 0 { return b }
+    if b < 0 { disk.remove(to,new,true); return b }
     defer disk.shut(b)
     w.depth += 1
     for i in 0..all.count {
@@ -635,8 +637,6 @@ fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, 
             if e == -disk.NOT_THERE { e = 0; break }
             if e == 0 { e = copy_tree(w,a,one,&info,b,one,moving) }
             if e == 0 { break }
-            // What a try left behind is ours.
-            if e != STOPPED { drop_tree(w,b,one,Drop.Ours) }
             let answer = trouble(w,&w.from,e)
             if answer == Answer.Go { continue }
             if answer == Answer.Skip { e = 0 } else { e = STOPPED }
