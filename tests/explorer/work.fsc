@@ -378,7 +378,60 @@ fn resting() {
     }
     t.check(w.has("/tmp/w/a/x0","x") && all.done_count == 0,"every step back")
 }
+// A drive says only at the end that it could not write: the originals stay.
+fn dev_of(path: *const u8) -> u64 { var i: disk.Info; disk.look(disk.HERE,path,true,&i); return i.dev }
+fn kept(j: *work.Job, n: i64) -> bool { return j.seen.problems == n && (n == 0 || j.problems.error == 5) }
+fn failing_drives() {
+    w.fresh()
+    w.folder("/tmp/w/a/d/empty"); w.file("/tmp/w/a/d/one","1"); w.file("/tmp/w/a/x","x"); w.folder("/tmp/w/a/none")
+    let before = w.tree("/tmp/w/a")
+    disk.broken_drive = dev_of("/other")
+    var j = w.job(work.Work.Move,"/tmp/w/a/d","/other")
+    work.add_item(j,"/tmp/w/a/x"); work.add_item(j,"/tmp/w/a/none")
+    w.finish(j)
+    t.check(kept(j,3) && w.tree("/tmp/w/a") == before,"a move keeps the originals")
+    disk.broken_drive = 0
+    t.check(w.undone(j) == 0 && w.tree("/tmp/w/a") == before && !w.there("/other/x"),"and undo takes the copies away")
+    work.end_job(j)
+    // Undo to two drives, one of them fails. It can be tried again.
+    w.fresh()
+    w.file("/other/x","x"); w.file("/small/y","y")
+    j = w.job(work.Work.Move,"/other/x","/tmp/w/b")
+    work.add_item(j,"/small/y")
+    w.finish(j); clean(j,"from two drives")
+    disk.broken_drive = dev_of("/small")
+    t.check(w.undone(j) == 2 && w.has("/tmp/w/b/x","x") && w.has("/tmp/w/b/y","y") && work.can_undo(j),"undo keeps them too")
+    disk.broken_drive = 0
+    let _ = fs_unlink("/other/x"); let _ = fs_unlink("/small/y")
+    t.check(w.undone(j) == 0 && w.has("/other/x","x") && w.has("/small/y","y") && !w.there("/tmp/w/b/x") && !w.there("/tmp/w/b/y"),"and works later")
+    work.end_job(j)
+    // Out of the trash to a place that is on another drive by now.
+    w.fresh()
+    w.file("/tmp/w/a/x","x")
+    let k = w.go(work.Work.Trash,"/tmp/w/a/x",null)
+    let old = "/tmp/home/.local/share/Trash/files/x"
+    w.file(k.steps.to,"[Trash Info]\nPath=/other/x\nDeletionDate=2026-12-28T10:00:00\n")
+    disk.broken_drive = dev_of("/other")
+    j = w.go(work.Work.Restore,k.steps.to,null)
+    t.check(kept(j,1) && w.has(old,"x") && w.there(k.steps.to),"restoring keeps the one in the trash, and its note")
+    work.end_job(j)
+    disk.broken_drive = 0
+    let _ = fs_unlink("/other/x")
+    j = w.go(work.Work.Restore,k.steps.to,null)
+    clean(j,"restores later"); t.check(w.has("/other/x","x") && !w.there(old) && !w.there(k.steps.to),"then both go")
+    work.end_job(j); work.end_job(k)
+    // The new one is gone before the old one goes.
+    w.fresh()
+    w.file("/tmp/w/a/x","x")
+    j = w.job(work.Work.Move,"/tmp/w/a/x","/other")
+    j.tell = lose; j.data = j as *void
+    w.finish(j)
+    t.check(kept(j,1) && w.has("/tmp/w/a/x","x"),"the original stays when the new one is gone")
+    work.end_job(j)
+}
+fn lose(data: *void) { if work.phase_of(data as *work.Job) == work.Phase.Finishing { let _ = fs_unlink("/other/x") } }
 fn main() -> i64 {
+    failing_drives()
     resting()
     copying()
     moving()

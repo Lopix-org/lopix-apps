@@ -135,7 +135,10 @@ const DEPTH = 200
 enum End { Done, Skipped, Stopped }
 // Files that were copied for a move, as they were then.
 struct Copied { ino: u64, dev: u64, touched: i64, used: bool }
-struct Left { next: *Left, path: *const u8, step: *Step, folder: bool, many: bool, kept: bool }
+// Note is the one in the trash that goes with it, undoes the step that this one takes back.
+struct Left { next: *Left, path: *const u8, step: *Step, folder: bool, many: bool, kept: bool, note: *const u8, undoes: *Step }
+// A drive that got files of a move. Fd is a folder on it, open since before the first one.
+struct Drive { next: *Drive, dev: u64, fd: i64 }
 struct Worker {
     j: *Job, from: names.Path, to: names.Path, depth: i64, item: i64, top: bool,
     copied: *Copied, copied_room: i64, copied_count: i64,
@@ -144,8 +147,8 @@ struct Worker {
     files: Answer, folders: Answer, skip: bool, fits: bool,
     // Undo asks nothing, it leaves alone what is in the way.
     quiet: bool, restoring: bool, buffer: *u8,
-    // Where a move from another drive went, and whether to more than one.
-    drive: u64, drives: bool,
+    // Where a move from another drive went. Undo and Restore go to several.
+    drives: *Drive,
 }
 fn work_through(j: *Job) {
     let w = heap_alloc_zeroed(sizeof(Worker)) as *Worker
@@ -498,7 +501,8 @@ fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, mo
         if e == 0 && moving && !copy { copy = s.dev != target.dev || s.mount != target.mount }
         if e == 0 && copy && part[0] == 0 {
             hidden_name(&part)
-            e = copy_tree(w,from,name,&s,to,&part,moving)
+            if moving { e = watch_drive(w,to,target.dev) }
+            if e == 0 { e = copy_tree(w,from,name,&s,to,&part,moving) }
             if e < 0 { drop_part(w,to,&part); part[0] = 0 }
         }
         if e == 0 && replace {
@@ -521,7 +525,7 @@ fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, mo
             var did = Did.Moved
             if copy || w.restoring { did = Did.Made }
             let step = note_step(w,did,&w.from,&w.to,&there)
-            if copy && moving { leave(w,step,false,is_folder); if w.drive == 0 { w.drive = target.dev } else if w.drive != target.dev { w.drives = true } }
+            if copy && moving { leave(w,step,false,is_folder) }
             if !copy { progress(w,1,0) }
             names.path_up(&w.to,down)
             end = End.Done
@@ -782,47 +786,82 @@ fn leave(w: *Worker, step: *Step, folder: bool, many: bool) {
     if w.last != null { w.last.next = l } else { w.left = l }
     w.last = l
 }
+// Before the first file of a move goes to this drive: an error of writing is only told to
+// those who had something open by then.
+fn watch_drive(w: *Worker, dir: i64, dev: u64) -> i64 {
+    var d = w.drives
+    while d != null { if d.dev == dev { return 0 }; d = d.next }
+    let fd = disk.open_folder(dir,".",false)
+    if fd < 0 { return fd }
+    d = bag_room(&w.j.keep,sizeof(Drive)) as *Drive
+    if d == null { disk.shut(fd); return -disk.NO_MEMORY }
+    *d = Drive { next:w.drives,dev:dev,fd:fd }
+    w.drives = d
+    return 0
+}
+// Waits until every one of them wrote everything. Below 0 when one did not.
+fn settle(w: *Worker) -> i64 {
+    var e = 0
+    var d = w.drives
+    while d != null {
+        if w.left != null { let r = disk.settle_drive(d.fd); if r < 0 { e = r } }
+        disk.shut(d.fd)
+        d = d.next
+    }
+    w.drives = null
+    return e
+}
+// Whether the new one is there, on the drive where it was made.
+fn arrived(w: *Worker, s: *const Step) -> bool {
+    var name: [256]u8
+    var info: disk.Info
+    if s == null { return true }
+    let dir = item_folder(w,s.to,&name)
+    if dir < 0 { return false }
+    let e = disk.look(dir,&name,false,&info)
+    disk.shut(dir)
+    return e == 0 && info.dev == s.dev
+}
 // Also after a stop: what was moved completely is not left in both places.
 fn finish(w: *Worker) {
     let j = w.j
-    if w.left == null { return }
-    phase(j,Phase.Finishing)
-    var good = true
-    if w.copied_count > 0 {
-        // First everything is on the other drive, then the old ones go.
-        if j.target != null && !w.drives {
-            let fd = disk.open_folder(disk.HERE,j.target,true)
-            var info: disk.Info
-            if fd < 0 || disk.look(fd,"",true,&info) < 0 || info.dev != w.drive || disk.settle_drive(fd) < 0 { good = false }
-            disk.shut(fd)
-        }
-        // Undo and restore go to several places.
-        if !good || j.target == null || w.drives { good = @syscall(162) >= 0 }
-    }
+    if w.left != null { phase(j,Phase.Finishing) }
+    // First everything is on the other drives, then the old ones go.
+    let settled = settle(w)
     var l = w.left
     while l != null {
         var name: [256]u8
+        var bad = settled
+        if bad == 0 && !l.folder && !arrived(w,l.step) { bad = -5 }
         let dir = item_folder(w,l.path,&name)
         names.path_set(&w.from,l.path[..str_len(l.path)])
-        if !good { problem(j,l.path,-5) }
+        // The old one stays, and Undo can be tried again.
+        if bad < 0 { problem(j,l.path,bad); if l.undoes != null { l.undoes.back = false } }
         else if dir < 0 { problem(j,l.path,dir) }
         else if l.folder {
             var info: disk.Info
             let e = disk.look(dir,&name,false,&info)
             // Not empty: something in it was left out.
-            if e == 0 && disk.remove(dir,&name,true) == 0 { note_step(w,Did.Removed,&w.from,null,&info) }
+            if e == 0 && disk.remove(dir,&name,true) == 0 { note_step(w,Did.Removed,&w.from,null,&info); forget(l) }
         } else {
             w.depth = 0
             let e = drop_tree(w,dir,&name,Drop.Copied)
             // Of a folder some files may be gone also when it stays.
             if l.step != null && !l.kept && (e == 0 || l.many) { l.step.did = Did.Moved }
-            if e < 0 { problem(j,l.path,e) }
+            if e < 0 { problem(j,l.path,e) } else { forget(l) }
         }
         disk.shut(dir)
         l = l.next
     }
     w.left = null
     w.last = null
+}
+fn forget(l: *const Left) {
+    if l.note == null { return }
+    var c = trash.no_can()
+    var file: [256]u8
+    if trash.can_of(l.note[..str_len(l.note)],&c,&file) == 0 { trash.forget_note(&c,&file) }
+    trash.close_can(&c)
 }
 
 // ---- Deleting ----
@@ -987,8 +1026,14 @@ fn put_back(w: *Worker, note: *const u8) -> End {
                 w.to = folder
                 names.path_set(&w.from,c.root.text[..c.root.len])
                 names.path_down(&w.from,"files"[..])
+                let before = w.last
                 let end = transfer(w,c.files,&file,dir,&name,true)
-                if end == End.Done { trash.forget_note(&c,&file) }
+                if end == End.Done {
+                    var info: disk.Info
+                    // A copy came back so far. The note goes with the old one, at the end.
+                    if disk.look(c.files,&file,false,&info) == -disk.NOT_THERE { trash.forget_note(&c,&file) }
+                    else if w.last != before { w.last.note = bag_text(&w.j.keep,note[..str_len(note)]) }
+                }
                 disk.shut(dir)
                 trash.close_can(&c)
                 return end
@@ -1101,7 +1146,11 @@ fn undo(w: *Worker) {
     while s != null && go_on(w) {
         // It goes to a place that has to be empty by then.
         if !s.back && in_the_way(w,s.from) { finish(w); phase(j,Phase.Working) }
-        if !s.back { s.back = undo_step(w,s) }
+        if !s.back {
+            let before = w.last
+            s.back = undo_step(w,s)
+            if w.last != before { w.last.undoes = s }
+        }
         s = s.next
     }
 }

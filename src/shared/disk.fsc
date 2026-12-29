@@ -166,8 +166,16 @@ fn read_link(dir: i64, name: *const u8, out: []u8) -> i64 {
     out[n] = 0
     return n
 }
-// Until everything written to the drive of fd is on it.
-fn settle_drive(fd: i64) -> i64 { return @syscall(306,fd) }
+// Tests set this to the dev of a drive that fails to write.
+var broken_drive: u64
+// Until everything written to the drive of fd is on it. An error is one since fd was opened.
+fn settle_drive(fd: i64) -> i64 {
+    if broken_drive != 0 {
+        var i: Info
+        if look_at(fd,&i) == 0 && i.dev == broken_drive { return -5 }
+    }
+    return @syscall(306,fd)
+}
 fn settle_file(fd: i64) -> i64 { return @syscall(74,fd) }
 fn free_bytes(fd: i64) -> i64 {
     var s: FsInfo
