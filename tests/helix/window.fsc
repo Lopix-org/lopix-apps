@@ -123,6 +123,24 @@ fn linked() {
     if !idle() { return }
     t.check(m.error == 0 && !world.there("/tmp/home/Linked"),"and Undo finds it")
 }
+// The answer of a file window comes while a question is open.
+fn late() {
+    ui.open(m,w,ZIP)
+    if !idle() { return }
+    ui.pick(m,w,ui.Id.Open)
+    var path: names.Path
+    names.path_set(&path,"/tmp/home/Trip"[..])
+    ui.save(m,w,&path)
+    if !idle() { return }
+    let other = ["/tmp/home/Trip.tar.gz"]
+    t.check(trial.question(w) != null && trial.answer_file(w,kit.FileEnd.Picked,other[..]),"an answer during the question")
+    let calm = m.task.kind == job.Kind.Idle
+    t.check(calm,"it does not start another job")
+    if !calm { idle(); return }
+    trial.answer(w,1)
+    if !idle() { return }
+    t.check(m.error == 0 && world.there("/tmp/home/Trip (3)") && str_equal(&m.book.archive.text,ZIP),"Keep both means the archive that was asked about")
+}
 fn exercise() {
     picture("helix-empty")
     trial.key(w,'n',COMMAND_CTRL)
@@ -216,6 +234,7 @@ fn exercise() {
     }
     formats()
     linked()
+    late()
     // Closing a write asks for a decision before teardown, even if the worker
     // completes in the same event round.
     names.path_set(&m.task.path,"/other/Closing.zip"[..])
