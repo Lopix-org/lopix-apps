@@ -70,8 +70,9 @@ struct Model {
     // The number of the match that is selected, for this text and place.
     match_text: i64, match_at: i64, match_no: i64,
     panel: Panel, field: fields.FieldState, wrong: *const u8,
-    // Which tabs are about to close, and the tab a file window or a question is about.
-    leaving: Leave, leave_row: i64, about: i64, target: Goal,
+    // Which tabs are about to close. The tabs that the question about closing, the window or
+    // the panel for a name, and the question about replacing are about: they can wait at the same time.
+    leaving: Leave, leave_row: i64, about: i64, naming: i64, target: Goal, target_row: i64,
     // Everything was saved or given up, so no copy is needed any more.
     over: bool, told: bool, keep: keeper.Keeper,
     watch: watch.Watch, watched: [doc.PATH]u8,
@@ -420,9 +421,10 @@ fn ask_save_as(m: *Model, w: *kit.Window, t: *Tab) {
     var folder: names.Path
     var name = "Untitled.txt" as *const u8
     if doc.has_file(&t.d) { name = last_part(&t.d.path) }
-    m.about = t.row
     let q = kit.FileAsk { title:"Save as",name:name,folder:folder_of(t,&folder) }
-    if !kit.save_file(w,Id.Saving,&q) { stop_leaving(m) }
+    // One that is open already stays with its own text.
+    if !kit.save_file(w,Id.Saving,&q) { stop_leaving(m); return }
+    m.naming = t.row
 }
 fn last_part(path: *const u8) -> *const u8 {
     var i = str_len(path)
@@ -430,7 +432,7 @@ fn last_part(path: *const u8) -> *const u8 {
     return path+i
 }
 fn save_to(m: *Model, w: *kit.Window, path: *const u8) {
-    let i = at(m,m.about)
+    let i = at(m,m.naming)
     if i < 0 { stop_leaving(m); return }
     var goal = Goal { form:m.tabs[i].d.form }
     doc.set_path(&goal.path,path)
@@ -447,7 +449,7 @@ fn save_as(m: *Model, w: *kit.Window, t: *Tab, goal: *const Goal) {
     let e = doc.save_as(&t.d,&t.text,path,goal.replace)
     if e != 0 { t.d.form = old }
     if e == disk.THERE {
-        m.about = t.row
+        m.target_row = t.row
         m.target = *goal
         var name: [1024]u8
         var a: [400]u8
@@ -480,7 +482,7 @@ fn ask_path(m: *Model, w: *kit.Window, what: Panel) {
     var out = txt.Text { at:&b,room:doc.PATH+32 }
     var folder: names.Path
     var t = current(m)
-    if what == Panel.Save { let i = at(m,m.about); if i >= 0 { t = m.tabs[i] } }
+    if what == Panel.Save { let i = at(m,m.naming); if i >= 0 { t = m.tabs[i] } }
     let where_ = folder_of(t,&folder)
     if where_ != null { txt.add(&out,where_) } else { txt.add(&out,"~") }
     txt.add(&out,"/")
@@ -527,6 +529,8 @@ fn whole(s: []const u8, out: *u8) -> bool {
 fn stirred(m: *Model, w: *kit.Window) {
     let t = current(m)
     if t == null || t.state != State.Text { return }
+    // That was said about the text before.
+    t.given_up = false
     if !text_unsaved(&t.text) {
         // Undone, so that it is the file again.
         t.since = 0
@@ -686,12 +690,13 @@ fn closing(data: *void, w: *kit.Window) -> bool {
     return true
 }
 fn answer(m: *Model, w: *kit.Window, a: *const kit.Action) {
-    let i = at(m,m.about)
     if a.id == Id.Replacing {
+        let i = at(m,m.target_row)
         if a.value == 1 && i >= 0 { var goal = m.target; goal.replace = true; save_as(m,w,m.tabs[i],&goal) } else { stop_leaving(m) }
         return
     }
     if a.id != Id.Closing { return }
+    let i = at(m,m.about)
     if a.value == 0 || i < 0 { stop_leaving(m); return }
     let t = m.tabs[i]
     if a.value == 1 { t.given_up = true; go_on(m,w); return }

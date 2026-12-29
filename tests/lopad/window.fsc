@@ -286,6 +286,33 @@ fn saving_as() {
     t.check(world.has("/tmp/home/Documents/second.txt","newer") && window.at(m,m.last_row) < 0,"saved and closed")
     t.check(settings.now.count > 2 && str_equal(&settings.now.files[0],"/tmp/home/Documents/second.txt"),"remembered")
 }
+// Working on while the window for a name opens.
+fn meanwhile() {
+    let a = "/tmp/home/Documents/a.txt"
+    let one = [a as *const u8]
+    trial.key(w,'n',CTRL); trial.type_text(w,"text A"[..])
+    let row = tab().row
+    trial.key(w,'s',CTRL)
+    trial.key(w,'n',CTRL); trial.type_text(w,"text B"[..])
+    trial.key(w,'s',CTRL)
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    t.check(world.has(a,"text A"),"the name goes to the text it was asked for")
+    t.check(window.changed(tab()) && !doc.has_file(&tab().d),"the other one has no name yet")
+    // Given up, then written on: that is asked about again.
+    window.select(m,w,window.at(m,row)); again()
+    trial.type_text(w,"1"[..])
+    t.check(!window.closing(m as *void,w),"asks first"); again()
+    asks("Save your changes to “a.txt”?"); trial.answer(w,1)
+    asks("Save this new text?"); trial.answer(w,2)
+    window.select(m,w,window.at(m,row)); again()
+    trial.type_text(w,"2"[..])
+    let two = ["/tmp/home/Documents/b.txt" as *const u8]
+    trial.answer_file(w,kit.FileEnd.Picked,two[..])
+    t.check(world.has("/tmp/home/Documents/b.txt","text B") && !m.over,"saved, and the window stays")
+    asks("Save your changes to “a.txt”?"); trial.answer(w,0)
+    let i = window.at(m,row)
+    t.check(i >= 0 && window.changed(m.tabs[i]),"the new changes are there")
+}
 // The window goes away without a question, then Lopad starts again.
 fn crash() {
     show(TRAIL)
@@ -430,6 +457,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     trouble()
     failed_as()
     saving_as()
+    meanwhile()
     crash()
     slow_drive()
     close()
