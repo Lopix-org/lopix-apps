@@ -22,6 +22,8 @@ struct Entry {
     name: *const u8, shown: *const u8, from: *const u8,
     size: i64, changed: i64, mode: u32, kind: disk.Kind, folder: bool, hidden: bool, broken: bool,
     what: kinds.What, key: *const u8, first: u64,
+    // The drive that a folder is on, or that a link to one leads to. Zero when that is not known.
+    dev: u64,
 }
 // Found is the order of a search, the nearest first.
 enum Order { Name, Size, Kind, Changed, Found }
@@ -75,9 +77,10 @@ fn fill(l: *Listing, e: *Entry, dir: i64, file: *const u8, name: []const u8, i: 
     e.mode = i.mode
     e.kind = i.kind
     e.folder = i.kind == disk.Kind.Folder
+    e.dev = i.dev
     if i.kind == disk.Kind.Link {
         var to: disk.Info
-        if disk.look(dir,file,true,&to) == 0 { e.folder = to.kind == disk.Kind.Folder; e.size = to.size }
+        if disk.look(dir,file,true,&to) == 0 { e.folder = to.kind == disk.Kind.Folder; e.size = to.size; e.dev = to.dev }
         else { e.broken = true }
     }
     e.name = bag_text(&l.keep,name)
@@ -93,6 +96,7 @@ fn add_far(l: *Listing, name: []const u8, last: []const u8, i: *const admin.Item
     e.mode = i.info.mode
     e.kind = i.info.kind
     e.folder = i.folder
+    if i.info.kind != disk.Kind.Link { e.dev = i.info.dev }
     e.broken = i.broken
     e.name = bag_text(&l.keep,name)
     e.shown = e.name

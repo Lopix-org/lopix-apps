@@ -12,7 +12,8 @@ extern "libglib-2.0.so.0" fn g_get_home_dir() -> *const u8
 
 // How the trash is written where a path is expected.
 const TRASH = "trash:/"
-struct Place { path: [4096]u8, name: [256]u8, icon: i64 }
+// Dev is the drive that it is on, zero when that is not known.
+struct Place { path: [4096]u8, name: [256]u8, icon: i64, dev: u64 }
 const PLACES = 7
 fn keep(out: []u8, s: *const u8) -> bool {
     let n = str_len(s)
@@ -28,9 +29,12 @@ fn home(out: []u8) {
     var n = str_len(out.ptr)
     while n > 1 && out[n-1] == '/' { n -= 1; out[n] = 0 }
 }
-fn is_folder(path: *const u8) -> bool {
+fn is_folder(path: *const u8) -> bool { return drive_of(path) != 0 }
+// Zero when it is no folder that is there.
+fn drive_of(path: *const u8) -> u64 {
     var i: disk.Info
-    return disk.look(disk.HERE,path,true,&i) == 0 && i.kind == disk.Kind.Folder
+    if disk.look(disk.HERE,path,true,&i) != 0 || i.kind != disk.Kind.Folder { return 0 }
+    return i.dev
 }
 // Those that exist, in the order of the reference layout. The count.
 fn read_places(out: []Place) -> i64 {
@@ -41,6 +45,7 @@ fn read_places(out: []Place) -> i64 {
     home(out[0].path[..])
     keep(out[0].name[..],"Home")
     out[0].icon = icons.Icon.Home
+    out[0].dev = drive_of(&out[0].path)
     for i in 0..5 {
         let p = &out[n]
         let set = g_get_user_special_dir(what[i] as i32)
@@ -50,7 +55,9 @@ fn read_places(out: []Place) -> i64 {
             txt.add(&t,&out[0].path); txt.add(&t,"/"); txt.add(&t,other[i])
         }
         // Many set what they do not use to the home folder.
-        if str_equal(&p.path,&out[0].path) || !is_folder(&p.path) { continue }
+        if str_equal(&p.path,&out[0].path) { continue }
+        p.dev = drive_of(&p.path)
+        if p.dev == 0 { continue }
         let s = &p.path
         var at = str_len(s)
         while at > 0 && s[at-1] != '/' { at -= 1 }

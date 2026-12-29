@@ -218,6 +218,29 @@ fn copying() {
     picture("chooser")
     trial.key(w,0xff1b,0)
 }
+// Within one drive files move, onto another one they are copied, whatever is shown.
+fn dragging() {
+    world.folder("/tmp/w/drag/near"); world.symlink("/other/BACKUP","/tmp/w/drag/far")
+    var home_dev: disk.Info
+    var stick_dev: disk.Info
+    disk.look(disk.HERE,HOME,true,&home_dev); disk.look(disk.HERE,"/other",true,&stick_dev)
+    m.drags = true
+    let place = kit.DropAt { id:window.Id.Places,row:2,wish:kit.DropKind.Copy,may_move:true }
+    for path in ["/other/BACKUP","/tmp/w/drag"] {
+        window.go(m,w,path,null); read()
+        m.dragged = stick_dev.dev
+        t.check(window.over_side(m as *void,w,&place) == kit.DropKind.Copy,"from a stick onto a place")
+        m.dragged = home_dev.dev
+        t.check(window.over_side(m as *void,w,&place) == kit.DropKind.Move,"from the home folder onto a place")
+    }
+    // It is on the drive of the home folder, and so is one of its folders.
+    var row = kit.DropAt { id:window.Id.Files,row:row_of("near"),wish:kit.DropKind.Copy,may_move:true }
+    t.check(window.over_files(m as *void,w,&row) == kit.DropKind.Move,"onto a folder")
+    row.row = row_of("far")
+    t.check(window.over_files(m as *void,w,&row) == kit.DropKind.Copy,"onto a link to another drive")
+    m.drags = false
+    m.dragged = 0
+}
 fn halves() {
     trial.key(w,'t',CTRL); read()
     t.check(m.count == 2,"two tabs")
@@ -563,6 +586,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     walking()
     changing()
     copying()
+    dragging()
     halves()
     searching()
     the_trash()

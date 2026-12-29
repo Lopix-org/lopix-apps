@@ -696,7 +696,7 @@ fn over_files(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind
         let e = listing.row(&p.l,a.row-1)
         // Not into itself.
         if !e.folder || (m.drags && long_selected(&p.rows,a.row-1)) { return kit.DropKind.None }
-        return kind_for(m,a,p.dev)
+        return kind_for(m,a,e.dev)
     }
     if !p.may_write { return kit.DropKind.None }
     return kind_for(m,a,p.dev)
@@ -707,10 +707,7 @@ fn over_side(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind 
     if path == null || path[0] == 0 { return kit.DropKind.None }
     if places.is_trash(path) { if a.may_move { return kit.DropKind.Move }; return kit.DropKind.None }
     if a.row >= DRIVE_ROWS { return kit.DropKind.Copy }
-    let t = current(m)
-    // The places of a home folder are nearly always on one drive.
-    if t != null { return kind_for(m,a,t.one.dev) }
-    return a.wish
+    return kind_for(m,a,m.places[a.row-1].dev)
 }
 fn drive_of(m: *const Model, row: i64) -> *const drives.Drive {
     for i in 0..m.drive_count { if DRIVE_ROWS+m.drives[i].key == row { return &m.drives[i] } }
