@@ -288,6 +288,27 @@ fn free_again(u: *Units, why: *const u8) {
 
 // ---- The log ----
 
+// Reads to the end and keeps the last whole lines, fewer bytes than LOG. The room is two times LOG.
+fn last_of(fd: i64, into: *u8) -> []const u8 {
+    var n = 0
+    var lost = false
+    loop {
+        // The older half goes.
+        if n == 2*LOG { mem_copy_bytes(into,into+LOG,LOG); n = LOG; lost = true }
+        let got = os_read(fd,into+n,2*LOG-n)
+        if got == -4 { continue }
+        if got <= 0 { break }
+        n += got
+    }
+    var from = max_i64(0,n-(LOG-1))
+    // It begins within a line, whose start is gone.
+    if from > 0 || lost {
+        var i = from
+        while i < n && into[i] != '\n' { i += 1 }
+        if i < n { from = i+1 }
+    }
+    return into[from..n]
+}
 // journalctl is a part of systemd. It says only what this person may read.
 fn read_log(u: *Units) {
     var name: [systemd.NAME+8]u8
@@ -302,17 +323,15 @@ fn read_log(u: *Units) {
     let p = proc_spawn(words[..],&options)
     var n = 0
     if p != null {
-        let into = heap_alloc(LOG)
-        while into != null && n < LOG-1 {
-            let got = os_read(p.stdout_fd,&into[n],LOG-1-n)
-            if got <= 0 { break }
-            n += got
-        }
+        let into = heap_alloc(2*LOG)
+        var kept = (null as *const u8)[..0]
+        if into != null { kept = last_of(p.stdout_fd,into) }
+        n = kept.len
         let _ = proc_kill(p)
         let _ = proc_wait(p,null)
         if into != null {
             mutex_lock(&u.lock)
-            mem_copy_bytes(u.log,into,n)
+            mem_copy_bytes(u.log,kept.ptr,n)
             u.log_length = n
             mutex_unlock(&u.lock)
         }

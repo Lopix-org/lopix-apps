@@ -277,6 +277,12 @@ fn served() {
     log_of("1766455200.100000 pc backup[812]: Starts\n1766455201.200000 pc backup[812]: The drive “Backup” is not there\n    at line 12\n1766455201.300000 pc systemd[1]: backup.service: Failed with result 'exit-code'.\n")
     t.check(m.v.line_count == 4,"lines of the log")
     picture("services-log")
+    // More lines than there is room for: the last ones count.
+    var many: [15000]u8
+    var o = txt.Text { at:&many,room:15000 }
+    for i in 0..1500 { txt.add_number(&o,i); txt.add(&o,"\n\n") }
+    log_of(&many)
+    t.check(m.v.line_count == 1024 && str_equal(&m.v.log[m.v.lines[0]],"476") && str_equal(&m.v.log[m.v.lines[1023]],"1499"),"the newest lines of a long log")
     trial.key(w,ESCAPE,0)
     t.check(!m.v.reading,"Escape goes back")
     trial.resize(w,600*scale/100,440*scale/100)
