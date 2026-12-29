@@ -244,6 +244,13 @@ fn pass_on(j: *work.Job, order: work.Order) -> bool {
     return true
 }
 fn hand_over(a: *Admin, j: *work.Job) -> bool {
+    // The helper hangs up for such a path. Only this job shall end.
+    for path in j.items.at[..j.items.count] {
+        if wire.good_path(path) && path[1] != 0 { continue }
+        work.problem(j,path,-disk.BAD_NAME)
+        work.phase(j,work.Phase.Done)
+        return true
+    }
     mutex_lock(&a.lock)
     let ok = a.state == State.On && !a.closed && a.job_count < JOBS
     if ok { a.last_id += 1; j.id = a.last_id; a.jobs[a.job_count] = j; a.job_count += 1 }

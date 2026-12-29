@@ -271,11 +271,27 @@ fn strangers() {
 }
 fn whole_system() {
     if !begin() { return }
-    let j = far(work.Work.Delete,"/",null)
-    t.check(work.start_job(j),"starts")
-    ends(j)
-    t.check(j.seen.problems == 1 && world.there("/tmp/w/mine"),"never the whole system")
-    work.end_job(j)
+    // The mode goes on after each of them.
+    for path in ["/","/tmp/w/../w/mine","/tmp/w/./mine"] {
+        let j = far(work.Work.Delete,path,null)
+        t.check(work.start_job(j),"starts")
+        ends(j)
+        t.check(j.seen.problems == 1 && world.there("/tmp/w/mine"),"never the whole system, and no path with tricks")
+        work.end_job(j)
+        t.check(admin.state_of(a) == admin.State.On,"only the job ends")
+    }
+    // As other programs write the address of a folder.
+    world.folder("/tmp/w/new/dir"); world.file("/tmp/w/new/dir/x","x")
+    let k = go(work.Work.Move,"/tmp/w//new/dir/","/tmp/w/victim")
+    good(k,"a path with a / at the end")
+    t.check(world.has("/tmp/w/victim/dir/x","x") && !world.there("/tmp/w/new/dir"),"is moved")
+    work.end_job(k)
+    // The helper itself still takes none of these.
+    var o: wire.Out
+    wire.begin(&o,wire.JOB,90); wire.put_byte(&o,2); wire.put_number(&o,0); wire.put_text(&o,""); wire.put_text(&o,"")
+    t.check(admin.send(a,&o),"a job"); wire.begin(&o,wire.ITEMS,90); wire.put_text(&o,"/"); t.check(admin.send(a,&o),"the whole system")
+    wire.close_out(&o)
+    until(admin.State.Ended)
     admin.leave(a)
 }
 // A helper that somebody else than root could change. Root is this account here.

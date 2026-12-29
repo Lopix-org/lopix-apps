@@ -56,8 +56,16 @@ fn new_job(work: Work) -> *Job {
     if j != null { j.work = work }
     return j
 }
-// The texts are copied.
-fn add_item(j: *Job, path: *const u8) -> bool { return bag_add(&j.items,path[..str_len(path)]) }
+// The texts are copied. An address of another program may have // in it or a / at the end.
+fn add_item(j: *Job, path: *const u8) -> bool {
+    if !bag_add(&j.items,path[..str_len(path)]) { return false }
+    let s = j.items.at[j.items.count-1]
+    var n = 0
+    for i in 0..str_len(s) { if s[i] != '/' || n == 0 || s[n-1] != '/' { s[n] = s[i]; n += 1 } }
+    if n > 1 && s[n-1] == '/' { n -= 1 }
+    s[n] = 0
+    return true
+}
 fn set_target(j: *Job, folder: *const u8) -> bool { j.target = bag_text(&j.keep,folder[..str_len(folder)]); return j.target != null }
 fn set_name(j: *Job, name: *const u8) -> bool { j.name = bag_text(&j.keep,name[..str_len(name)]); return j.name != null }
 fn start_job(j: *Job) -> bool {
