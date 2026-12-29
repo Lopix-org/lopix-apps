@@ -652,6 +652,8 @@ fn meant(m: *const Model, t: *const Tab) -> bool {
     }
 }
 fn leave(m: *Model, w: *kit.Window, what: Leave, row: i64) {
+    // Whatever was given up for an earlier closing is asked about again.
+    stop_leaving(m)
     m.leaving = what
     m.leave_row = row
     go_on(m,w)
@@ -692,6 +694,7 @@ fn ask_close(m: *Model, w: *kit.Window, t: *Tab) {
 }
 fn closing(data: *void, w: *kit.Window) -> bool {
     let m = data as *Model
+    stop_leaving(m)
     for t in m.tabs[..m.count] { if must_ask(t) { leave(m,w,Leave.Window,0); return false } }
     m.over = true
     return true
