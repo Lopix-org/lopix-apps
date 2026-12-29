@@ -4,6 +4,7 @@
 // folder on the way for a link while we work. Numbers are those of x86-64.
 import std.mem
 import std.os
+import shared.names as names
 import shared.text as txt
 
 const HERE = -100
@@ -107,7 +108,18 @@ fn open_shown(path: *const u8, real: []u8) -> i64 {
 fn open_file(dir: i64, name: *const u8) -> i64 { return @syscall(257,dir,name,0xa0800,0) }
 // Fails when the name is there already.
 fn new_file(dir: i64, name: *const u8, mode: i64) -> i64 { return @syscall(257,dir,name,0x800c1,mode) }
-fn new_folder(dir: i64, name: *const u8, mode: i64) -> i64 { return @syscall(258,dir,name,mode) }
+// When strict, the folders above a whole path are opened first, as mkdir follows links.
+fn new_folder(dir: i64, name: *const u8, mode: i64) -> i64 {
+    if !strict || dir != HERE { return @syscall(258,dir,name,mode) }
+    var above: names.Path
+    var last: [256]u8
+    if !names.split(name[..str_len(name)],&above,&last) { return -BAD_NAME }
+    let up = open_folder(HERE,&above.text,false)
+    if up < 0 { return up }
+    let r = @syscall(258,up,&last,mode)
+    shut(up)
+    return r
+}
 fn new_link(to: *const u8, dir: i64, name: *const u8) -> i64 { return @syscall(266,to,dir,name) }
 fn shut(fd: i64) -> i64 {
     if fd < 0 { return 0 }
@@ -115,9 +127,11 @@ fn shut(fd: i64) -> i64 {
 }
 // Only to keep hold of it, whatever it is.
 fn hold(dir: i64, name: *const u8) -> i64 { return @syscall(257,dir,name,0x2a0000,0) }
-// A folder below dir, never outside of it, whatever links there are.
+// A folder below dir, never outside of it, whatever links there are. When strict there
+// may be none.
 fn open_beneath(dir: i64, path: *const u8) -> i64 {
-    let how: [3]u64 = [0x90000,0,0x0a]
+    var how: [3]u64 = [0x90000,0,0x0a]
+    if strict { how[2] = 0x0e }
     return @syscall(437,dir,path,&how,24)
 }
 

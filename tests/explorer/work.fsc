@@ -547,7 +547,25 @@ fn itself() {
     if k.buffer != null { heap_free(k.buffer) }
     work.end_job(j)
 }
+// As in the helper of administrator mode, when somebody puts a link on the way.
+fn strictly() {
+    w.fresh()
+    w.folder("/tmp/w/victim"); w.symlink("/tmp/w/victim","/tmp/w/a/link"); w.folder("/tmp/w/a/real")
+    disk.strict = true
+    var p: names.Path
+    names.path_set(&p,"/tmp/w/a/link/one/two"[..])
+    t.check(trash.make_folders(&p) < 0 && !w.there("/tmp/w/victim/one"),"no folder through a link")
+    t.check(disk.new_folder(disk.HERE,"/tmp/w/a/link/one",0x1c0) == -disk.LOOP && !w.there("/tmp/w/victim/one"),"and none at its end")
+    names.path_set(&p,"/tmp/w/a/real/one/two"[..])
+    t.check(trash.make_folders(&p) == 0 && w.there("/tmp/w/a/real/one/two"),"but in real ones")
+    let top = disk.open_folder(disk.HERE,"/tmp/w/a",false)
+    w.symlink("real","/tmp/w/a/near")
+    t.check(disk.open_beneath(top,"near/one") == -disk.LOOP,"also below a drive")
+    disk.shut(top)
+    disk.strict = false
+}
 fn main() -> i64 {
+    strictly()
     itself()
     turns()
     left_out()
