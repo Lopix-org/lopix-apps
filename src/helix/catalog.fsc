@@ -5,6 +5,7 @@ import std.math
 import shared.bag
 import shared.disk as disk
 import shared.names as names
+import shared.text as txt
 import shared.words as words
 import lopix.ui.long_pick as pick
 
@@ -178,6 +179,34 @@ fn plan(c: *Catalog) -> i64 {
 }
 fn same(a: *const disk.Info, b: *const disk.Info) -> bool {
     return disk.same_file(a,b) && a.size == b.size && a.changed == b.changed && a.touched == b.touched
+}
+// Where the path leads that a person chose. Links on the way are followed this once, and
+// everything after it opens the result, where no link may be any more.
+fn real(path: *const u8, out: *names.Path) -> i64 {
+    var text: [names.PATH_MAX]u8
+    var link: [64]u8
+    var t = txt.Text { at:&link,room:64 }
+    // O_PATH: a pipe or a device is only named, not opened.
+    let fd = @syscall(257,disk.HERE,path,0x280000,0)
+    if fd < 0 { return -fd }
+    txt.add(&t,"/proc/self/fd/"); txt.add_number(&t,fd)
+    let n = disk.read_link(disk.HERE,&link,text[..])
+    disk.shut(fd)
+    if n < 0 { return -n }
+    if text[0] != '/' { return disk.NOT_THERE }
+    names.path_set(out,text[..n])
+    return 0
+}
+// The same for the folder above it. The last name stays, also when it is a link itself.
+fn real_above(path: *const u8, out: *names.Path) -> i64 {
+    var folder: names.Path
+    var leaf: [256]u8
+    if !names.split(path[..str_len(path)],&folder,&leaf) { return disk.BAD_NAME }
+    let bad = real(&folder.text,out)
+    if bad != 0 { return bad }
+    names.path_down(out,leaf[..str_len(&leaf)])
+    if out.cut { return disk.NAME_TOO_LONG }
+    return 0
 }
 fn open_source(path: *const u8, folder: bool) -> i64 {
     // openat2, no symlinks in any component, nonblocking, close on exec

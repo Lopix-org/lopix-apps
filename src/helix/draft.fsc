@@ -60,7 +60,9 @@ fn scan(c: *cat.Catalog, paths: *const Bag, p: *cat.Progress) -> i64 {
         var folder: names.Path
         var leaf: [256]u8
         if !names.split(file[..str_len(file)],&folder,&leaf) { return disk.BAD_NAME }
-        let bad = item(c,file,leaf[..str_len(&leaf)],disk.HERE,file)
+        var full: names.Path
+        var bad = cat.real_above(file,&full)
+        if bad == 0 { bad = item(c,&full.text,leaf[..str_len(&leaf)],disk.HERE,&full.text) }
         if bad != 0 { return bad }
     }
     var at = 0

@@ -96,6 +96,33 @@ fn formats() {
     ui.add(m,w,files[..],false,false)
     idle()
 }
+// Everything through a folder that is a link, as when Downloads is on another drive.
+fn linked() {
+    t.check(world.symlink("/tmp/home","/tmp/linked") == 0,"a link")
+    let input = ["/tmp/linked/Trip"]
+    ui.add(m,w,input[..],false,false)
+    if !idle() { return }
+    t.check(m.error == 0 && m.mode == ui.Mode.Draft && m.book.count == 7,"adds")
+    var path: names.Path
+    names.path_set(&path,"/tmp/linked/Linked.zip"[..])
+    ui.save(m,w,&path)
+    if !idle() { return }
+    // The new archive opens by itself.
+    if !idle() { return }
+    t.check(m.error == 0 && world.there("/tmp/home/Linked.zip") && m.last.ready,"creates, with Undo")
+    ui.open(m,w,"/tmp/linked/Trip.zip")
+    if !idle() { return }
+    t.check(m.error == 0 && m.book.archive.len > 0,"opens")
+    t.same(m.book.archive.text[..m.book.archive.len],ZIP,"where it really is")
+    names.path_set(&path,"/tmp/linked/Linked"[..])
+    ui.save(m,w,&path)
+    if !idle() { return }
+    t.check(m.error == 0 && world.has("/tmp/home/Linked/Trip/Notes.txt",NOTE),"extracts")
+    let undo = kit.Action { kind:kit.ActionKind.Press,id:ui.Id.Undo,row:1 }
+    ui.act(m as *void,w,&undo)
+    if !idle() { return }
+    t.check(m.error == 0 && !world.there("/tmp/home/Linked"),"and Undo finds it")
+}
 fn exercise() {
     picture("helix-empty")
     trial.key(w,'n',COMMAND_CTRL)
@@ -188,6 +215,7 @@ fn exercise() {
         t.check(m.rows.count == 1 && world.has(files[0],NOTE),"remove from draft leaves original untouched")
     }
     formats()
+    linked()
     // Closing a write asks for a decision before teardown, even if the worker
     // completes in the same event round.
     names.path_set(&m.task.path,"/other/Closing.zip"[..])

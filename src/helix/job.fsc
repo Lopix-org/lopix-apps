@@ -19,11 +19,17 @@ struct Job {
     thread: Thread, done: i32, tell: fn(*void), receiver: *void,
 }
 fn work(j: *Job) {
+    // The window looks at the path only after join.
+    var place: names.Path
     match j.kind {
-        Kind.Open => { j.error = tar.load(&j.fresh,&j.path.text,&j.progress) }
+        Kind.Open => {
+            j.error = cat.real(&j.path.text,&place)
+            if j.error == 0 { j.path = place; j.error = tar.load(&j.fresh,&j.path.text,&j.progress) }
+        }
         Kind.Scan => { j.error = draft.scan(&j.fresh,&j.inputs,&j.progress) }
         Kind.Create,Kind.Extract => {
-            j.error = output.recorded(j.book,&j.path.text,j.kind == Kind.Extract,&j.next,&j.progress,&j.record)
+            j.error = cat.real_above(&j.path.text,&place)
+            if j.error == 0 { j.path = place; j.error = output.recorded(j.book,&j.path.text,j.kind == Kind.Extract,&j.next,&j.progress,&j.record) }
         }
         Kind.Undo => {
             j.error = undo.perform(j.previous,&j.progress)
