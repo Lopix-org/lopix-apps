@@ -31,7 +31,7 @@ struct Seen {
 // What was done, newest first. From is the old place, to the new one or the note
 // of the trash.
 enum Did { Made, Moved, Trashed, Removed }
-struct Step { next: *Step, did: Did, from: *const u8, to: *const u8, dev: u64, ino: u64, mode: u32, back: bool }
+struct Step { next: *Step, did: Did, from: *const u8, to: *const u8, dev: u64, ino: u64, mode: u32, uid: u32, gid: u32, back: bool }
 struct Problem { next: *Problem, path: *const u8, error: i64 }
 
 type Tell = fn(*void)
@@ -258,7 +258,7 @@ fn note_step(w: *Worker, did: Did, from: *const names.Path, to: *const names.Pat
     let j = w.j
     let s = bag_room(&j.keep,sizeof(Step)) as *Step
     if s == null { return null }
-    *s = Step { next:j.steps,did:did,from:text(j,from),dev:i.dev,ino:i.ino,mode:i.mode }
+    *s = Step { next:j.steps,did:did,from:text(j,from),dev:i.dev,ino:i.ino,mode:i.mode,uid:i.uid,gid:i.gid }
     if to != null { s.to = text(j,to) }
     if s.from == null || (to != null && s.to == null) { return null }
     j.steps = s
@@ -1182,15 +1182,31 @@ fn in_the_way(w: *Worker, path: *const u8) -> bool {
     }
     return false
 }
+// Whether it is the folder that was made a moment ago. Who owns the one above could put
+// another one there, and that may not be given away.
+fn is_new(fd: i64) -> bool {
+    var i: disk.Info
+    var all: Bag
+    if disk.look(fd,"",true,&i) < 0 || i.uid as i64 != @syscall(107) || (i.mode & 0x1ff) != 0x1c0 { return false }
+    let empty = read_names(fd,&all) == 0 && all.count == 0
+    bag_close(&all)
+    return empty
+}
 fn undo_step(w: *Worker, s: *const Step) -> bool {
     let j = w.j
     var name: [256]u8
     match s.did {
         Did.Removed => {
-            let e = disk.new_folder(disk.HERE,s.from,0x1c0)
+            let dir = item_folder(w,s.from,&name)
+            if dir < 0 { problem(j,s.from,dir); return false }
+            defer disk.shut(dir)
+            let e = disk.new_folder(dir,&name,0x1c0)
             if e < 0 { problem(j,s.from,e); return e == -disk.THERE }
-            let fd = disk.open_folder(disk.HERE,s.from,false)
-            if fd >= 0 { disk.set_mode(fd,s.mode); disk.shut(fd) }
+            let fd = disk.open_folder(dir,&name,false)
+            if fd >= 0 {
+                if is_new(fd) { disk.set_owner(fd,s.uid,s.gid); disk.set_mode(fd,s.mode) }
+                disk.shut(fd)
+            }
             return true
         }
         Did.Trashed => {

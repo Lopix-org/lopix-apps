@@ -564,7 +564,30 @@ fn strictly() {
     disk.shut(top)
     disk.strict = false
 }
+// A folder that went because it was empty comes back to its owner, and only that one.
+fn owners() {
+    w.fresh()
+    w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/x","x"); w.chmod("/tmp/w/a/d",0x1e8); w.folder("/tmp/w/b/d")
+    w.reply(work.Answer.Merge)
+    let j = w.go(work.Work.Move,"/tmp/w/a/d","/tmp/w/b")
+    let s = j.steps
+    t.check(s.did == work.Did.Removed && s.uid as i64 == @syscall(102) && s.gid as i64 == @syscall(104),"whose it was")
+    s.uid = 4321; s.gid = 1234
+    disk.given_to = 0
+    t.check(w.undone(j) == 0 && disk.given_to == ((4321 << 32) | 1234),"goes back to them")
+    var i: disk.Info
+    disk.look(disk.HERE,"/tmp/w/a/d",false,&i)
+    t.check((i.mode & 0x1ff) == 0x1e8 && w.has("/tmp/w/a/d/x","x"),"with its rights")
+    work.end_job(j)
+    let fd = disk.open_folder(disk.HERE,"/tmp/w/a/d",false)
+    w.chmod("/tmp/w/a/d",0x1c0)
+    t.check(!work.is_new(fd),"one with something in it is another one")
+    let _ = fs_unlink("/tmp/w/a/d/x")
+    t.check(work.is_new(fd),"an empty one is ours")
+    disk.shut(fd)
+}
 fn main() -> i64 {
+    owners()
     strictly()
     itself()
     turns()

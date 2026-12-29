@@ -162,7 +162,12 @@ fn rename_new(from: i64, name: *const u8, to: i64, new: *const u8, folder: bool)
     return r
 }
 fn set_mode(fd: i64, mode: u32) -> i64 { return @syscall(91,fd,mode as i64) }
-fn set_owner(fd: i64, uid: u32, gid: u32) -> i64 { return @syscall(93,fd,uid as i64,gid as i64) }
+// Who got something last, also when it was not allowed. For the tests, which are not root.
+var given_to: i64
+fn set_owner(fd: i64, uid: u32, gid: u32) -> i64 {
+    @atomic_store(&given_to,uid as i64 << 32 | gid as i64,relaxed)
+    return @syscall(93,fd,uid as i64,gid as i64)
+}
 fn set_times(dir: i64, name: *const u8, read: i64, changed: i64) -> i64 {
     let t = [pair(read),pair(changed)]
     if name == null { return @syscall(280,dir,0,&t,0) }
