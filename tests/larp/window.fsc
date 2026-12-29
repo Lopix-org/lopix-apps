@@ -128,6 +128,39 @@ fn words() {
     t.check(names.count_lines("a\r\nb\nc"[..]) == 3 && names.count_lines("a\n"[..]) == 1,"lines")
 }
 
+fn long_command() {
+    var argv: [40]*const u8
+    for &a in argv { *a = "x" }
+    argv[39] = "last"
+    let n = window.new_model(PLACE,argv[..])
+    if n == null { t.check(false,"memory"); return }
+    let g = tb.new_tab(PLACE,n.argv[..n.argc])
+    t.check(g != null && g.argc == 40 && str_equal(g.argv[..g.argc][g.argc-1],"last"),"every word of a long command")
+    if g != null { tb.free_tab(g) }
+    heap_free(n as *u8)
+}
+// A window that took a tab and then fails gives it back.
+fn guest() {
+    let g = window.current(m)
+    let n = window.new_model(PLACE,(null as **const u8)[..0])
+    if n == null { t.check(false,"memory"); return }
+    let taken = window.take_out(m,w,g.row)
+    tb.unwatch(taken,m.poll)
+    n.guest = taken
+    let p = window.program()
+    let other = trial.open(&app,&p,n,600,400)
+    t.check(other != null && n.count == 1,"the new window has it")
+    if other != null { trial.close(other) }
+    let back = n.guest == taken
+    t.check(back,"it is still there")
+    if !back { give_up() }
+    n.guest = null
+    tb.watch(taken,m.poll)
+    window.put_tab(m,w,taken,m.count)
+    trial.settle(w)
+    typed("echo still''here"); wait("stillhere")
+}
+
 fn scenes() {
     wait("trail-map")
     named("trail-map")
@@ -238,6 +271,7 @@ fn closing() {
     trial.click(w,window.Id.Tabs,m.tabs[1].row)
     trial.key(w,'w',BOTH)
     t.check(!question() && m.count == 1,"a shell that waits closes at once")
+    t.check(window.current(m).focused,"the next one hears that it has the keyboard")
     interrupt()
 }
 fn ends() {
@@ -345,6 +379,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if w == null || m == null { t.check(false,"window"); return 1 }
     scenes()
     pasting()
+    long_command()
+    guest()
     closing()
     ends()
     if out == null { full_screen(); busy() }
