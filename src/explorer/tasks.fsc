@@ -53,16 +53,24 @@ fn put(s: *Tasks, t: *Task) -> bool {
     return true
 }
 fn start(t: *Task) -> bool {
-    t.waits = false
     t.started = kit.now()
-    return work.start_job(t.job)
+    if !work.start_job(t.job) { return false }
+    t.waits = false
+    return true
+}
+// Its turn came, and it cannot begin: it still waits, but only for its end, and says why.
+fn give_up(t: *Task) {
+    var why = -disk.NO_MEMORY
+    if t.job.office != null { why = -disk.ENDED }
+    for path in t.job.items.at[..t.job.items.count] { work.problem(t.job,path,why) }
+    t.stopping = true
 }
 fn take_out(s: *Tasks, i: i64) -> *Task {
     let t = s.list[i]
     for k in i..s.count-1 { s.list[k] = s.list[k+1] }
     s.count -= 1
     if is_long(t.kind) {
-        for q in s.list[..s.count] { if q.waits { if !start(q) { q.stopping = true }; break } }
+        for q in s.list[..s.count] { if q.waits { if !start(q) { give_up(q) }; break } }
     }
     return t
 }

@@ -504,7 +504,37 @@ fn left_out() {
     t.check(w.undone(j) == 0 && w.has("/tmp/w/a/d/x","x") && !w.there("/tmp/w/b/d"),"and goes on")
     work.end_job(j)
 }
+// The second of three copies cannot begin. The third has its turn all the same.
+fn no_start(j: *work.Job, order: work.Order) -> bool { return order != work.Order.Start }
+fn turns() {
+    w.fresh()
+    w.file("/tmp/w/a/x0","0"); w.file("/tmp/w/a/x1","1"); w.file("/tmp/w/a/x2","2")
+    var all: tasks.Tasks
+    var office: i64
+    for i, path in ["/tmp/w/a/x0","/tmp/w/a/x1","/tmp/w/a/x2"] {
+        let one = tasks.new_task(work.Work.Copy)
+        if one == null { t.check(false,"a task"); return }
+        t.check(tasks.add(one,path) && work.set_target(one.job,"/tmp/w/b"),"a copy")
+        if i == 1 { one.job.far = no_start; one.job.office = &office as *void }
+        t.check(tasks.put(&all,one) && one.waits == (i > 0),"they wait for the first")
+    }
+    // As commands.look does it.
+    let end = os_clock_ns()+5000000000
+    var i = 0
+    while all.count > 0 && os_clock_ns() < end {
+        if i >= all.count { i = 0; os_sleep_ms(1) }
+        let q = all.list[i]
+        let over = (q.waits && q.stopping) || (!q.waits && work.phase_of(q.job) == work.Phase.Done)
+        if !over { i += 1; continue }
+        let gone = tasks.take_out(&all,i)
+        if gone.job.office != null { t.check(gone.job.seen.problems == 1 && gone.job.problems.error == disk.ENDED,"it says that it did not begin") }
+        tasks.drop_task(gone)
+    }
+    t.check(all.count == 0,"no copy is stuck")
+    t.check(w.has("/tmp/w/b/x0","0") && !w.there("/tmp/w/b/x1") && w.has("/tmp/w/b/x2","2"),"the others are done")
+}
 fn main() -> i64 {
+    turns()
     left_out()
     same_names()
     failing_drives()
