@@ -313,6 +313,28 @@ fn meanwhile() {
     let i = window.at(m,row)
     t.check(i >= 0 && window.changed(m.tabs[i]),"the new changes are there")
 }
+// Escape in the panel for a path ends the closing, too.
+fn escaped() {
+    show("/tmp/home/Documents/a.txt")
+    let row = tab().row
+    trial.type_text(w,"3"[..])
+    trial.key(w,'n',CTRL); trial.type_text(w,"text C"[..])
+    t.check(!window.closing(m as *void,w),"asks first"); again()
+    asks("Save your changes to “a.txt”?"); trial.answer(w,1)
+    asks("Save this new text?"); trial.answer(w,2)
+    let one = ["/tmp/home/Documents/c.txt" as *const u8]
+    trial.answer_file(w,kit.FileEnd.Missing,one[..0])
+    t.check(kit.panel_open(w,window.Id.Panel),"a panel for the path")
+    trial.key(w,ESCAPE,0)
+    t.check(!kit.panel_open(w,window.Id.Panel),"closed")
+    t.check(window.must_ask(m.tabs[window.at(m,row)]),"nothing is given up any more")
+    trial.key(w,'s',CTRL)
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    t.check(world.has("/tmp/home/Documents/c.txt","text C") && !m.over && trial.question(w) == null,"saving does not close")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+    window.leave(m,w,window.Leave.Tab,row); again(); trial.answer(w,1)
+    for i in 0..m.count { if str_equal(&m.tabs[i].name,"b.txt") { window.leave(m,w,window.Leave.Tab,m.tabs[i].row); again(); break } }
+}
 // The window goes away without a question, then Lopad starts again.
 fn crash() {
     show(TRAIL)
@@ -458,6 +480,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     failed_as()
     saving_as()
     meanwhile()
+    escaped()
     crash()
     slow_drive()
     close()

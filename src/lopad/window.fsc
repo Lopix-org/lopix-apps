@@ -73,6 +73,8 @@ struct Model {
     // Which tabs are about to close. The tabs that the question about closing, the window or
     // the panel for a name, and the question about replacing are about: they can wait at the same time.
     leaving: Leave, leave_row: i64, about: i64, naming: i64, target: Goal, target_row: i64,
+    // The panel for a name is open.
+    asking: bool,
     // Everything was saved or given up, so no copy is needed any more.
     over: bool, told: bool, keep: keeper.Keeper,
     watch: watch.Watch, watched: [doc.PATH]u8,
@@ -107,6 +109,10 @@ fn view(data: *void, w: *kit.Window) {
     tab_row(m,w,&room)
     keys(w)
     panel(m,w)
+    // Escape and a press beside it close the panel without a word: that is Cancel.
+    let was = m.asking
+    m.asking = m.panel == Panel.Save && kit.panel_open(w,Id.Panel)
+    if was && !m.asking { stop_leaving(m) }
     let t = current(m)
     if t == null { return }
     let drops = kit.Drops { files:true }
@@ -510,6 +516,7 @@ fn panel_done(m: *Model, w: *kit.Window) {
         if m.panel == Panel.Open { open_path(m,w,&path) } else { save_to(m,w,&path) }
     }
     m.wrong = null
+    m.asking = false
     kit.close_panel(w)
     kit.focus(w,Id.Text)
 }
