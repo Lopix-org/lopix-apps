@@ -44,7 +44,9 @@ struct Model {
     // The row of the tab that reads first, see read_ready.
     turn: i64,
     // For the first tab.
-    folder: [4096]u8, argv: [tb.WORDS]*const u8, argc: i64, guest: *tb.Tab,
+    folder: [4096]u8, argv: [tb.WORDS]*const u8, argc: i64,
+    // A tab from another window, which keeps it until this one is really there.
+    guest: *tb.Tab,
     finding: bool, find: fields.FieldState, exact: bool,
     name: fields.FieldState, naming: i64,
     closing: What, row: i64, paste: *u8, paste_len: i64,
@@ -288,12 +290,14 @@ fn take_out(m: *Model, w: *kit.Window, row: i64) -> *tb.Tab {
     let i = at(m,row)
     if i < 0 { return null }
     let t = m.tabs[i]
+    let on = i == m.now && t.focused
     attend(m,t,false)
     for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
     m.count -= 1
     let was = m.now
     if was > i || was == m.count { m.now -= 1 }
-    if was == i && m.count > 0 { select(m,w,m.now) }
+    // The keyboard stays with the terminal, so the kit says nothing to the next one.
+    if was == i && m.count > 0 { select(m,w,m.now); if on { attend(m,current(m),true) } }
     return t
 }
 fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
@@ -372,10 +376,13 @@ fn open_window(m: *Model, w: *kit.Window, guest: *tb.Tab) -> bool {
     n.guest = guest
     var p = program()
     p.style = w.program.style
-    if kit.open_window(w.app,&p,n) != null { return true }
+    let there = kit.open_window(w.app,&p,n) != null
+    // One that could not begin closes by itself, and without the guest.
+    let good = there && (guest == null || n.count > 0)
+    n.guest = null
     // Stop already looked after what was in it when the window had begun.
-    if left != n { heap_free(n as *u8) }
-    return false
+    if !there && left != n { heap_free(n as *u8) }
+    return good
 }
 fn detach(m: *Model, w: *kit.Window, row: i64) {
     if m.count < 2 { return }
@@ -385,6 +392,7 @@ fn detach(m: *Model, w: *kit.Window, row: i64) {
     // Its timers belonged to this window.
     t.grid.due = 0
     if open_window(m,w,t) { return }
+    t.grid.due = 0
     tb.watch(t,m.poll)
     put_tab(m,w,t,m.count)
     kit.notice(w,Id.Tabs,"The new window could not open",null)
@@ -643,7 +651,6 @@ fn start(m: *Model, w: *kit.Window) {
     if m.poll < 0 || !kit.watch(w,Id.Poll,m.poll) { kit.close_now(w); return }
     if m.guest != null {
         let t = m.guest
-        m.guest = null
         tb.watch(t,m.poll)
         put_tab(m,w,t,0)
         return
@@ -654,7 +661,8 @@ fn start(m: *Model, w: *kit.Window) {
     if m.count == 0 { kit.close_now(w) }
 }
 fn stop(m: *Model) {
-    for t in m.tabs[..m.count] { tb.free_tab(t) }
+    // The guest goes back to the window it came from, see detach.
+    for t in m.tabs[..m.count] { if t != m.guest { tb.free_tab(t) } }
     m.count = 0
     forget_paste(m)
     if m.poll >= 0 { @syscall(3,m.poll) }

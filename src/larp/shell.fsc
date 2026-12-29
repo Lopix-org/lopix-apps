@@ -6,6 +6,7 @@ import std.fs
 import std.math
 import std.mem
 import std.os
+import lopix.app.rules as rules
 import shared.text as txt
 
 extern "libc.so.6" fn posix_openpt(flags: i32) -> i32
@@ -229,6 +230,14 @@ fn start_shell(s: *Shell, argv: []const *const u8, folder: *const u8, cols: i64,
     s.fd = fd as i64
     s.open = true
     return 0
+}
+// A program with a slash that is not at the start, such as ./script, begins in this
+// folder. False for all others, which stay as they are.
+fn from_here(here: *const u8, name: *const u8, out: *u8) -> bool {
+    let n = str_len(name)
+    var slash = false
+    for b in name[..n] { if b == '/' { slash = true } }
+    return slash && name[0] != '/' && rules.whole_path(here,name,out[..PATH_ROOM])
 }
 fn find_program(name: *const u8, out: *u8) -> bool {
     let n = str_len(name)

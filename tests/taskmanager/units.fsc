@@ -117,6 +117,40 @@ fn use_it(u: *units.Units) {
     check(number(u) == n,"nothing while nobody looks")
     units.close(u)
 }
+// More than there is room for: the newest lines stay.
+fn long_log() {
+    let path = "/tmp/home/log"
+    let line = "0123456789012345678901234567890123456789012345678901234567890123456789 "
+    let fd = os_open(path,OS_O_WRONLY_CREAT_TRUNC,0x180)
+    if fd < 0 { check(false,"a file"); return }
+    for i in 0..9000 { let _ = os_write(fd,line,str_len(line)); let _ = os_write(fd,"\n",1) }
+    let _ = os_write(fd,"the failure\n",12)
+    let _ = os_close(fd)
+    let more = heap_alloc(2*units.LOG)
+    if more == null { check(false,"memory"); return }
+    defer heap_free(more)
+    let from = os_open(path,OS_O_RDONLY,0)
+    let s = units.last_of(from,more)
+    let _ = os_close(from)
+    check(s.len > units.LOG-100 && s.len < units.LOG && s[0] == '0' && mem_cmp_bytes(s.ptr+s.len-12,"the failure\n",12) == 0,"the end of a long log")
+}
+// The page turns to the other systemd, which is not there, before this one was asked.
+fn turned(u: *units.Units) {
+    check(units.open(u,heard,null),"open")
+    units.watch(u,false,false,1000)
+    check(units.change(u,systemd.Do.Stop,"one.service"),"asked")
+    units.watch(u,true,true,1000)
+    var taken = false
+    for _ in 0..300 {
+        mutex_lock(&u.lock)
+        taken = !u.asked && !u.busy && !u.has_refused
+        mutex_unlock(&u.lock)
+        if taken { break }
+        os_sleep_ms(10)
+    }
+    check(taken,"it went to the one it was meant for")
+    units.close(u)
+}
 fn main() -> i64 {
     if !env_has("LOPIX_ISOLATED") { return 1 }
     if env_has("SYSTEMD_PEER") { return peer() }
@@ -137,6 +171,8 @@ fn main() -> i64 {
     // Until its name is there.
     os_sleep_ms(300)
     use_it(&g_u)
+    turned(&g_u)
+    long_log()
     let _ = proc_kill(p)
     let _ = proc_wait(p,null)
     if failed { return 1 }

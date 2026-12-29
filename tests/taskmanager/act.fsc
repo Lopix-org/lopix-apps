@@ -30,6 +30,10 @@ fn main() -> i64 {
     check(act.priority("/proc",t,act.Level.Low) == 0 && state(pid).nice == 10,"low priority")
     check(act.level_of(10) == act.Level.Low && act.level_of(0) == act.Level.Normal && act.level_of(-5) == act.Level.High && act.level_of(19) == act.Level.Idle,"levels")
     check(act.may_be(0,act.Level.Low) && (act.may_be(10,act.Level.Normal) == (act.least_nice() <= 0)),"what may be chosen")
+    // Its scheduler is not touched. This one, for long work, stands for real time, which few may ask for.
+    var zero: i32
+    check(@syscall(144,pid,3,&zero) == 0 && act.priority("/proc",t,act.Level.Low) == 0 && @syscall(145,pid) == 3,"its scheduler stays")
+    check(act.priority("/proc",t,act.Level.Idle) == 0 && act.level_of(state(pid).nice) == act.Level.Idle && @syscall(145,pid) == 3,"only when idle, and it shows")
     var c: act.Cores
     check(act.cores_of(t,&c) && act.core_on(&c,0) != act.core_on(&c,1000),"cores")
     var one: act.Cores

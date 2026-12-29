@@ -7,6 +7,7 @@ import std.os
 import std.sync
 import explorer.world as world
 import help.check as t
+import lopad.codec as codec
 import lopad.document as doc
 import lopad.keeper as keeper
 import lopad.rescue as rescue
@@ -220,6 +221,42 @@ fn trouble() {
     t.check(world.has("/tmp/home/Documents/New one.txt","x"),"made when it is saved")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
 }
+// A try under another name that failed goes there again, never into the old file.
+fn failed_as() {
+    let old = "/tmp/home/Documents/first.txt"
+    let shut_ = "/tmp/home/Shut"
+    let other = "/tmp/home/Shut/other.txt"
+    world.file(old,"caf\xe9")
+    world.folder(shut_)
+    world.chmod(shut_,0x16d)
+    show(old)
+    text_go_to(&tab().text,1,9)
+    trial.type_text(w,"!"[..])
+    trial.key(w,'s',CTRL | SHIFT)
+    let one = [other as *const u8]
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    ban(window.Ban.Failed,"a folder that takes no files")
+    trial.click(w,window.Id.Again,1)
+    ban(window.Ban.Failed,"still not")
+    t.check(world.has(old,"caf\xe9"),"Try again leaves the old file alone")
+    // Now a letter that does not fit, and a folder that is still shut.
+    trial.type_text(w,"→"[..])
+    trial.click(w,window.Id.Again,1)
+    t.check(tab().error == disk.UNFIT,"no arrow in Windows-1252")
+    trial.click(w,window.Id.AsUtf8,1)
+    t.check(tab().error == disk.DENIED && tab().d.form.encoding == codec.Encoding.Windows,"the encoding stays after an error")
+    t.check(world.has(old,"caf\xe9"),"Save as UTF-8 leaves the old file alone")
+    world.chmod(shut_,0x1ed)
+    trial.click(w,window.Id.Again,1)
+    ban(window.Ban.None,"saved")
+    t.check(world.has(other,"café!→") && world.has(old,"caf\xe9"),"where it was meant to go")
+    name("other.txt")
+    // Its own file again: the banner of that is about itself.
+    trial.type_text(w,"?"[..])
+    trial.key(w,'s',CTRL)
+    t.check(world.has(other,"café!→?"),"its own file from then on")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+}
 fn saving_as() {
     trial.key(w,'n',CTRL)
     trial.type_text(w,"new"[..])
@@ -248,6 +285,55 @@ fn saving_as() {
     trial.key(w,'w',CTRL); trial.answer(w,2)
     t.check(world.has("/tmp/home/Documents/second.txt","newer") && window.at(m,m.last_row) < 0,"saved and closed")
     t.check(settings.now.count > 2 && str_equal(&settings.now.files[0],"/tmp/home/Documents/second.txt"),"remembered")
+}
+// Working on while the window for a name opens.
+fn meanwhile() {
+    let a = "/tmp/home/Documents/a.txt"
+    let one = [a as *const u8]
+    trial.key(w,'n',CTRL); trial.type_text(w,"text A"[..])
+    let row = tab().row
+    trial.key(w,'s',CTRL)
+    trial.key(w,'n',CTRL); trial.type_text(w,"text B"[..])
+    trial.key(w,'s',CTRL)
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    t.check(world.has(a,"text A"),"the name goes to the text it was asked for")
+    t.check(window.changed(tab()) && !doc.has_file(&tab().d),"the other one has no name yet")
+    // Given up, then written on: that is asked about again.
+    window.select(m,w,window.at(m,row)); again()
+    trial.type_text(w,"1"[..])
+    t.check(!window.closing(m as *void,w),"asks first"); again()
+    asks("Save your changes to “a.txt”?"); trial.answer(w,1)
+    asks("Save this new text?"); trial.answer(w,2)
+    window.select(m,w,window.at(m,row)); again()
+    trial.type_text(w,"2"[..])
+    let two = ["/tmp/home/Documents/b.txt" as *const u8]
+    trial.answer_file(w,kit.FileEnd.Picked,two[..])
+    t.check(world.has("/tmp/home/Documents/b.txt","text B") && !m.over,"saved, and the window stays")
+    asks("Save your changes to “a.txt”?"); trial.answer(w,0)
+    let i = window.at(m,row)
+    t.check(i >= 0 && window.changed(m.tabs[i]),"the new changes are there")
+}
+// Escape in the panel for a path ends the closing, too.
+fn escaped() {
+    show("/tmp/home/Documents/a.txt")
+    let row = tab().row
+    trial.type_text(w,"3"[..])
+    trial.key(w,'n',CTRL); trial.type_text(w,"text C"[..])
+    t.check(!window.closing(m as *void,w),"asks first"); again()
+    asks("Save your changes to “a.txt”?"); trial.answer(w,1)
+    asks("Save this new text?"); trial.answer(w,2)
+    let one = ["/tmp/home/Documents/c.txt" as *const u8]
+    trial.answer_file(w,kit.FileEnd.Missing,one[..0])
+    t.check(kit.panel_open(w,window.Id.Panel),"a panel for the path")
+    trial.key(w,ESCAPE,0)
+    t.check(!kit.panel_open(w,window.Id.Panel),"closed")
+    t.check(window.must_ask(m.tabs[window.at(m,row)]),"nothing is given up any more")
+    trial.key(w,'s',CTRL)
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    t.check(world.has("/tmp/home/Documents/c.txt","text C") && !m.over && trial.question(w) == null,"saving does not close")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+    window.leave(m,w,window.Leave.Tab,row); again(); trial.answer(w,1)
+    for i in 0..m.count { if str_equal(&m.tabs[i].name,"b.txt") { window.leave(m,w,window.Leave.Tab,m.tabs[i].row); again(); break } }
 }
 // The window goes away without a question, then Lopad starts again.
 fn crash() {
@@ -391,7 +477,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
     finding()
     others()
     trouble()
+    failed_as()
     saving_as()
+    meanwhile()
+    escaped()
     crash()
     slow_drive()
     close()

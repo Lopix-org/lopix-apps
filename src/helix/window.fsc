@@ -16,6 +16,7 @@ import helix.undo as undo
 import helix.screen as screen
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
+import lopix.app.leaving as leaving
 import lopix.app.rules as rules
 import lopix.icons.decode as idec
 import lopix.icons.naming as inaming
@@ -381,6 +382,7 @@ fn review(m: *Model, w: *kit.Window) {
     kit.open_panel(w,Id.Panel,Id.Files,focus)
 }
 fn save(m: *Model, w: *kit.Window, path: *const names.Path) {
+    if m.task.kind != job.Kind.Idle { return }
     m.task.path = *path
     m.done = null
     if m.mode == Mode.Archive { remember(m); launch(m,w,job.Kind.Extract) }
@@ -445,6 +447,11 @@ fn picked(m: *Model, w: *kit.Window, a: *const kit.Action) {
     if m.task.kind != job.Kind.Idle { return }
     if a.id == Id.Show {
         kit.notice(w,Id.Show,"Couldn’t show the saved item in Explorer",null)
+        return
+    }
+    // The question is about the archive that is open now.
+    if leaving.asks(w) {
+        if a.value == kit.FileEnd.Picked { kit.notice(w,Id.Open,"Answer the question first",null) }
         return
     }
     if a.id == Id.Choosing {
