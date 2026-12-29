@@ -69,13 +69,12 @@ fn priority(proc: *const u8, t: Target, l: Level) -> i64 {
     var all: [4096]i64
     var worst = 0
     for tid in threads_of(proc,t,all[..]) {
-        // setpriority of one thread. The usual scheduler again, or the one that only runs when nobody else does.
+        // setpriority of one thread. Its scheduler stays, so that sound keeps its real time. Only one that put
+        // itself below everybody comes back from there: Linux lets few do that, so we send nobody there.
+        let b = @syscall(141,0,tid,nice_of(l))
+        var a = 0
         var zero: i32
-        var kind = 0
-        if l == Level.Idle { kind = 5 }
-        let a = @syscall(144,tid,kind,&zero)
-        var b = 0
-        if l != Level.Idle { b = @syscall(141,0,tid,nice_of(l)) }
+        if l != Level.Idle && @syscall(145,tid) == 5 { a = @syscall(144,tid,0,&zero) }
         // A thread may have ended meanwhile.
         if a < 0 && a != -GONE { worst = -a }
         if b < 0 && b != -GONE { worst = -b }
