@@ -25,7 +25,7 @@ enum Health { Reading, Fine, Off }
 struct Units {
     lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64, tell: fn(*void), receiver: *void,
     // What the window wants.
-    seen: bool, system: bool, every_ms: i64, ask: systemd.Do, name: [systemd.NAME]u8, asked: bool, log_name: [systemd.NAME]u8, log_asked: bool,
+    seen: bool, system: bool, every_ms: i64, ask: systemd.Do, name: [systemd.NAME]u8, asked: bool, ask_system: bool, log_name: [systemd.NAME]u8, log_asked: bool,
     // What the thread says. The window copies it.
     shown: *Service, shown_count: i64, shown_system: bool, health: Health, number: i64,
     busy: bool, refused: [200]u8, has_refused: bool,
@@ -98,7 +98,8 @@ fn change(u: *Units, what: systemd.Do, name: *const u8) -> bool {
     if !u.started || str_len(name) >= systemd.NAME { return false }
     mutex_lock(&u.lock)
     let free = !u.busy && !u.asked
-    if free { u.ask = what; mem_copy_bytes(&u.name,name,str_len(name)+1); u.asked = true }
+    // Whose service it is stays with it, also when the page shows the others meanwhile.
+    if free { u.ask = what; u.ask_system = u.system; mem_copy_bytes(&u.name,name,str_len(name)+1); u.asked = true }
     mutex_unlock(&u.lock)
     if free { ring(u) }
     return free
@@ -126,7 +127,9 @@ fn work(u: *Units) {
         mutex_lock(&u.lock)
         let seen = u.seen
         let stop = u.stop
-        let system = u.system
+        var system = u.system
+        let turned = u.asked && u.ask_system != u.system
+        if turned { system = u.ask_system }
         let every = max_i64(1000,u.every_ms)*MS
         let log = u.log_asked
         u.log_asked = false
@@ -134,7 +137,11 @@ fn work(u: *Units) {
         if stop { break }
         if u.bus != null && system != u.of_system && u.slot == null { let_go(u) }
         let now = os_clock_ns()
-        if seen && u.bus == null && (u.tried == 0 || now-u.tried >= AGAIN_NS) { connect(u,system) }
+        if seen && u.bus == null && (u.tried == 0 || now-u.tried >= AGAIN_NS) {
+            connect(u,system)
+            // Else the page would wait for the wrong ones for good.
+            if u.bus == null && turned { mutex_lock(&u.lock); u.asked = false; mutex_unlock(&u.lock); free_again(u,"systemd did not take it"); u.tried = 0; continue }
+        }
         if u.bus != null {
             if log { read_log(u) }
             ask_it(u)

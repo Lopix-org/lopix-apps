@@ -134,6 +134,23 @@ fn long_log() {
     let _ = os_close(from)
     check(s.len > units.LOG-100 && s.len < units.LOG && s[0] == '0' && mem_cmp_bytes(s.ptr+s.len-12,"the failure\n",12) == 0,"the end of a long log")
 }
+// The page turns to the other systemd, which is not there, before this one was asked.
+fn turned(u: *units.Units) {
+    check(units.open(u,heard,null),"open")
+    units.watch(u,false,false,1000)
+    check(units.change(u,systemd.Do.Stop,"one.service"),"asked")
+    units.watch(u,true,true,1000)
+    var taken = false
+    for _ in 0..300 {
+        mutex_lock(&u.lock)
+        taken = !u.asked && !u.busy && !u.has_refused
+        mutex_unlock(&u.lock)
+        if taken { break }
+        os_sleep_ms(10)
+    }
+    check(taken,"it went to the one it was meant for")
+    units.close(u)
+}
 fn main() -> i64 {
     if !env_has("LOPIX_ISOLATED") { return 1 }
     if env_has("SYSTEMD_PEER") { return peer() }
@@ -154,6 +171,7 @@ fn main() -> i64 {
     // Until its name is there.
     os_sleep_ms(300)
     use_it(&g_u)
+    turned(&g_u)
     long_log()
     let _ = proc_kill(p)
     let _ = proc_wait(p,null)
