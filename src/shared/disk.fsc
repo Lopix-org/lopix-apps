@@ -215,23 +215,38 @@ fn chance() -> u64 {
 
 // ---- Rights ----
 
-// Rights, access lists and notes of the user from file a to file b. With owner
-// also whose it is, where that is allowed.
-fn copy_rights(a: i64, b: i64, s: *const Info, owner: bool) {
-    var list: [4096]u8
-    let n = @syscall(196,a,&list,4096)
+// What the kernel allows for all names, and for one value.
+const NOTES_ROOM = 65536
+// Lists: also who else may use it.
+fn copy_notes(a: i64, b: i64, lists: bool) {
+    // Most files have none.
+    if @syscall(196,a,null,0) <= 0 { return }
+    let list = heap_alloc(2*NOTES_ROOM)
+    if list == null { return }
+    let value = list+NOTES_ROOM
+    let n = @syscall(196,a,list,NOTES_ROOM)
     var i = 0
     while i < n {
-        let key = (&list) as *u8+i
+        let key = list+i
         let k = str_len(key)
         i += k+1
-        let ours = k > 5 && mem_cmp_bytes(key,"user.",5) == 0
-        if !ours && !str_equal(key,"system.posix_acl_access") && !str_equal(key,"system.posix_acl_default") { continue }
-        var value: [4096]u8
-        let size = @syscall(193,a,key,&value,4096)
-        if size >= 0 { @syscall(190,b,key,&value,size,0) }
+        let user = k > 5 && mem_cmp_bytes(key,"user.",5) == 0
+        let access = str_equal(key,"system.posix_acl_access") || str_equal(key,"system.posix_acl_default")
+        if !user && !(lists && access) { continue }
+        let size = @syscall(193,a,key,value,NOTES_ROOM)
+        if size >= 0 { @syscall(190,b,key,value,size,0) }
     }
+    heap_free(list)
+}
+
+// Rights, access lists and notes of the user from file a to file b. With owner
+// also whose it is, where that is allowed. A copy that belongs to the administrator
+// nobody else may change, as with cp: some drives say that everybody may.
+fn copy_rights(a: i64, b: i64, s: *const Info, owner: bool) {
+    let closed = strict && !owner
+    copy_notes(a,b,!closed)
     var mode = s.mode & 0x1ff
+    if closed { mode = mode & 0x1ed }
     // Programs that run as their owner keep that only when the owner is the same.
     if owner && set_owner(b,s.uid,s.gid) == 0 { mode = s.mode }
     set_mode(b,mode)

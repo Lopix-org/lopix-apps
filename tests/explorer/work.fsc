@@ -586,7 +586,47 @@ fn owners() {
     t.check(work.is_new(fd),"an empty one is ours")
     disk.shut(fd)
 }
+// What the administrator copied nobody else may change. And notes of any length come along.
+const ACCESS = "system.posix_acl_access"
+fn note(path: *const u8, key: *const u8, out: []u8) -> i64 { return @syscall(192,path,key,out.ptr,out.len) }
+fn rights() {
+    let big = heap_alloc(20000)
+    if big == null { return }
+    mem_set_bytes(big,'n',20000)
+    for strict in [false,true] { for kind in [work.Work.Copy,work.Work.Move] {
+        w.fresh()
+        w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/x","x")
+        // The owner, one more account, the group, the most for both, others: all may do all.
+        let me = @syscall(102) as u32
+        let list: [11]u32 = [2,0x70001,0xffffffff,0x70002,me,0x70004,0xffffffff,0x70010,0xffffffff,0x70020,0xffffffff]
+        t.check(@syscall(188,"/tmp/w/a/d/x",ACCESS,&list,44,0) == 0,"an access list")
+        w.chmod("/tmp/w/a/d",0x1ff); w.chmod("/tmp/w/a/d/x",0x1ff)
+        for k in 0..10 {
+            var key: [300]u8
+            var p = txt.Text { at:&key,room:300 }
+            txt.add(&p,"user."); for i in 0..200 { txt.add(&p,"k") }; txt.add_number(&p,k)
+            t.check(@syscall(188,"/tmp/w/a/d/x",&key,"v",1,0) == 0,"a small note")
+        }
+        t.check(@syscall(188,"/tmp/w/a/d/x","user.big",big,20000,0) == 0,"a long note")
+        disk.strict = strict
+        let j = w.go(kind,"/tmp/w/a/d","/other")
+        disk.strict = false
+        clean(j,"with rights"); work.end_job(j)
+        t.check(note("/other/d/x","user.big",big[..20000]) == 20000 && big[19999] == 'n',"the long note is there")
+        var f: disk.Info
+        var d: disk.Info
+        disk.look(disk.HERE,"/other/d/x",false,&f); disk.look(disk.HERE,"/other/d",false,&d)
+        let closed = strict && kind == work.Work.Copy
+        var want = 0x1ffu32
+        if closed { want = 0x1edu32 }
+        t.check((f.mode & 0x1ff) == want && (d.mode & 0x1ff) == want,"who may change it")
+        var b: [100]u8
+        t.check((note("/other/d/x",ACCESS,b[..]) > 0) == !closed,"and the access list")
+    } }
+    heap_free(big)
+}
 fn main() -> i64 {
+    rights()
     owners()
     strictly()
     itself()
