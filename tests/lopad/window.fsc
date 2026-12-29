@@ -7,6 +7,7 @@ import std.os
 import std.sync
 import explorer.world as world
 import help.check as t
+import lopad.codec as codec
 import lopad.document as doc
 import lopad.keeper as keeper
 import lopad.rescue as rescue
@@ -220,6 +221,42 @@ fn trouble() {
     t.check(world.has("/tmp/home/Documents/New one.txt","x"),"made when it is saved")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
 }
+// A try under another name that failed goes there again, never into the old file.
+fn failed_as() {
+    let old = "/tmp/home/Documents/first.txt"
+    let shut_ = "/tmp/home/Shut"
+    let other = "/tmp/home/Shut/other.txt"
+    world.file(old,"caf\xe9")
+    world.folder(shut_)
+    world.chmod(shut_,0x16d)
+    show(old)
+    text_go_to(&tab().text,1,9)
+    trial.type_text(w,"!"[..])
+    trial.key(w,'s',CTRL | SHIFT)
+    let one = [other as *const u8]
+    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    ban(window.Ban.Failed,"a folder that takes no files")
+    trial.click(w,window.Id.Again,1)
+    ban(window.Ban.Failed,"still not")
+    t.check(world.has(old,"caf\xe9"),"Try again leaves the old file alone")
+    // Now a letter that does not fit, and a folder that is still shut.
+    trial.type_text(w,"→"[..])
+    trial.click(w,window.Id.Again,1)
+    t.check(tab().error == disk.UNFIT,"no arrow in Windows-1252")
+    trial.click(w,window.Id.AsUtf8,1)
+    t.check(tab().error == disk.DENIED && tab().d.form.encoding == codec.Encoding.Windows,"the encoding stays after an error")
+    t.check(world.has(old,"caf\xe9"),"Save as UTF-8 leaves the old file alone")
+    world.chmod(shut_,0x1ed)
+    trial.click(w,window.Id.Again,1)
+    ban(window.Ban.None,"saved")
+    t.check(world.has(other,"café!→") && world.has(old,"caf\xe9"),"where it was meant to go")
+    name("other.txt")
+    // Its own file again: the banner of that is about itself.
+    trial.type_text(w,"?"[..])
+    trial.key(w,'s',CTRL)
+    t.check(world.has(other,"café!→?"),"its own file from then on")
+    window.leave(m,w,window.Leave.Tab,tab().row); again()
+}
 fn saving_as() {
     trial.key(w,'n',CTRL)
     trial.type_text(w,"new"[..])
@@ -391,6 +428,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     finding()
     others()
     trouble()
+    failed_as()
     saving_as()
     crash()
     slow_drive()

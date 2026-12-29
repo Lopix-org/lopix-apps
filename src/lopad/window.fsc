@@ -48,8 +48,12 @@ enum Id {
 enum State { Text, Failed }
 // What the message above the text says.
 enum Ban { None, Changed, Gone, Failed, Back }
+// Where a text was meant to go under another name, whether over a file, and in which encoding.
+struct Goal { path: [doc.PATH]u8, replace: bool, form: codec.Form }
 struct Tab {
     row: i64, state: State, error: i64, ban: Ban,
+    // The other name that Failed is about. Empty: its own file.
+    goal: Goal,
     d: doc.Document, text: TextState, copy: *keeper.Seat,
     name: [1024]u8,
     // Since when it has changes, in seconds, and whether the copy is older than they are.
@@ -67,7 +71,7 @@ struct Model {
     match_text: i64, match_at: i64, match_no: i64,
     panel: Panel, field: fields.FieldState, wrong: *const u8,
     // Which tabs are about to close, and the tab a file window or a question is about.
-    leaving: Leave, leave_row: i64, about: i64, target: [doc.PATH]u8,
+    leaving: Leave, leave_row: i64, about: i64, target: Goal,
     // Everything was saved or given up, so no copy is needed any more.
     over: bool, told: bool, keep: keeper.Keeper,
     watch: watch.Watch, watched: [doc.PATH]u8,
@@ -191,7 +195,10 @@ fn news_banner(w: *kit.Window, room: *Box, t: *Tab) {
         }
         Ban.Failed => {
             q.bad = true
-            says.not_saved(&title,&t.name,t.error)
+            var other: [1024]u8
+            var name = &t.name as *const u8
+            if t.goal.path[0] != 0 { says.name_of(&t.goal.path,other[..]); name = &other }
+            says.not_saved(&title,name,t.error)
             var letter: [8]u8
             let s = wrong_letter(t,&letter)
             says.after_not_saved(&text,t.error,t.d.known.ino == 0,t.d.form,s)
@@ -397,6 +404,7 @@ fn save(m: *Model, w: *kit.Window, t: *Tab, over: bool) -> bool {
     return saved(m,w,t,doc.save(&t.d,&t.text,over))
 }
 fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {
+    t.goal.path[0] = 0
     if e == disk.CHANGED { t.ban = Ban.Changed; return false }
     if e != 0 { t.ban = Ban.Failed; t.error = e; return false }
     t.ban = Ban.None
@@ -421,17 +429,26 @@ fn last_part(path: *const u8) -> *const u8 {
     while i > 0 && path[i-1] != '/' { i -= 1 }
     return path+i
 }
-fn save_to(m: *Model, w: *kit.Window, path: *const u8, replace: bool) {
+fn save_to(m: *Model, w: *kit.Window, path: *const u8) {
     let i = at(m,m.about)
     if i < 0 { stop_leaving(m); return }
-    let t = m.tabs[i]
+    var goal = Goal { form:m.tabs[i].d.form }
+    doc.set_path(&goal.path,path)
+    save_as(m,w,m.tabs[i],&goal)
+}
+fn save_as(m: *Model, w: *kit.Window, t: *Tab, goal: *const Goal) {
+    let path = &goal.path
     // Its own file is not another one.
     if str_equal(&t.d.path,path) { if save(m,w,t,false) { go_on(m,w) } else { stop_leaving(m) }; return }
     // A copy that waits is on the drive first, as in save.
     if keeper.settle(&m.keep,t.copy) != 0 { warn(m,w) }
-    let e = doc.save_as(&t.d,&t.text,path,replace)
+    let old = t.d.form
+    t.d.form = goal.form
+    let e = doc.save_as(&t.d,&t.text,path,goal.replace)
+    if e != 0 { t.d.form = old }
     if e == disk.THERE {
-        doc.set_path(&m.target,path)
+        m.about = t.row
+        m.target = *goal
         var name: [1024]u8
         var a: [400]u8
         var title = txt.Text { at:&a,room:400 }
@@ -442,7 +459,21 @@ fn save_to(m: *Model, w: *kit.Window, path: *const u8, replace: bool) {
         kit.ask(w,Id.Replacing,&q)
         return
     }
-    if saved(m,w,t,e) { go_on(m,w) } else { stop_leaving(m) }
+    if saved(m,w,t,e) { go_on(m,w); return }
+    t.goal = *goal
+    stop_leaving(m)
+}
+// Once more what Failed is about, never the old file in place of another name.
+fn once_more(m: *Model, w: *kit.Window, t: *Tab, utf8: bool) {
+    if t.ban == Ban.Failed && t.goal.path[0] != 0 {
+        var goal = t.goal
+        if utf8 { goal.form = codec.Form {} }
+        save_as(m,w,t,&goal)
+        return
+    }
+    let old = t.d.form
+    if utf8 { t.d.form = codec.Form {} }
+    if !(may_save(t) && save(m,w,t,false)) { t.d.form = old }
 }
 fn ask_path(m: *Model, w: *kit.Window, what: Panel) {
     var b: [doc.PATH+32]u8
@@ -474,7 +505,7 @@ fn panel_done(m: *Model, w: *kit.Window) {
     } else {
         var path: [doc.PATH]u8
         if !whole(typed,&path) { m.wrong = "Type a whole path, such as ~/Documents/notes.txt"; return }
-        if m.panel == Panel.Open { open_path(m,w,&path) } else { save_to(m,w,&path,false) }
+        if m.panel == Panel.Open { open_path(m,w,&path) } else { save_to(m,w,&path) }
     }
     m.wrong = null
     kit.close_panel(w)
@@ -657,7 +688,7 @@ fn closing(data: *void, w: *kit.Window) -> bool {
 fn answer(m: *Model, w: *kit.Window, a: *const kit.Action) {
     let i = at(m,m.about)
     if a.id == Id.Replacing {
-        if a.value == 1 { var path = m.target; save_to(m,w,&path,true) } else { stop_leaving(m) }
+        if a.value == 1 && i >= 0 { var goal = m.target; goal.replace = true; save_as(m,w,m.tabs[i],&goal) } else { stop_leaving(m) }
         return
     }
     if a.id != Id.Closing { return }
@@ -865,7 +896,7 @@ fn picked(m: *Model, w: *kit.Window, a: *const kit.Action) {
     match a.value {
         kit.FileEnd.Picked => {
             if a.id == Id.Opening { for path in a.files { open_path(m,w,path) } }
-            else if a.files.len > 0 { save_to(m,w,a.files[0],false) }
+            else if a.files.len > 0 { save_to(m,w,a.files[0]) }
         }
         // No desktop service for it. Then a path is typed.
         kit.FileEnd.Missing => { if a.id == Id.Opening { ask_path(m,w,Panel.Open) } else { ask_path(m,w,Panel.Save) } }
@@ -900,7 +931,8 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
 }
 fn for_text(m: *Model, w: *kit.Window, t: *Tab, id: i64) {
     match id {
-        Id.Save,Id.SaveRow,Id.Again => { if may_save(t) { let _ = save(m,w,t,false) }; kit.focus(w,Id.Text) }
+        Id.Again => { once_more(m,w,t,false); kit.focus(w,Id.Text) }
+        Id.Save,Id.SaveRow => { if may_save(t) { let _ = save(m,w,t,false) }; kit.focus(w,Id.Text) }
         Id.SaveAs => { if t.state == State.Text { ask_save_as(m,w,t) } }
         Id.LineRow => { if t.state == State.Text { show_panel(m,w,Panel.Line,"") } }
         Id.CloseKey,Id.CloseTab => { leave(m,w,Leave.Tab,t.row) }
@@ -912,7 +944,7 @@ fn for_text(m: *Model, w: *kit.Window, t: *Tab, id: i64) {
             else { t.ban = Ban.None; t.text.saved = -1 }
             kit.focus(w,Id.Text)
         }
-        Id.AsUtf8 => { t.d.form = codec.Form {}; let _ = save(m,w,t,false); kit.focus(w,Id.Text) }
+        Id.AsUtf8 => { once_more(m,w,t,true); kit.focus(w,Id.Text) }
         Id.GoWrong => { if t.d.wrong >= 0 { text_select(&t.text,t.d.wrong,text_next(&t.text,t.d.wrong)) }; kit.focus(w,Id.Text) }
         Id.Discard => { discard(m,w,t); kit.focus(w,Id.Text) }
         Id.Retry => { var path = t.d.path; load(t,&path); select(m,w,m.now) }
