@@ -668,6 +668,16 @@ fn uses(pid: *const u8, path: *const u8) -> bool {
     disk.shut(dir)
     return yes
 }
+// The kernel's name of a program as people know it. It keeps 15 letters. "sleep" is Sleep.
+fn called(name: []u8, out: []u8) {
+    let ours = ["lopix-larp","Larp","lopix-explorer","Explorer","lopix-lopad","Lopad","lopix-crisp","Crisp","lopix-helix","Helix","lopix-taskmanag","Task Manager"]
+    for i in 0..6 {
+        let one = ours[2*i]
+        if name.len == str_len(one) && mem_cmp_bytes(name.ptr,one,name.len) == 0 { names.shown(ours[2*i+1][..str_len(ours[2*i+1])],out); return }
+    }
+    if name[0] >= 'a' && name[0] <= 'z' { name[0] -= 32 }
+    names.shown(name,out)
+}
 // The terminal, when it is only a shell that stands there.
 fn program_name(pid: *const u8, out: []u8) {
     var id: [32]u8
@@ -697,9 +707,7 @@ fn program_name(pid: *const u8, out: []u8) {
         var shell = false
         for one in ["sh","bash","fish","zsh","dash"] { if str_equal(one,&name) { shell = true } }
         if shell && i < 3 && !str_equal(&id,"0") && !str_equal(&id,"1") { continue }
-        // "larp" is Larp.
-        if name[0] >= 'a' && name[0] <= 'z' { name[0] -= 32 }
-        names.shown(name[..k],out)
+        called(name[..k],out)
         return
     }
 }

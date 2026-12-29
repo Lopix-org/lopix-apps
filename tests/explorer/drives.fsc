@@ -390,8 +390,22 @@ fn drive_kinds() {
     q = drives.Whole {}
     t.check(drives.classify_drive(&q,false) == inaming.DriveKind.Harddisk,"default -> Harddisk")
 }
+// Who holds a drive, by the name that the kernel has.
+fn calls(name: *const u8, shown: *const u8) {
+    var own: [64]u8
+    var out: [64]u8
+    let n = str_len(name)
+    mem_copy_bytes(&own,name,n)
+    drives.called(own[..n],out[..])
+    t.same(out[..str_len(&out)],shown,name)
+}
+fn programs() {
+    calls("lopix-larp","Larp"); calls("lopix-explorer","Explorer"); calls("lopix-taskmanag","Task Manager")
+    calls("sleep","Sleep"); calls("lopix-web","Lopix-web")
+}
 fn main() -> i64 {
     drive_kinds()
+    programs()
     for path in ["/run","/run/media","/run/media/me",HERE] { world.folder(path) }
     world.file("/tmp/bus.conf",CONFIG)
     let args = ["/usr/bin/dbus-daemon","--config-file=/tmp/bus.conf","--nofork","--nopidfile"]
