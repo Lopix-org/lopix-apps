@@ -18,7 +18,7 @@ fn waits(path: *const u8, want: *const u8) -> bool {
     return desk.fail(path)
 }
 fn begin(path: *const u8) -> *Process {
-    let args = ["/apps/lopad",path]
+    let args = ["/apps/lopix-lopad",path]
     let p = desk.run(args[..])
     id = desk.window(CLASS,0)
     if p == null || id == 0 || !desk.active(id) { desk.fail("Lopad with the keyboard") }
@@ -43,7 +43,7 @@ fn use_it(sonic: bool) -> bool {
     desk.shot("find")
     desk.key(desk.ESCAPE)
     // A second start gives its file to this window.
-    let more = ["/apps/lopad","/tmp/home/second.txt"]
+    let more = ["/apps/lopix-lopad","/tmp/home/second.txt"]
     let q = desk.run(more[..])
     if q == null { return desk.fail("a second start") }
     defer proc_close(q)

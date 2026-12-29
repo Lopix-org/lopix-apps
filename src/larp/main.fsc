@@ -1,5 +1,5 @@
-// larp [FOLDER]                 a terminal in this folder
-// larp -e PROGRAM [WORDS...]    with a program in place of the shell
+// lopix-larp [FOLDER]                 a terminal in this folder
+// lopix-larp -e PROGRAM [WORDS...]    with a program in place of the shell
 import std.io
 import std.mem
 import larp.about as about
@@ -9,7 +9,7 @@ import larp.tab as tb
 import lopix.app.kit as kit
 import lopix.app.rules as rules
 
-const HELP = "larp [FOLDER]\nlarp [--folder FOLDER] -e PROGRAM [WORDS...]"
+const HELP = "lopix-larp [FOLDER]\nlopix-larp [--folder FOLDER] -e PROGRAM [WORDS...]"
 var app: kit.App
 // The program after -e. It lives as long as Larp.
 var first: [4096]u8
@@ -24,14 +24,14 @@ fn main(argc: i64, argv: **u8) -> i64 {
     while i < argc {
         let s = argv[i]
         if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
-        if str_equal(s,"--version") { io_print("larp "); io_println(about.VERSION); return 0 }
+        if str_equal(s,"--version") { io_print("lopix-larp "); io_println(about.VERSION); return 0 }
         if str_equal(s,"-e") || str_equal(s,"--") { rest = i+1; break }
         if str_equal(s,"--folder") && i+1 < argc { i += 1 }
-        else if s[0] == '-' { io_eprint("larp: unknown option "); io_eprintln(s); io_eprintln(HELP); return 2 }
-        if !rules.whole_path(&here,argv[i],folder[..]) || !shell.is_folder(&folder) { io_eprint("larp: not a folder: "); io_eprintln(argv[i]); return 2 }
+        else if s[0] == '-' { io_eprint("lopix-larp: unknown option "); io_eprintln(s); io_eprintln(HELP); return 2 }
+        if !rules.whole_path(&here,argv[i],folder[..]) || !shell.is_folder(&folder) { io_eprint("lopix-larp: not a folder: "); io_eprintln(argv[i]); return 2 }
         i += 1
     }
-    if argc-rest > tb.WORDS { io_eprintln("larp: too many words after -e, at most 63"); return 2 }
+    if argc-rest > tb.WORDS { io_eprintln("lopix-larp: too many words after -e, at most 63"); return 2 }
     if rest < argc && shell.from_here(&here,argv[rest],&first) { argv[rest] = &first }
     let m = window.new_model(&folder,(argv as **const u8)[rest..argc])
     if m == null { return 1 }

@@ -1,4 +1,4 @@
-// The other process: explorer --small-views. It reads files that nobody trusts,
+// The other process: lopix-explorer --small-views. It reads files that nobody trusts,
 // so when one of them breaks it, or takes too long, only this process ends.
 // A request on standard input is an Order, the answer a Head and its dots.
 import std.math

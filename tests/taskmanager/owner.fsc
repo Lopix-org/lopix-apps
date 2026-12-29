@@ -65,7 +65,7 @@ fn is(pid: i64, key: *const u8, how: owner.How, what: *const u8) {
 fn entries() {
     entry("org.mozilla.firefox.desktop","Firefox","/usr/lib/firefox/firefox %u")
     let c = entry("mail-app.desktop","Web mail","firefox --app=https://mail")
-    entry("org.lopix.Larp.desktop","Larp","larp")
+    entry("org.lopix.Larp.desktop","Larp","lopix-larp")
     e.list[2].terminal = true
     let v = entry("vim.desktop","Vim","vim %F"); v.inside = true
     entry("steam.desktop","Steam","env A=1 /usr/bin/steam %U")
@@ -73,6 +73,7 @@ fn entries() {
     let g = entry("gimp.desktop","GIMP","gimp-3.0 %U"); say("Gimp",g.class[..])
     entry("org.kde.kate.desktop","Kate","kate -b %U")
     entry("com.example.Notes.desktop","Notes","/usr/bin/flatpak run --branch=stable com.example.Notes")
+    entry("org.lopix.TaskManager.desktop","Task Manager","lopix-taskmanager")
     check(str_equal(&e.list[0].program,"firefox") && !e.list[0].special && e.list[1].special,"what an entry starts")
     check(str_equal(&e.list[4].program,"steam") && str_equal(&e.list[5].steam,"440"),"settings in front, a game of Steam")
     var out: [128]u8
@@ -85,7 +86,7 @@ fn entries() {
 }
 fn terminals() {
     fresh()
-    let _ = program(10,1,"lopix-shell","/usr/bin/lopix-shell"); let _ = program(20,10,"larp","/usr/bin/larp"); let _ = program(21,20,"fish","/usr/bin/fish")
+    let _ = program(10,1,"lopix-shell","/usr/bin/lopix-shell"); let _ = program(20,10,"lopix-larp","/usr/bin/lopix-larp"); let _ = program(21,20,"fish","/usr/bin/fish")
     let _ = program(22,21,"make","/usr/bin/make"); let _ = program(23,21,"vim","/usr/bin/vim"); let _ = program(24,21,"gimp-3.0","/usr/bin/gimp-3.0")
     let _ = program(25,24,"script-fu","/usr/lib/gimp/script-fu"); let _ = program(26,21,"firefox","/usr/lib/firefox/firefox"); let _ = program(27,21,"odd","/home/me/odd")
     window(20,"org.lopix.Larp"); window(24,"Gimp"); window(27,"Oddity")
@@ -127,6 +128,7 @@ fn groups() {
     let t = program(18,10,"started","/usr/bin/started"); say("gimp.desktop",t.started[..])
     let q = program(19,1,"worker","/usr/bin/worker")
     let z = program(20,1,"python3","/usr/bin/python3"); say("sync.py",z.title[..]); z.script = true
+    let _ = program(21,1,"lopix-taskmanag","/usr/bin/lopix-taskmanager")
     decide()
     is(10,"entry:org.mozilla.firefox",owner.How.Group,"systemd group")
     is(11,"entry:org.kde.kate",owner.How.File,"an app that another app started, by its file")
@@ -138,6 +140,7 @@ fn groups() {
     is(17,"services",owner.How.Group,"programs of the computer")
     is(18,"entry:gimp",owner.How.Started,"what started it")
     is(19,"file:/usr/bin/worker",owner.How.Alone,"nobody knows it")
+    is(21,"entry:org.lopix.TaskManager",owner.How.File,"by its file, for the kernel cuts its name")
     is(20,"name:sync.py",owner.How.Alone,"a script is what it runs")
     say("/usr/bin/worker",word.file[..]); say("entry:steam",word.key[..])
     o.words = &word; o.word_count = 1

@@ -21,7 +21,7 @@ $(foreach app,$(APPS),$(eval $(app)-lopix $(app)-sonic: $(BUILD)/tests/$(app)/de
 # All are installed there, and two copies of make must not build the same one.
 $(ALL): $(APPS) explorer-admin $(BUILD)/tests/explorer/pkexec
 explorer-lopix explorer-sonic: $(BUILD)/tests/explorer/pretend
-explorer-lopix explorer-sonic: ADMIN_TEST = install -m755 $(BUILD)/tests/explorer/pretend build/stage-$@/bin/explorer
+explorer-lopix explorer-sonic: ADMIN_TEST = install -m755 $(BUILD)/tests/explorer/pretend build/stage-$@/bin/lopix-explorer
 $(ALL):
 	mkdir -p build/desktop/$@
 	$(MAKE) -s install install-explorer-admin DESTDIR=$(abspath build/stage-$@) PREFIX=

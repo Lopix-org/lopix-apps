@@ -8,7 +8,7 @@ import lopix.ui.long_rows
 import shared.disk as disk
 
 const ENTRY = "org.lopix.Helix.desktop"
-const PROGRAM = "helix"
+const PROGRAM = "lopix-helix"
 struct Offer { create: bool, extract: bool }
 
 fn supported(name: *const u8) -> bool {

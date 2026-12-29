@@ -2,17 +2,29 @@ import explorer.archives as archives
 import explorer.listing as listing
 import explorer.pane as pn
 import shared.disk as disk
+import std.mem
 import help.check as test
 import lopix.ui.long_rows
 
 var pane: pn.Pane
+const HELIX = @embed_bytes("../../data/org.lopix.Helix.desktop")
 var entries: [2]listing.Entry
 var order: [2]i32
 fn check(create: bool, extract: bool, why: *const u8) {
     let now = archives.offer(&pane,false)
     test.check(now.create == create && now.extract == extract,why)
 }
+// The entry of Helix starts the program that Explorer looks for.
+fn starts_helix() -> bool {
+    let words = ["\nExec=",archives.PROGRAM," -- %F\n"]
+    var line: [64]u8
+    var n = 0
+    for w in words { mem_copy_bytes(&line[n],w,str_len(w)); n += str_len(w) }
+    for i in 0..HELIX.len-n+1 { if mem_cmp_bytes(&HELIX[i],&line,n) == 0 { return true } }
+    return false
+}
 fn main() -> i64 {
+    test.check(starts_helix(),"Helix is found by its command")
     for name in ["Trip.ZiP","Trip.tar","Trip.TaR.GZ","Travel.TGZ"] {
         test.check(archives.supported(name),name)
     }

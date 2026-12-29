@@ -109,12 +109,12 @@ fn use_it() -> bool {
     let c = desk.run(crowd[..])
     if c == null { return desk.fail("many programs") }
     defer { proc_kill(c); proc_close(c) }
-    let args = ["/apps/lopad",NOTE]
+    let args = ["/apps/lopix-lopad",NOTE]
     let q = desk.run(args[..])
     if q == null { return desk.fail("start Lopad") }
     defer proc_close(q)
     if desk.window("org.lopix.Lopad",0) == 0 { return desk.fail("Lopad") }
-    let own = ["/apps/taskmanager"]
+    let own = ["/apps/lopix-taskmanager"]
     let p = desk.run(own[..])
     if p == null { return desk.fail("start") }
     defer proc_close(p)

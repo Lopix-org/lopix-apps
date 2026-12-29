@@ -115,7 +115,7 @@ fn make() {
     rows[g].card_memory = 5800*MB
     apps[game].card_memory = 5800*MB
     idle(game,5)
-    let l = program(-1,term,"larp","",600,218,0,0)
+    let l = program(-1,term,"lopix-larp","",600,218,0,0)
     let fish = program(l,term,"fish","",0,14,0,0)
     let make_ = program(fish,term,"make","test",200,6,0,0)
     let f = program(make_,term,"ficshc","src/route.fsc",7100,402,0,122)
@@ -129,8 +129,8 @@ fn make() {
     let _ = program(w,web,"lopix-web-engine","",200,1108,0,0)
     let _ = program(-1,music,"music","",600,140,0,1)
     let _ = program(-1,mail,"lopix-mail","",300,310,0,0)
-    let _ = program(-1,files,"explorer","",100,92,0,0)
-    let _ = program(-1,pad,"lopad","",0,58,0,0)
+    let _ = program(-1,files,"lopix-explorer","",100,92,0,0)
+    let _ = program(-1,pad,"lopix-lopad","",0,58,0,0)
     let _ = program(-1,steam,"steam","",400,420,0,0); idle(steam,3)
     let _ = program(-1,sync,"sync","",100,86,0,2)
     let _ = program(-1,desk,"lopix-shell","",2100,384,4,0); idle(desk,4)

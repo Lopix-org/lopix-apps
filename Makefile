@@ -35,7 +35,7 @@ NAME_crisp := Crisp
 NAME_helix := Helix
 NAME_taskmanager := TaskManager
 $(APPS:%=install-%): install-%: %
-	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/$*
+	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/lopix-$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
 	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg
 # Administrator mode of Explorer: a helper that runs as root after a password. It is not

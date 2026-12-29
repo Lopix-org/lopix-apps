@@ -3,7 +3,7 @@ Type=Application
 Name=Explorer
 GenericName=File Manager
 Comment=Look at your files, copy and move them
-Exec=explorer %U
+Exec=lopix-explorer %U
 Icon=org.lopix.Explorer
 Terminal=false
 Categories=System;FileTools;FileManager;
@@ -14,8 +14,8 @@ Actions=new-window;trash;
 
 [Desktop Action new-window]
 Name=New window
-Exec=explorer
+Exec=lopix-explorer
 
 [Desktop Action trash]
 Name=Trash
-Exec=explorer trash:/
+Exec=lopix-explorer trash:/

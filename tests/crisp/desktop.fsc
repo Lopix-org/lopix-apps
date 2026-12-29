@@ -30,7 +30,7 @@ fn fullscreen(id: u32, want: bool) -> bool {
 }
 fn video() -> bool {
     if !fs_exists(files.SILENT) { return true }
-    let files_in_order = ["/apps/crisp","--",files.LAKE,files.SILENT,files.SOUTH]
+    let files_in_order = ["/apps/lopix-crisp","--",files.LAKE,files.SILENT,files.SOUTH]
     let p = desk.run(files_in_order[..])
     if p == null { return desk.fail("start Crisp with a mixed selection") }
     defer proc_close(p)
@@ -54,7 +54,7 @@ fn video() -> bool {
 }
 fn use_it() -> bool {
     // One relative path. Right goes to the picture discovered in its folder.
-    let first = ["/apps/crisp","--","Pictures/North shore.svg"]
+    let first = ["/apps/lopix-crisp","--","Pictures/North shore.svg"]
     let p = desk.run(first[..])
     if p == null { return desk.fail("start Crisp") }
     defer proc_close(p)
@@ -72,7 +72,7 @@ fn use_it() -> bool {
     desk.key(desk.ESCAPE)
     if !fullscreen(id,false) { return desk.fail("Escape") }
     // Two explicitly selected files in reverse order in a second window.
-    let selection = ["/apps/crisp","--",files.SOUTH,files.LAKE]
+    let selection = ["/apps/lopix-crisp","--",files.SOUTH,files.LAKE]
     let q = desk.run(selection[..])
     if q == null { return desk.fail("another start") }
     defer proc_close(q)

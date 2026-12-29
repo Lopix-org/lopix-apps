@@ -1,4 +1,4 @@
-// explorer [PATH...]     a tab for every folder. A file is shown in its folder.
+// lopix-explorer [PATH...]     a tab for every folder. A file is shown in its folder.
 import std.io
 import std.mem
 import explorer.about as about
@@ -12,7 +12,7 @@ import lopix.app.rules as rules
 import lopix.icons.cache as icache
 import shared.names as names
 
-const HELP = "explorer [PATH...]\nEvery folder opens in a tab. A file is selected in its folder. trash:/ is the trash."
+const HELP = "lopix-explorer [PATH...]\nEvery folder opens in a tab. A file is selected in its folder. trash:/ is the trash."
 var app: kit.App
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
@@ -29,13 +29,13 @@ fn main(argc: i64, argv: **u8) -> i64 {
         let s = argv[i]
         if !only_paths {
             if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); over = true; break }
-            if str_equal(s,"--version") { io_print("explorer "); io_println(about.VERSION); over = true; break }
+            if str_equal(s,"--version") { io_print("lopix-explorer "); io_println(about.VERSION); over = true; break }
             if str_equal(s,"--") { only_paths = true; continue }
-            if s[0] == '-' { io_eprint("explorer: unknown option "); io_eprintln(s); io_eprintln(HELP); over = true; code = 2; break }
+            if s[0] == '-' { io_eprint("lopix-explorer: unknown option "); io_eprintln(s); io_eprintln(HELP); over = true; code = 2; break }
         }
         if n == 16 { continue }
         if places.is_trash(s) { names.path_set(&paths[n],places.TRASH[..]); n += 1; continue }
-        if !rules.whole_path(&here,s,path[..]) { io_eprint("explorer: not a path: "); io_eprintln(s); over = true; code = 2; break }
+        if !rules.whole_path(&here,s,path[..]) { io_eprint("lopix-explorer: not a path: "); io_eprintln(s); over = true; code = 2; break }
         names.path_set(&paths[n],path[..str_len(&path)])
         n += 1
     }

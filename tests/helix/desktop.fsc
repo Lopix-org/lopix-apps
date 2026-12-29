@@ -31,7 +31,7 @@ fn choose(id: u32, tile: i64, name: *const u8) {
     desk.key(desk.ENTER)
 }
 fn use_it() -> bool {
-    let args = ["/apps/explorer",FOLDER]
+    let args = ["/apps/lopix-explorer",FOLDER]
     let p = desk.run(args[..])
     if p == null { return desk.fail("start Explorer") }
     defer proc_close(p)
@@ -78,7 +78,7 @@ fn use_it() -> bool {
 }
 fn tar(parent: u32, format: *const u8, source: *const u8, path: *const u8, title: *const u8, result: *const u8) -> bool {
     world.file(source,NOTE)
-    let args = ["/apps/helix","--create","--format",format,"--",source]
+    let args = ["/apps/lopix-helix","--create","--format",format,"--",source]
     let proc = desk.run(args[..])
     if proc == null { return desk.fail("start Helix for TAR") }
     defer proc_close(proc)

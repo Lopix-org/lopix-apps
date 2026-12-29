@@ -9,7 +9,7 @@ import lopix.app.rules as rules
 import lopix.icons.cache as icache
 import shared.bag
 
-const HELP = "helix [--] [ARCHIVE…]\nhelix --create [--format zip|tar|tar.gz] [--] PATH…\nhelix --extract [--] ARCHIVE\nReview the destination before creating or extracting an archive."
+const HELP = "lopix-helix [--] [ARCHIVE…]\nlopix-helix --create [--format zip|tar|tar.gz] [--] PATH…\nlopix-helix --extract [--] ARCHIVE\nReview the destination before creating or extracting an archive."
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
     kit.picture_helper()
@@ -21,7 +21,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     while at < argc {
         let s = argv[at]
         if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
-        if str_equal(s,"--version") { io_print("helix "); io_println(about.VERSION); return 0 }
+        if str_equal(s,"--version") { io_print("lopix-helix "); io_println(about.VERSION); return 0 }
         if str_equal(s,"--") { at += 1; break }
         if s[0] != '-' { break }
         if !create && !extract && str_equal(s,"--create") { create = true }
@@ -50,7 +50,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         for i in at..argc {
             if !rules.whole_path(&base,argv[i],path[..]) || !bag_add(&m.task.inputs,path[..str_len(&path)]) {
                 bag_close(&m.task.inputs); window.forget(m)
-                io_eprintln("helix: cannot open this selection")
+                io_eprintln("lopix-helix: cannot open this selection")
                 return 2
             }
         }

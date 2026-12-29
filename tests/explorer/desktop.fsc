@@ -134,7 +134,7 @@ fn administrator() -> bool {
     return desk.titled(id,"Documents – Explorer") || desk.fail("back from etc")
 }
 fn use_it(sonic: bool) -> bool {
-    let args = ["/stage/bin/explorer","/tmp/home/Documents"]
+    let args = ["/stage/bin/lopix-explorer","/tmp/home/Documents"]
     let p = open(args[..])
     if p == null || id == 0 { return false }
     defer proc_close(p)
