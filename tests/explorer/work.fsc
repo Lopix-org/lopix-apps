@@ -474,7 +474,38 @@ fn same_names() {
     t.check(n > 1,"the first ones stay")
     work.end_job(j)
 }
+// What stayed in the trash can still come back, and an Undo that left something out goes on.
+fn left_out() {
+    for to in ["/tmp/w/a/d","/other/d"] {
+        w.fresh()
+        w.folder("/tmp/w/a/d/e"); w.file("/tmp/w/a/d/x","old"); w.file("/tmp/w/a/d/y","y"); w.file("/tmp/w/a/d/e/z","z")
+        let k = w.go(work.Work.Trash,"/tmp/w/a/d",null)
+        let note = k.steps.to
+        let there = to[1] == 'o'
+        if there { w.file(note,"[Trash Info]\nPath=/other/d\nDeletionDate=2026-12-28T10:00:00\n") }
+        var x = "/tmp/w/a/d/x"
+        if there { x = "/other/d/x" }
+        w.folder(to); w.file(x,"new")
+        w.reply(work.Answer.Merge); w.reply(work.Answer.Skip)
+        var j = w.go(work.Work.Restore,note,null)
+        t.check(w.has(x,"new") && w.has("/tmp/home/.local/share/Trash/files/d/x","old") && w.there(note),"what was left out keeps its note")
+        work.end_job(j)
+        w.reply(work.Answer.Merge); w.reply(work.Answer.Replace)
+        j = w.go(work.Work.Restore,note,null)
+        t.check(j.seen.problems == 0 && w.has(x,"old") && !w.there(note) && !w.there("/tmp/home/.local/share/Trash/files/d"),"and comes back later")
+        work.end_job(j); work.end_job(k)
+    }
+    w.fresh()
+    w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/x","x"); w.file("/tmp/w/a/d/y","y")
+    let j = w.go(work.Work.Move,"/tmp/w/a/d","/tmp/w/b")
+    w.folder("/tmp/w/a/d"); w.file("/tmp/w/a/d/x","new")
+    t.check(w.undone(j) == 1 && w.has("/tmp/w/a/d/y","y") && w.has("/tmp/w/b/d/x","x") && work.can_undo(j),"undo is not over")
+    let _ = fs_unlink("/tmp/w/a/d/x")
+    t.check(w.undone(j) == 0 && w.has("/tmp/w/a/d/x","x") && !w.there("/tmp/w/b/d"),"and goes on")
+    work.end_job(j)
+}
 fn main() -> i64 {
+    left_out()
     same_names()
     failing_drives()
     resting()

@@ -544,7 +544,8 @@ fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, mo
     return end
 }
 fn drop_part(w: *Worker, dir: i64, part: *const u8) { drop_tree(w,dir,part,Drop.Ours) }
-// The contents of one folder into another one that is there.
+// The contents of one folder into another one that is there. Done only when nothing was
+// left out, as the note in the trash and the way back count on it.
 fn merge(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, moving: bool) -> End {
     if w.depth >= DEPTH { problem(w.j,&w.from.text,-disk.TOO_DEEP); return End.Skipped }
     let a = disk.open_folder(from,name,false)
@@ -554,14 +555,15 @@ fn merge(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, moving
     let was = w.top
     w.top = false
     w.depth += 1
-    if a < 0 { problem(w.j,&w.from.text,a) }
-    else if b < 0 { problem(w.j,&w.to.text,b) }
+    if a < 0 { problem(w.j,&w.from.text,a); end = End.Skipped }
+    else if b < 0 { problem(w.j,&w.to.text,b); end = End.Skipped }
     else {
         let r = read_names(a,&all)
-        if r < 0 { problem(w.j,&w.from.text,r) }
+        if r < 0 { problem(w.j,&w.from.text,r); end = End.Skipped }
         for i in 0..all.count {
             let one = transfer(w,a,all.at[i],b,all.at[i],moving)
-            if one == End.Stopped { end = one; break }
+            if one != End.Done { end = one }
+            if one == End.Stopped { break }
         }
         // It goes when everything in it is gone, not before.
         if moving && end == End.Done { leave(w,null,true,false) }
