@@ -346,6 +346,21 @@ fn full_drive() {
     t.check(!world.there("/small/Photos 2026/North.jpg") && world.there("/tmp/w/Photos/North.jpg"),"nothing is half there")
     trial.key(w,'z',CTRL); done()
     t.check(!world.there("/small/Photos 2026/Harbour.jpg"),"and back")
+    // As much as there is room for, after all.
+    trial.key(w,'v',CTRL)
+    var clicks = 0
+    while m.jobs.count > 0 {
+        if late(end,"what fits is copied") { return }
+        turn()
+        if m.jobs.count == 0 || work.phase_of(m.jobs.list[0].job) != work.Phase.Asking { continue }
+        kit.refresh(w); trial.settle(w)
+        trial.click(w,window.Id.Fits,1)
+        clicks += 1
+    }
+    read()
+    t.check(clicks == 2 && window.active(m).l.row_count == 2,"what fits is there")
+    trial.key(w,0xff1b,0)
+    trial.key(w,'z',CTRL); done()
     m.drives[1] = was
 }
 // A folder that only administrators may open, with the pretended pkexec of the sandbox.

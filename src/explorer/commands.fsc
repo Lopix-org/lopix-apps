@@ -534,6 +534,8 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.Cancel => { if front != null { front.stopping = true; work.stop(front.job) } }
         window.Id.Answer => { if front != null { m.sheet.about = null; sheets.ask_about(m,w,front) } }
         window.Id.Retry => { if front != null { work.answer(front.job,work.Answer.Go,false) } }
+        // Once for all: what does not fit is told at the end.
+        window.Id.Fits => { if front != null { work.answer(front.job,work.Answer.Skip,true) } }
         _ => {}
     }
 }

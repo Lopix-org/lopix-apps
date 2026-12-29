@@ -211,8 +211,8 @@ fn trouble() {
     let fd = os_open("/tmp/w/a/hole",OS_O_WRONLY_CREAT_TRUNC,0x1a4)
     t.check(@syscall(18,fd,"end",3,1073741824) == 3,"a hole")
     let _ = os_close(fd)
-    w.reply(work.Answer.Skip)
     j = w.go(work.Work.Copy,"/tmp/w/a/hole","/small")
+    t.check(w.asked == 0,"and is not asked about")
     var s: disk.Info
     t.check(disk.look(disk.HERE,"/small/hole",false,&s) == 0 && s.size == 1073741827 && s.blocks < 100,"holes stay holes"); work.end_job(j)
 }

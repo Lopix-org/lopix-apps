@@ -68,6 +68,8 @@ enum Id {
     Compress, Extract,
     // Messages of errands.
     Guessed, Gathered,
+    // Beside Retry, when a drive is full.
+    Fits,
     Undone = 1000,
 }
 const TABS = 32
@@ -404,11 +406,19 @@ fn work_bar(m: *Model, w: *kit.Window, room: *Box) {
     tasks.share(s,&q.done,&q.total)
     q.busy = s.phase == work.Phase.Counting || s.phase == work.Phase.Ready || s.phase == work.Phase.Finishing
     let asks = s.phase == work.Phase.Asking
-    var buttons = [layouts.Button { id:Id.Pause,name:"Pause" },layouts.Button { id:Id.Cancel,name:"Cancel" }]
+    var buttons = [layouts.Button { id:Id.Pause,name:"Pause" },layouts.Button { id:Id.Cancel,name:"Cancel" },layouts.Button {}]
+    var count = 2
     if s.paused { buttons[0].name = "Go on" }
     if asks { buttons[0] = layouts.Button { id:Id.Cancel,name:"Cancel" }; buttons[1] = layouts.Button { id:Id.Answer,name:"Answer…",primary:true } }
-    if s.question.ask == work.Ask.Full { q.bad = true; q.icon = icons.Icon.Warning; buttons[1] = layouts.Button { id:Id.Retry,name:"Try again",primary:true } }
-    q.buttons = buttons[..]
+    if s.question.ask == work.Ask.Full {
+        q.bad = true
+        q.icon = icons.Icon.Warning
+        buttons[1] = layouts.Button { id:Id.Fits,name:"Copy what fits" }
+        if t.kind == work.Work.Move { buttons[1].name = "Move what fits" }
+        buttons[2] = layouts.Button { id:Id.Retry,name:"Try again",primary:true }
+        count = 3
+    }
+    q.buttons = buttons[..count]
     if t.stopping || kit.panel_open(w,Id.Conflict) { q.buttons = buttons[..0] }
     layouts.work(w,room,&q)
 }

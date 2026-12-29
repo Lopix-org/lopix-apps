@@ -145,6 +145,8 @@ struct Worker {
     left: *Left, last: *Left,
     // Answers for all: files, folders, and leaving out what does not work.
     files: Answer, folders: Answer, skip: bool, fits: bool,
+    // Bytes that the copies need on the drive. Files with holes need less than their size.
+    needs: i64,
     // Undo asks nothing, it leaves alone what is in the way.
     quiet: bool, restoring: bool, buffer: *u8,
     // Where a move from another drive went. Undo and Restore go to several.
@@ -309,7 +311,7 @@ fn carry(w: *Worker, moving: bool) {
     // Better to say so now than after an hour. On the same drive a copy may need no room.
     while other && !w.fits {
         let free = disk.free_bytes(target)
-        let missing = j.seen.bytes_all-free
+        let missing = w.needs-free
         if free < 0 || missing <= 0 { break }
         var q = Question { ask:Ask.Full,missing:missing,error:disk.FULL }
         q.path = w.to
@@ -343,8 +345,7 @@ fn count(w: *Worker, files: i64, bytes: i64) {
 }
 fn count_tree(w: *Worker, dir: i64, name: *const u8, info: *const disk.Info) {
     if info.kind != disk.Kind.Folder {
-        // A file with holes needs only what is in it.
-        if info.kind == disk.Kind.File { count(w,1,info.size) } else { count(w,1,0) }
+        if info.kind == disk.Kind.File { count(w,1,info.size); w.needs += min_i64(info.size,info.blocks*512) } else { count(w,1,0) }
         return
     }
     if w.depth >= DEPTH || !go_on(w) { return }
