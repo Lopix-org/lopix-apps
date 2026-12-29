@@ -1,0 +1,64 @@
+// The default application comes first, also when many others come before it.
+import shared.apps as apps
+import lopix.files.handlers as handlers
+import std.fs
+import std.io
+import std.mem
+
+const OTHERS = 11
+const LAST = "zz-last.desktop"
+extern "libc.so.6" fn setenv(name: *const u8, value: *const u8, over: i32) -> i32
+extern "libc.so.6" fn fopen(path: *const u8, mode: *const u8) -> *void
+extern "libc.so.6" fn fputs(text: *const u8, file: *void) -> i32
+extern "libc.so.6" fn fclose(file: *void) -> i32
+
+fn put(path: *const u8, text: *const u8) -> bool {
+    let file = fopen(path,"w")
+    if file == null { return false }
+    let ok = fputs(text,file) >= 0
+    return fclose(file) == 0 && ok
+}
+fn fail(what: *const u8) -> i64 { io_print("default_app: "); io_println(what); return 1 }
+
+fn first(kind: *const handlers.Association, out: []apps.App, count: i64) -> bool {
+    let n = apps.fitting(kind,out)
+    if n != count || !str_equal(&out[0].id,LAST) { return false }
+    for i in 1..n { if str_equal(&out[i].id,LAST) { return false } }
+    return true
+}
+fn main() -> i64 {
+    if setenv("XDG_DATA_HOME","/tmp/home/data",1) != 0 || setenv("XDG_CONFIG_HOME","/tmp/home/config",1) != 0 ||
+       setenv("XDG_DATA_DIRS","/tmp/home/none",1) != 0 { return fail("environment") }
+    if fs_mkdir_p("/tmp/home/data/applications",448) != 0 || fs_mkdir_p("/tmp/home/config",448) != 0 { return fail("folders") }
+    let app = "[Desktop Entry]\nType=Application\nName=One\nExec=true %U\nMimeType=video/mp4;\n"
+    var added: [1024]u8
+    var n = 0
+    let head = "[Default Applications]\nvideo/mp4=zz-last.desktop;\n[Added Associations]\nvideo/mp4="
+    mem_copy_bytes(&added,head,str_len(head))
+    n = str_len(head)
+    for i in 0..OTHERS {
+        var path: [64]u8
+        let folder = "/tmp/home/data/applications/"
+        let f = str_len(folder)
+        var id: [16]u8
+        id[0] = 'a'; id[1] = 'a'+i as u8
+        mem_copy_bytes(&id[2],".desktop",9)
+        mem_copy_bytes(&path,folder,f)
+        mem_copy_bytes(&path[f],&id,11)
+        if !put(&path,app) { return fail("write an application") }
+        mem_copy_bytes(&added[n],&id,10)
+        n += 10
+        added[n] = ';'
+        n += 1
+    }
+    mem_copy_bytes(&added[n],"zz-last.desktop;\n",18)
+    if !put("/tmp/home/data/applications/zz-last.desktop",app) || !put("/tmp/home/config/mimeapps.list",&added) { return fail("write the default") }
+    let kind = handlers.mime("video/mp4")
+    var all: [32]apps.App
+    var eight: [8]apps.App
+    var one: [1]apps.App
+    if !first(&kind,all[..],OTHERS+1) { return fail("with room for all") }
+    if !first(&kind,eight[..],8) { return fail("with room for eight") }
+    if !first(&kind,one[..],1) { return fail("with room for one") }
+    return 0
+}
