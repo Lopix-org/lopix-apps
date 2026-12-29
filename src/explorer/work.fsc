@@ -157,6 +157,8 @@ struct Worker {
     needs: i64,
     // Undo asks nothing, it leaves alone what is in the way.
     quiet: bool, restoring: bool, buffer: *u8,
+    // The folder that grows, as another mount may show it inside of what is copied.
+    part: disk.Info,
     // Where a move from another drive went. Undo and Restore go to several.
     drives: *Drive,
 }
@@ -510,6 +512,7 @@ fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, mo
         if e == 0 && moving && !copy { copy = s.dev != target.dev || s.mount != target.mount }
         if e == 0 && copy && part[0] == 0 {
             hidden_name(&part)
+            w.part = disk.Info {}
             if moving { e = watch_drive(w,to,target.dev) }
             if e == 0 { e = copy_tree(w,from,name,&s,to,&part,moving) }
             if e < 0 { drop_part(w,to,&part); part[0] = 0 }
@@ -637,6 +640,7 @@ fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, 
     let b = disk.open_folder(to,new,false)
     if b < 0 { disk.remove(to,new,true); return b }
     defer disk.shut(b)
+    if w.part.ino == 0 { disk.look(b,"",true,&w.part) }
     w.depth += 1
     for i in 0..all.count {
         let one = all.at[i]
@@ -646,6 +650,7 @@ fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, 
             e = disk.look(a,one,false,&info)
             // Gone since we read the folder: there is nothing to copy.
             if e == -disk.NOT_THERE { e = 0; break }
+            if e == 0 && info.kind == disk.Kind.Folder && disk.same_file(&info,&w.part) { break }
             if e == 0 { e = copy_tree(w,a,one,&info,b,one,moving) }
             if e == 0 { break }
             let answer = trouble(w,&w.from,e)

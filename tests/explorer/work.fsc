@@ -533,7 +533,22 @@ fn turns() {
     t.check(all.count == 0,"no copy is stuck")
     t.check(w.has("/tmp/w/b/x0","0") && !w.there("/tmp/w/b/x1") && w.has("/tmp/w/b/x2","2"),"the others are done")
 }
+// Past the check for a folder into itself, which cannot see through another mount.
+fn itself() {
+    w.fresh()
+    w.folder("/tmp/w/a/d/deep"); w.file("/tmp/w/a/d/x","x")
+    let j = w.job(work.Work.Copy,null,null)
+    var k = work.Worker { j:j,quiet:true }
+    let from = disk.open_folder(disk.HERE,"/tmp/w/a",false)
+    let to = disk.open_folder(disk.HERE,"/tmp/w/a/d/deep",false)
+    t.check(work.copy_folder(&k,from,"d",to,"new",false) == 0,"copies")
+    t.check(w.has("/tmp/w/a/d/deep/new/x","x") && w.there("/tmp/w/a/d/deep/new/deep") && !w.there("/tmp/w/a/d/deep/new/deep/new"),"not the copy into the copy")
+    disk.shut(from); disk.shut(to)
+    if k.buffer != null { heap_free(k.buffer) }
+    work.end_job(j)
+}
 fn main() -> i64 {
+    itself()
     turns()
     left_out()
     same_names()
