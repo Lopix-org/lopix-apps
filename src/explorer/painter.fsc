@@ -6,6 +6,7 @@ import std.mem
 import std.os
 import explorer.jpeg as jpeg
 import lopix.draw.canvas
+import lopix.pictures.fence as fence
 import shared.disk as disk
 
 extern "libcairo.so.2" fn cairo_image_surface_create_from_png(path: *const u8) -> *void
@@ -61,17 +62,21 @@ fn lock_files() -> bool {
     @syscall(3,set)
     return ok
 }
+// Then also no network, no display, no bus and no other program: only the calls that
+// drawing needs. It may still open files to read them, as it is told their paths.
+fn lock() -> bool { return lock_files() && fence.lock_calls(true,true) }
 fn serve() -> i64 {
     // Ends with Explorer. No new rights, 2 GB at most, no core, behind other work.
     @syscall(157,1,9,0,0,0)
     @syscall(157,38,1,0,0,0)
-    let _ = lock_files()
     let room = Limit { soft:2147483648,hard:2147483648 }
     @syscall(302,0,9,&room,0)
     let none = Limit {}
     @syscall(302,0,4,&none,0)
     @syscall(302,0,1,&none,0)
     @syscall(141,0,0,10)
+    // Without a fence there are no small views.
+    if !lock() { return 1 }
     var q: Order
     while read_all(0,&q as *u8,sizeof(Order)) {
         q.path[4095] = 0

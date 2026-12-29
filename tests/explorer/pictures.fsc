@@ -6,7 +6,9 @@ import std.mem
 import help.check as t
 import explorer.jpeg as jpeg
 import explorer.painter as painter
+import explorer.world as world
 import shared.disk as disk
+import lopix.draw.canvas
 
 fn near(have: u32, red: i64, green: i64, blue: i64, name: *const u8) {
     let a = [have as i64 >> 16 & 255,have as i64 >> 8 & 255,have as i64 & 255]
@@ -45,6 +47,17 @@ fn broken(path: *const u8) {
     }
     heap_free(s.ptr)
 }
+extern "libcairo.so.2" fn cairo_surface_write_to_png(s: *void, path: *const u8) -> i32
+// How many dots of a drawing are not white.
+fn dark(path: *const u8) -> i64 {
+    var h: painter.Head
+    let dots = painter.draw(path,64,&h)
+    if dots == null { return 0 }
+    var n = 0
+    for i in 0..h.wide*h.high { if (dots[i] & 255) < 128 { n += 1 } }
+    heap_free(dots as *u8)
+    return n
+}
 fn main() -> i64 {
     one("/tests/explorer/pictures/baseline.jpg",600,600,400,600,400,0x1f3d52)
     one("/tests/explorer/pictures/baseline.jpg",200,300,200,600,400,0x1f3d52)
@@ -61,7 +74,23 @@ fn main() -> i64 {
     // What the helper may do to files, whatever a picture makes of it.
     let made = os_open("/tmp/keep",0x41,0x1a4)
     t.check(made >= 0 && os_close(made) == 0,"a file")
-    if painter.lock_files() {
+    // One of each kind, with text, which needs the fonts of the system.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='#fff'/><text x='4' y='50' font-size='48'>W</text></svg>"
+    world.file("/tmp/text.svg",svg)
+    let s = cairo_image_surface_create(0,20,10)
+    t.check(cairo_surface_write_to_png(s,"/tmp/clear.png") == 0,"a png")
+    cairo_surface_destroy(s)
+    if painter.lock() {
+        t.check(@syscall(41,2,1,0) < 0 && @syscall(41,1,1,0) < 0,"a helper reaches no network and no bus")
+        t.check(@syscall(57) < 0 && @syscall(62,@syscall(39),0) < 0,"nor another program")
+        t.check(dark("/tmp/text.svg") > 50,"it still draws text")
+        var h: painter.Head
+        let png = painter.draw("/tmp/clear.png",48,&h)
+        t.check(png != null && h.wide == 20 && h.high == 10,"and a png")
+        if png != null { heap_free(png as *u8) }
+        let jpg = painter.draw("/tests/explorer/pictures/small.jpg",48,&h)
+        t.check(jpg != null && h.whole_wide == 61,"and a jpeg")
+        if jpg != null { heap_free(jpg as *u8) }
         t.check(os_open("/tmp/new",0x41,0x1a4) < 0 && os_open("/tmp/keep",0x201,0) < 0,"a helper writes nothing")
         t.check(@syscall(87,"/tmp/keep") < 0 && @syscall(82,"/tmp/keep","/tmp/other") < 0,"a helper deletes and renames nothing")
         one("/tests/explorer/pictures/small.jpg",48,61,41,61,41,0x1f3d52)
