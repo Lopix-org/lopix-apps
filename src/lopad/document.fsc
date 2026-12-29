@@ -31,6 +31,8 @@ struct Document {
 // a drive that breaks while the old file is written.
 var before_rename: fn()
 var break_after: i64 = -1
+// Tests: another program writes just before the contents are read.
+var before_read: fn()
 // Tests: how many files were read.
 var reads: i64
 
@@ -73,39 +75,44 @@ fn new_file_room(n: i64) -> *u8 {
 fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
     *out = codec.Bytes {}
     reads += 1
-    for round in 0..4 {
+    var least = 65536
+    var round = 0
+    loop {
         let e = disk.look_at(fd,s)
         if e < 0 { return -e }
         if s.kind == disk.Kind.Folder { return 21 }
         if s.kind != disk.Kind.File { return disk.SPECIAL }
         if s.size > STORE_LIMIT { return disk.TOO_LARGE }
+        if before_read != null { before_read() }
         // Files of /proc say zero and have something.
-        let room = max_i64(65536,s.size+1)
-        let at = new_file_room(min_i64(room,STORE_LIMIT+1))
+        let room = min_i64(max_i64(least,s.size+1),STORE_LIMIT+1)
+        let at = new_file_room(room)
         if at == null { return disk.NO_MEMORY }
         var n = 0
         var r = 0
-        while n < min_i64(room,STORE_LIMIT+1) {
-            r = @syscall(17,fd,at+n,min_i64(room,STORE_LIMIT+1)-n,n)
+        while n < room {
+            r = @syscall(17,fd,at+n,room-n,n)
             if r == -4 { continue }
             if r <= 0 { break }
             n += r
         }
         var after: disk.Info
         if r < 0 { heap_free(at); return -r }
+        // More than the size says. Once more with more room.
+        if n == room && room <= STORE_LIMIT { heap_free(at); least = 4*room; continue }
         // Somebody writes it at this moment. Then once more.
-        if disk.look_at(fd,&after) == 0 && s.size > 0 && (after.changed != s.changed || after.size != s.size || n != s.size) && round < 3 {
+        if round < 3 && disk.look_at(fd,&after) == 0 && (after.changed != s.changed || after.size != s.size || (s.size > 0 && n != s.size)) {
             heap_free(at)
+            round += 1
             os_sleep_ms(20)
             continue
         }
-        *s = after
+        // What it was before stays in s, so that a change meanwhile is seen as one later.
         if n > STORE_LIMIT { heap_free(at); return disk.TOO_LARGE }
         out.at = at
         out.len = n
         return 0
     }
-    return disk.CHANGED
 }
 // The bytes of a file, for codec.free_bytes, and what it was. For text_of. Without
 // them, raw.at is null.

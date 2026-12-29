@@ -118,6 +118,31 @@ fn others() {
     d.form = codec.Form {}
     t.check(doc.save(&d,&s,false) == 0 && w.has("/tmp/w/a/west","ab\xd0\x96"),"as UTF-8 it does")
 }
+// Files that say 0 and have more.
+fn grown() {
+    let big = new_big(100000)
+    if big == null { t.check(false,"memory"); return }
+    for i in 0..100000 { big[i] = 'g' }
+    w.bytes("/tmp/w/a/grows",big[..100000])
+    heap_free(big)
+}
+fn once() { doc.before_read = null; grown() }
+fn sizeless() {
+    w.fresh()
+    w.file("/tmp/w/a/grows","")
+    doc.before_read = once
+    t.check(open("/tmp/w/a/grows") == 0 && text_size(&s) == 100000,"filled while it was opened")
+    // It never rests, and what was read last is not what is there.
+    w.file("/tmp/w/a/grows","")
+    doc.before_read = grown
+    t.check(open("/tmp/w/a/grows") == 0,"opens")
+    doc.before_read = null
+    w.file("/tmp/w/a/grows","other")
+    t.check(doc.news(&d) == doc.News.Changed,"a change after that is news")
+    t.check(info("/proc/kallsyms").size == 0 && open("/proc/kallsyms") == 0,"a file of the system that says 0")
+    let n = text_size(&s)
+    t.check(n > 65536 && store_byte(&s.store,n-1) == 10,"is whole")
+}
 fn new_big(n: i64) -> *u8 { if n < 1 || n > 1 << 27 { return null }; return heap_alloc(n) }
 fn large() {
     w.fresh()
@@ -349,7 +374,7 @@ fn long_day() {
     heap_free(all as *u8)
 }
 fn main() -> i64 {
-    usual(); links(); rights(); others(); large(); after_a_crash(); reloads(); long_day()
+    usual(); links(); rights(); others(); sizeless(); large(); after_a_crash(); reloads(); long_day()
     text_close(&s)
     return t.result()
 }
