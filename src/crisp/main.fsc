@@ -14,7 +14,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var first = 1
     if n > 1 {
         if str_equal(argv[1],"--help") || str_equal(argv[1],"-h") {
-            io_println("lopix-crisp [--] [FILE...]\nOpen one picture or video to browse its folder, or several to browse just those files.")
+            io_println("lopix-crisp [--] [FILE...]\nOpen one picture, video or song to browse its folder, or several files to browse just those.")
             return 0
         }
         if str_equal(argv[1],"--version") { io_print("lopix-crisp "); io_println(about.VERSION); return 0 }

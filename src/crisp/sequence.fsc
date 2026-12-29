@@ -1,5 +1,6 @@
 // Names stay as bytes. A selection is in the order in which it came. Only
-// a file opened on its own gets the other pictures and videos of its folder.
+// a file opened on its own gets its neighbors: music the other music of its folder,
+// pictures and videos the other pictures and videos.
 import std.mem
 import lopix.files.kinds as kinds
 import shared.bag
@@ -47,11 +48,25 @@ fn movie_type(ext: []const u8) -> *const u8 {
     if kinds.is_one_of("mov",ext) { return "MOV" }
     return null
 }
-fn video(path: []const u8) -> bool { return movie_type(ending(path)) != null }
+fn music_type(ext: []const u8) -> *const u8 {
+    if kinds.is_one_of("mp3",ext) { return "MP3" }
+    if kinds.is_one_of("flac",ext) { return "FLAC" }
+    if kinds.is_one_of("ogg oga",ext) { return "Ogg" }
+    if kinds.is_one_of("opus",ext) { return "Opus" }
+    if kinds.is_one_of("wav",ext) { return "WAV" }
+    if kinds.is_one_of("m4a m4b",ext) { return "MPEG-4 audio" }
+    if kinds.is_one_of("aac",ext) { return "AAC" }
+    if kinds.is_one_of("mka",ext) { return "Matroska audio" }
+    return null
+}
+fn music(path: []const u8) -> bool { return music_type(ending(path)) != null }
+// What the player takes. The others are pictures.
+fn playable(path: []const u8) -> bool { return movie_type(ending(path)) != null || music(path) }
 // Only a hint for neighbors. Files opened explicitly always reach a decoder.
-fn candidate(name: []const u8) -> bool {
+fn candidate(name: []const u8, songs: bool) -> bool {
     if name.len < 3 || name[0] == '.' { return false }
     let ext = ending(name)
+    if songs { return music_type(ext) != null }
     return kinds.is_one_of("png jpeg jpg jpe jfif gif webp svg",ext) || movie_type(ext) != null
 }
 fn digit(b: u8) -> bool { return b >= '0' && b <= '9' }
@@ -110,12 +125,13 @@ fn read_folder(out: *Sequence, folder: *const names.Path, opened: *const u8, sto
     let mark = names.path_down(&path,opened[..str_len(opened)])
     if path.cut || !bag_add(paths,path.text[..path.len]) { return false }
     let skip = path.len-str_len(opened)
+    let songs = music(opened[..str_len(opened)])
     names.path_up(&path,mark)
     while !@atomic_load(stop,relaxed) {
         let n = disk.next_name(&r)
         if n == null { break }
         let file = n[..str_len(n)]
-        if !candidate(file) || str_equal(n,opened) { continue }
+        if !candidate(file,songs) || str_equal(n,opened) { continue }
         var info: disk.Info
         if disk.look(dir,n,true,&info) != 0 || info.kind != disk.Kind.File { continue }
         names.path_down(&path,file)

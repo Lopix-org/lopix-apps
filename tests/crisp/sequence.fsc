@@ -128,12 +128,17 @@ fn main() -> i64 {
     seq.close(&next)
     stop = true
     t.check(!seq.read_folder(&next,&folder,&leaf,&stop),"cancelled scan")
-    t.check(seq.candidate("a.WEBP"[..]) && !seq.candidate("a.jpg.bak"[..]),"only known picture suffixes")
+    t.check(seq.candidate("a.WEBP"[..],false) && !seq.candidate("a.jpg.bak"[..],false),"only known picture suffixes")
+    for name in ["a.mp3","b.FLAC","c.ogg","d.opus","e.wav","f.m4a","g.aac","h.mka"] {
+        let s = name[..str_len(name)]
+        t.check(seq.playable(s) && seq.music(s) && seq.candidate(s,true) && !seq.candidate(s,false),"music has music for neighbors")
+    }
+    t.check(!seq.candidate("cover.jpg"[..],true) && !seq.candidate("clip.mp4"[..],true),"no cover between two songs")
     for name in ["a.mp4","b.M4V","c.MKV","d.webm","e.mov"] {
         let s = name[..str_len(name)]
-        t.check(seq.candidate(s) && seq.video(s),"known video suffix")
+        t.check(seq.candidate(s,false) && seq.playable(s) && !seq.music(s),"known video suffix")
     }
-    t.check(!seq.candidate("f.avi"[..]) && !seq.candidate(".movie.mp4"[..]) && !seq.video("/films.mp4/trip"[..]) &&
-        !seq.video("/films/trip.mp4.svg"[..]),"only the last suffix of the file")
+    t.check(!seq.candidate("f.avi"[..],false) && !seq.candidate(".movie.mp4"[..],false) && !seq.playable("/films.mp4/trip"[..]) &&
+        !seq.playable("/films/trip.mp4.svg"[..]),"only the last suffix of the file")
     return t.result()
 }

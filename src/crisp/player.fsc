@@ -1,4 +1,4 @@
-// A player belongs to one window. The worker maps one video and writes
+// A player belongs to one window. The worker maps one video or song and writes
 // only to the slot that the stage is not reading. Seeking invalidates any
 // outstanding request before resetting the sound queue and clocks.
 import std.math
@@ -32,7 +32,7 @@ fn open(p:*Player, path:*const u8) {
     p.volume = 100
     p.generation = 1
     p.playing = ch.open(&p.session,path)
-    if !p.playing { p.error = "Crisp couldn't open this video. Check the file and its permissions." }
+    if !p.playing { p.error = "Crisp couldn't open this file. Check the file and its permissions." }
 }
 fn seek(p:*Player, ms:i64) {
     if p.duration == 0 || p.error != null { return }
@@ -56,7 +56,14 @@ fn toggle(p:*Player) {
 }
 fn volume(p:*Player, n:i64) { p.volume = max_i64(0,min_i64(100,n)); p.muted = false }
 fn mute(p:*Player, on:bool) { p.muted = on }
+fn music(p:*const Player) -> bool { return p.duration > 0 && p.width == 0 }
 fn silent(p:*Player) {
+    // Music without sound is nothing.
+    if music(p) {
+        p.error = "Sound is unavailable. Check the sound output, then open the file again."
+        stop(p)
+        return
+    }
     sound.close(&p.sink)
     p.audio = false
     p.warning = "Sound is unavailable. The video will continue without it."
@@ -83,13 +90,16 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
     if p.audio && !r.audio { silent(p) }
     if o.video {
         p.slot = o.slot
-        p.pixels = ch.pixels(&p.session,p.slot)
+        if p.width > 0 { p.pixels = ch.pixels(&p.session,p.slot) }
         p.next = (r.next+999)/1000
         p.frame += 1
         if p.seeking { p.seeking = false; p.wall = 0 }
     }
     if o.sound && p.audio {
-        if r.count < 0 { silent(p) }
+        if r.count < 0 {
+            if music(p) { return false }
+            silent(p)
+        }
         else if r.count == 0 { p.sound_end = true }
         else {
             if p.sink.offered == 0 { p.sound_start = max_i64(0,r.audio_time/1000) }
@@ -140,8 +150,9 @@ fn turn(p:*Player, now:i64) {
             if !accept(p,&r) { fail(p,ch.BROKEN); return }
         }
     }
+    if p.error != null { return }
     let queued = clock(p,now)
-    if p.session.busy || p.ended { return }
+    if p.error != null || p.session.busy || p.ended { return }
     let image = p.frame == 0 || p.seeking || (p.playing && p.position >= p.next)
     let audio = p.frame == 0 || (p.audio && !p.sound_end && (p.playing || p.seeking) && queued < 8192)
     if !image && !audio { return }

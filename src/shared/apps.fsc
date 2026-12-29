@@ -14,6 +14,15 @@ extern "libgio-2.0.so.0" fn g_file_new_for_path(path: *const u8) -> *void
 extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
 extern "libglib-2.0.so.0" fn g_list_free(items: *handlers.Node)
 
+extern "libgio-2.0.so.0" fn g_content_type_equals(a: *const u8, b: *const u8) -> i32
+extern "libglib-2.0.so.0" fn g_get_user_config_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_build_filename(dir: *const u8, name: *const u8, end: *void) -> *u8
+extern "libglib-2.0.so.0" fn g_key_file_new() -> *void
+extern "libglib-2.0.so.0" fn g_key_file_unref(keys: *void)
+extern "libglib-2.0.so.0" fn g_key_file_load_from_file(keys: *void, path: *const u8, flags: i32, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_key_file_get_keys(keys: *void, group: *const u8, count: *u64, error: **void) -> **u8
+extern "libglib-2.0.so.0" fn g_strfreev(values: **u8)
+
 struct App { id: [200]u8, name: [128]u8 }
 const APPS = 300
 struct Apps { list: [APPS]App, count: i64 }
@@ -94,7 +103,29 @@ fn start(app: *void, paths: []const *const u8) -> bool {
 fn always(a: *const handlers.Association, id: *const u8) -> bool {
     let app = handlers.installed(a,id)
     if app == null { return false }
-    let ok = g_app_info_set_as_default_for_type(app,&a.key,null) != 0
-    g_object_unref(app)
+    defer g_object_unref(app)
+    if g_app_info_set_as_default_for_type(app,&a.key,null) == 0 { return false }
+    return other_names(app,&a.key)
+}
+// One type can have several names, as video/mp4 and video/mp4v-es. The desktop takes
+// them as one, and the name that is first in the file wins. An older choice under
+// another name would hide the new one.
+fn other_names(app: *void, key: *const u8) -> bool {
+    let file = g_build_filename(g_get_user_config_dir(),"mimeapps.list",null)
+    defer handlers.g_free(file)
+    let keys = g_key_file_new()
+    defer g_key_file_unref(keys)
+    if g_key_file_load_from_file(keys,file,0,null) == 0 { return false }
+    let all = g_key_file_get_keys(keys,"Default Applications",null,null)
+    if all == null { return false }
+    defer g_strfreev(all)
+    var ok = true
+    var i = 0
+    while all[i] != null {
+        if !str_equal(all[i],key) && g_content_type_equals(all[i],key) != 0 {
+            ok = g_app_info_set_as_default_for_type(app,all[i],null) != 0 && ok
+        }
+        i += 1
+    }
     return ok
 }

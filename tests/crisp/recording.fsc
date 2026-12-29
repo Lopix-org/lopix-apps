@@ -4,6 +4,7 @@ import help.desk as desk
 import crisp.player as player
 import crisp.about as about
 import lopix.files.handlers as handlers
+import shared.apps as apps
 import lopix.pictures.decoder as jobs
 import std.env
 import std.fs
@@ -199,6 +200,52 @@ fn launch() -> bool {
     }
     return true
 }
+// Silent MP3 frames, 417 bytes and 26 ms each.
+fn song(path:*const u8, count:i64) -> bool {
+    var data: [65536]u8
+    for i in 0..count {
+        let p = 417*i
+        data[p] = 0xff; data[p+1] = 0xfb; data[p+2] = 0x90; data[p+3] = 0x64
+    }
+    return desk.file(path,data[..417*count])
+}
+// From the file type to the sound: Crisp is the application for an MP3, plays it and
+// goes on with the next one of the folder, not with the cover.
+fn songs() -> bool {
+    if fs_mkdir_p("/tmp/home/album",448) != 0 || !song("/tmp/home/album/1 one.mp3",110) ||
+        !song("/tmp/home/album/2 two.mp3",150) || !desk.file("/tmp/home/album/1 z.png","x"[..]) { return desk.fail("make songs") }
+    // An older choice under another name of the type must not hide the new one.
+    let stale = "[Default Applications]\naudio/x-mp3=org.lopix.Lopad.desktop;\n"
+    let kind = handlers.local("/tmp/home/album/1 one.mp3")
+    if !desk.file("/tmp/home/mimeapps.list",stale[..str_len(stale)]) || !apps.always(&kind,about.DESKTOP) { return desk.fail("always open with Crisp") }
+    for line in ["^audio/mpeg=org.lopix.Crisp.desktop","^audio/x-mp3=org.lopix.Crisp.desktop"] {
+        let look = desk.run(["/usr/bin/grep","-q",line,"/tmp/home/mimeapps.list"][..])
+        if look == null || !desk.ended(look) { return desk.fail(line) }
+        proc_close(look)
+    }
+    let open = desk.run(["/usr/bin/gio","open","/tmp/home/album/1 one.mp3"][..])
+    if open == null || !desk.ended(open) { return desk.fail("open an MP3 with its default application") }
+    proc_close(open)
+    let id = desk.window(about.ID,0)
+    if id == 0 || !desk.active(id) || !desk.titled(id,"1 one.mp3 — Crisp") { return desk.fail("MP3 window") }
+    var bus:*void
+    if sd_bus_open_user(&bus) < 0 { return desk.fail("private session bus") }
+    defer sd_bus_close_unref(bus)
+    var name:[256]u8
+    if !desktop_controls(bus,&name) { return false }
+    desk.shot("crisp-song")
+    if !desk.titled(id,"2 two.mp3 — Crisp") { return desk.fail("the next song follows") }
+    os_sleep_ms(300)
+    // The keys work without a click into the window.
+    desk.key(' ')
+    os_sleep_ms(200)
+    var next:[256]u8
+    if !find_player(bus,&next) || !transport(bus,&next,"Pause","Paused") || !transport(bus,&next,"Play","Playing") { return desk.fail("controls of the next song") }
+    desk.shot("crisp-next-song")
+    desk.ctrl('w')
+    io_println("Crisp played an MP3 and went on to the next one")
+    return true
+}
 fn main() -> i64 {
     player.helper()
     mem_enable_mt()
@@ -207,6 +254,6 @@ fn main() -> i64 {
     if !virtual_audio() { desk.fail("virtual sound device"); return 1 }
     if !capture() { desk.fail("private Recorder session"); return 1 }
     defer jobs.decoder_end()
-    if !inspect() || !playback() || !launch() { return 1 }
+    if !inspect() || !playback() || !launch() || !songs() { return 1 }
     return 0
 }

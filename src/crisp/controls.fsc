@@ -1,6 +1,7 @@
-// Video transport, driven by the player's clock. The sliders belong to the
+// Transport of videos and music, driven by the player's clock. The sliders belong to the
 // kit. A drag previews the requested time and only its release seeks.
 import std.math
+import std.mem
 import crisp.about as about
 import crisp.frames as frames
 import crisp.player as player
@@ -23,6 +24,8 @@ struct Video {
     active: bool, player: player.Player, screen: frames.Screen,
     warned: bool, next_update: i64, target: i64,
     service: remote.Remote, linked: bool, watched: i64, stopped: i64, title: [1024]u8,
+    // For the next file of this window.
+    volume: i64, muted: bool, kept: bool,
 }
 fn disconnect(v: *Video, w: *kit.Window) {
     if v.watched >= 0 { kit.unwatch(w,Id.Poll); v.watched = -1 }
@@ -33,6 +36,7 @@ fn close(v: *Video, w: *kit.Window) {
     kit.cancel(w,Id.Poll)
     disconnect(v,w)
     frames.close(&v.screen)
+    if v.player.audio { v.volume = v.player.volume; v.muted = v.player.muted; v.kept = true }
     player.close(&v.player)
     v.active = false
 }
@@ -48,7 +52,7 @@ fn publish(v: *Video) {
     if p.muted { level = 0 }
     remote.update(&v.service,remote.State { playing:p.playing && !p.seeking,
         ended:p.ended || v.stopped == p.generation, position:p.position, duration:p.duration,
-        audio:p.audio, volume:level, generation:p.generation })
+        audio:p.audio, volume:level, generation:p.generation, music:player.music(p) })
 }
 fn receive(v: *Video) -> bool {
     publish(v)
@@ -90,7 +94,7 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
         kit.notice(w,0,p.warning,null)
     }
     if first && p.frame > 0 {
-        kit.focus(w,Id.Movie)
+        if !player.music(p) { kit.focus(w,Id.Movie) }
         v.linked = remote.open(&v.service,about.NAME,about.ID,&v.title)
     }
     let changed = v.linked && receive(v)
@@ -123,7 +127,12 @@ fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
     let spec = StageSpec { name:"Video",background:w.theme.deep,hear:hear,data:data }
     if !kit.open_stage(w,&v.screen.stage,&spec) { v.screen.failed = true; return }
     player.open(&v.player,path)
+    if v.kept { v.player.volume = v.volume; v.player.muted = v.muted }
     poll(v,w,true)
+}
+// The song is over, so the next one can begin.
+fn over(v: *const Video) -> bool {
+    return ready(v) && player.music(&v.player) && v.player.ended && v.stopped != v.player.generation
 }
 fn press(v: *Video, w: *kit.Window, id: i64) -> bool {
     if !ready(v) { return false }
@@ -241,12 +250,17 @@ fn bar(v: *const Video, w: *kit.Window, room: *Box) {
 }
 fn show(v: *Video, w: *kit.Window, room: *Box) {
     if !ready(v) {
-        let opening = layouts.Screen { id:Id.Movie,icon:icons.Icon.Video,title:"Opening video…" }
+        let opening = layouts.Screen { id:Id.Movie,icon:icons.Icon.Video,title:"Opening…" }
         layouts.screen(w,*room,&opening)
         return
     }
     bar(v,w,room)
     let p = &v.player
+    if player.music(p) {
+        let song = layouts.Screen { id:Id.Movie,icon:icons.Icon.Music,title:kit.text(w,v.title[..str_len(&v.title)]) }
+        layouts.screen(w,*room,&song)
+        return
+    }
     let picture = view.image_draw_rect(*room,p.width,p.height,view.ImageFit.Contain)
     layouts.ground(w,*room,layouts.Ground { tone:layouts.Tone.Deep })
     kit.stage_background(&v.screen.stage,w.theme.deep)

@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Crisp
-GenericName=Image Viewer and Video Player
-Comment=Browse pictures and play local videos
+GenericName=Image Viewer and Media Player
+Comment=Browse pictures and play local videos and music
 Exec=lopix-crisp -- %F
 Icon=org.lopix.Crisp
 Terminal=false
-Categories=AudioVideo;Player;
-Keywords=photo;picture;image;zoom;animation;video;movie;recording;
-MimeType=image/png;image/jpeg;image/gif;image/webp;image/svg+xml;video/mp4;video/x-m4v;video/quicktime;video/x-matroska;video/webm;
+Categories=AudioVideo;Audio;Video;Player;
+Keywords=photo;picture;image;zoom;animation;video;movie;recording;music;song;audio;mp3;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/svg+xml;video/mp4;video/x-m4v;video/quicktime;video/x-matroska;video/webm;audio/mpeg;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/x-flac+ogg;audio/vnd.wave;audio/x-wav;audio/mp4;audio/x-m4b;audio/aac;audio/x-matroska;
 StartupWMClass=org.lopix.Crisp

@@ -101,7 +101,7 @@ fn display(m: *Model, w: *kit.Window) {
     m.original = Format.Unknown
     controls.close(&m.video,w)
     recycle.capture(path,&m.source)
-    if seq.video(path[..str_len(path)]) {
+    if seq.playable(path[..str_len(path)]) {
         slide(m,w,false)
         kit.close_image(&m.image)
         controls.open(&m.video,w,path,stage_event,m as *void)
@@ -298,7 +298,7 @@ fn logo(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
 fn empty(w: *kit.Window, undo: bool) {
     let g = kit.gap(w)
     let h = kit.line(w)
-    let title = "Open a picture or video"
+    let title = "Open a picture, video or song"
     let note = "You can also drop files here."
     let size = 2*h-g
     var r = w.area
@@ -361,7 +361,7 @@ fn view(data: *void, w: *kit.Window) {
     if !full { toolbar(m,w,&room,info) }
     var problem: *const u8
     var title = "Crisp can’t open this picture"
-    if m.video.active { problem = controls.error(&m.video); title = "Crisp can’t play this video" }
+    if m.video.active { problem = controls.error(&m.video); title = "Crisp can’t play this file" }
     else if info.why != Why.None && !info.there && !info.loading { problem = why(info.why) }
     if problem != null {
         let buttons = [layouts.Button { id:Id.Retry,name:"Open another file…",primary:true }]
@@ -384,10 +384,13 @@ fn view(data: *void, w: *kit.Window) {
 
 fn ask(w: *kit.Window) {
     let accepted = ["image/png","image/jpeg","image/gif","image/webp","image/svg+xml",
-        "video/mp4","video/x-m4v","video/x-matroska","video/webm","video/quicktime"]
-    let types = [FileType { name:"Pictures and videos",mimes:accepted[..] },
-        FileType { name:"Pictures",mimes:accepted[..5] },FileType { name:"Videos",mimes:accepted[5..] }]
-    let spec = kit.FileAsk { title:"Open pictures or videos",many:true,types:types[..] }
+        "video/mp4","video/x-m4v","video/x-matroska","video/webm","video/quicktime",
+        "audio/mpeg","audio/flac","audio/ogg","audio/x-vorbis+ogg","audio/x-opus+ogg","audio/x-flac+ogg",
+        "audio/vnd.wave","audio/x-wav","audio/mp4","audio/x-m4b","audio/aac","audio/x-matroska"]
+    let types = [FileType { name:"Pictures, videos and music",mimes:accepted[..] },
+        FileType { name:"Pictures",mimes:accepted[..5] },FileType { name:"Videos",mimes:accepted[5..10] },
+        FileType { name:"Music",mimes:accepted[10..] }]
+    let spec = kit.FileAsk { title:"Open pictures, videos or music",many:true,types:types[..] }
     kit.open_file(w,Id.Opening,&spec)
 }
 fn path_panel(m: *Model, w: *kit.Window) {
@@ -400,7 +403,7 @@ fn path_panel(m: *Model, w: *kit.Window) {
     let panel = Box { x:(w.area.w-wide)/2,y:(w.area.h-high)/2,w:wide,h:high }
     if !kit.question_panel(w,Id.Path,panel) { return }
     var room = Box { x:panel.x+2*g,y:panel.y+g,w:wide-4*g,h:high-3*g }
-    kit.heading(w,Id.Head,kit.cut_top(w,&room,h),"Open a picture or video")
+    kit.heading(w,Id.Head,kit.cut_top(w,&room,h),"Open a picture, video or song")
     let spec = fields.FieldSpec { key:kit.key(Id.Field,1),name:"Path of the file",placeholder:"/path/to/picture.jpg",error:m.wrong }
     kit.field_as(w,kit.cut_top(w,&room,h),spec,&m.field)
     var buttons = kit.cut_bottom(w,&room,h)
@@ -439,12 +442,15 @@ fn information(m: *Model, w: *kit.Window) {
         let p = &m.video.player
         var label: [192]u8
         var t = txt.Text { at:&label,room:192 }
-        words.count(&t,p.width); txt.add(&t," × "); words.count(&t,p.height)
-        let format = seq.movie_type(seq.ending(path[..str_len(path)]))
-        if format != null { txt.add(&t,"     "); txt.add(&t,format) }
-        txt.add(&t,"     "); controls.time(&t,p.duration)
+        let ext = seq.ending(path[..str_len(path)])
+        var format = seq.movie_type(ext)
+        if format == null { format = seq.music_type(ext) }
+        if p.width > 0 { words.count(&t,p.width); txt.add(&t," × "); words.count(&t,p.height); txt.add(&t,"     ") }
+        if format != null { txt.add(&t,format); txt.add(&t,"     ") }
+        controls.time(&t,p.duration)
         txt.add(&t,"     "); txt.add(&t,&m.size)
-        if p.has_audio { txt.add(&t,"\nVideo and audio") } else { txt.add(&t,"\nVideo only") }
+        if p.width == 0 { txt.add(&t,"\nAudio only") }
+        else if p.has_audio { txt.add(&t,"\nVideo and audio") } else { txt.add(&t,"\nVideo only") }
         if p.warning != null { txt.add(&t,"\n"); txt.add(&t,p.warning) }
         txt.add(&t,"\n")
         body = layouts.join(w,&label,&safe)
@@ -621,7 +627,10 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             }
         }
         kit.ActionKind.Timer => {
-            if a.id == controls.Id.Poll { controls.poll(&m.video,w,false) }
+            if a.id == controls.Id.Poll {
+                controls.poll(&m.video,w,false)
+                if controls.over(&m.video) && !thread_valid(m.worker) { step(m,w,1) }
+            }
             if a.id == Id.Refresh { discover(m,w) }
             if a.id == Id.Tick && m.slideshow {
                 if !kit.image_info(&m.image).loading && !kit.panel_open(w,Id.Path) &&
