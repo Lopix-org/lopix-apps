@@ -1,0 +1,49 @@
+// A selection owns its path and the descriptor until the window takes it.
+// Opening the parent for Trash, the regular-file checks and the final name
+// check all belong on the reader, including when the file is a movie.
+import std.mem
+import crisp.recycle as recycle
+import lopix.pictures.decoder as decoder
+import lopix.pictures.kinds
+import shared.apps as apps
+import shared.disk as disk
+import shared.names as names
+
+struct File {
+    generation: i64, path: names.Path, source: recycle.Original,
+    fd: i64, why: Why, size: i64,
+    app: apps.App, launched: bool,
+}
+fn new_file(path: *const u8, generation: i64) -> *File {
+    if path == null { return null }
+    let q = heap_alloc_zeroed(sizeof(File)) as *File
+    if q == null { return null }
+    names.path_set(&q.path,path[..str_len(path)])
+    if q.path.cut { heap_free(q as *u8); return null }
+    q.generation = generation
+    q.fd = -1
+    q.size = -1
+    return q
+}
+fn release(data: *void) {
+    let q = data as *File
+    if q.fd >= 0 { disk.shut(q.fd) }
+    heap_free(q as *u8)
+}
+fn read(data: *void, stop: *const bool) {
+    let q = data as *File
+    recycle.capture(&q.path.text,&q.source)
+    if @atomic_load(stop,acquire) { return }
+    q.fd = decoder.picture_open(&q.path.text,&q.why)
+    var info: disk.Info
+    q.source.valid = q.source.valid && q.fd >= 0 && disk.look_at(q.fd,&info) == 0 && recycle.unchanged(&q.source.file,&info)
+    if disk.look(disk.HERE,&q.path.text,true,&info) == 0 && info.kind == disk.Kind.File {
+        q.source.valid = q.source.valid && recycle.unchanged(&q.source.file,&info)
+        q.size = info.size
+    } else { q.source.valid = false }
+}
+fn launch(data: *void, stop: *const bool) {
+    let q = data as *File
+    let paths = [&q.path.text as *const u8]
+    if !@atomic_load(stop,acquire) { q.launched = apps.launch(&q.app.id,paths[..]) }
+}

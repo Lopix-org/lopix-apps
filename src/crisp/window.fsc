@@ -6,6 +6,7 @@ import std.sync
 import crisp.about as about
 import crisp.controls as controls
 import crisp.others as others
+import crisp.opening as opening
 import crisp.recycle as recycle
 import crisp.rotate as rotate
 import crisp.sequence as seq
@@ -27,10 +28,9 @@ import lopix.ui.commands
 import lopix.ui.fields as fields
 import lopix.ui.menu
 import lopix.ui.push_button as push
-import shared.apps as apps
+import shared.background as bg
 import shared.bag
 import shared.brand as brand
-import shared.disk as disk
 import shared.names as names
 import shared.text as txt
 import shared.watch as watch
@@ -40,11 +40,12 @@ enum Id {
     Picture = 1, Open, Previous, Next, Position, Smaller, Zoom, Larger, Information, Full, More,
     Status, Empty, Copy, Reveal, Animation, Actual, Fit, Close, Retry, Opening, Details,
     Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick, Right, Left,
-    Trash, Undo, Recycled, Applications,
+    Trash, Undo, Recycled, Applications, Opened, Launched,
 }
 struct Model {
     viewer: viewer.Viewer, image: images.ImageState, video: controls.Video,
     name: [1024]u8, title: [1100]u8, size: [64]u8, field: fields.FieldState, wrong: *const u8,
+    reader: *bg.Lane, launches: *bg.Lane, generation: i64,
     lookup: others.Worker, choices: others.List, offered: bool, slideshow: bool, original: Format,
     source: recycle.Original, undo: recycle.Receipt, job: recycle.Job, worker: Thread,
 }
@@ -90,6 +91,7 @@ fn applications(data:*void) {
 }
 fn display(m: *Model, w: *kit.Window) {
     let path = seq.current(&m.viewer.list)
+    m.generation += 1
     m.choices.count = 0
     m.offered = false
     if path != null { others.start(&m.lookup,others.discover,applications,w as *void) }
@@ -109,26 +111,41 @@ fn display(m: *Model, w: *kit.Window) {
     kit.close_notice(w)
     m.original = Format.Unknown
     controls.close(&m.video,w)
-    recycle.capture(path,&m.source)
-    if seq.playable(path[..str_len(path)]) {
-        slide(m,w,false)
-        kit.close_image(&m.image)
-        controls.open(&m.video,w,path,stage_event,m as *void)
-    } else {
-        kit.show_image(&m.image,path)
-        kit.focus(w,Id.Picture)
-    }
     m.size[0] = 0
-    var info: disk.Info
-    if m.source.valid && !m.video.active {
-        m.source.valid = m.image.source > 0 && disk.look_at(m.image.source-1,&info) == 0 && recycle.unchanged(&m.source.file,&info)
+    m.source.valid = false
+    // Keep the last frame during a picture change. No decoder can start
+    // until the reader supplies the actual descriptor.
+    images.show_file(&m.image,-1,Why.None)
+    if seq.playable(path[..str_len(path)]) { slide(m,w,false) }
+    else { kit.focus(w,Id.Picture) }
+    let q = opening.new_file(path,m.generation)
+    if q == null || !bg.send(&m.reader,w,Id.Opened,bg.Item { data:q as *void,key:1,
+        work:opening.read,apply:opened,drop:opening.release }) {
+        images.show_file(&m.image,-1,Why.NoHelper)
     }
-    if disk.look(disk.HERE,path,true,&info) == 0 && info.kind == disk.Kind.File {
-        m.source.valid = m.source.valid && recycle.unchanged(&m.source.file,&info)
-        var label = txt.Text { at:&m.size,room:64 }
-        words.size(&label,info.size)
-    } else { m.source.valid = false }
     if m.slideshow { slide(m,w,true) }
+}
+fn opened(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *Model
+    let q = data as *opening.File
+    if m.generation != q.generation { return }
+    m.source = q.source
+    if q.size >= 0 {
+        var label = txt.Text { at:&m.size,room:64 }
+        words.size(&label,q.size)
+    }
+    if seq.playable(q.path.text[..q.path.len]) {
+        kit.close_image(&m.image)
+        controls.open(&m.video,w,&q.path.text,q.fd,stage_event,m as *void)
+    } else {
+        images.show_file(&m.image,q.fd,q.why)
+        q.fd = -1
+    }
+}
+fn launched(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *Model
+    let q = data as *opening.File
+    if m.generation == q.generation && !q.launched { kit.notice(w,0,"Could not open the other application.",null) }
 }
 fn step(m: *Model, w: *kit.Window, delta: i64) {
     if seq.move(&m.viewer.list,delta) { display(m,w) }
@@ -574,8 +591,11 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Reveal => { kit.show_in_folder(w,Id.Reveal,seq.current(&m.viewer.list)) }
         Id.More => { more(m,w,false) }
         Id.With => {
-            let paths = [seq.current(&m.viewer.list)]
-            if m.offered && a.row > 0 && a.row <= m.choices.count && !apps.launch(&m.choices.items[a.row-1].id,paths[..]) {
+            if !m.offered || a.row < 1 || a.row > m.choices.count { return }
+            let q = opening.new_file(seq.current(&m.viewer.list),m.generation)
+            if q != null { q.app = m.choices.items[a.row-1] }
+            if q == null || !bg.send(&m.launches,w,Id.Launched,bg.Item { data:q as *void,
+                work:opening.launch,apply:launched,drop:opening.release }) {
                 kit.notice(w,0,"Could not open the other application.",null)
             }
         }
@@ -597,6 +617,8 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             }
         }
         kit.ActionKind.Stop => {
+            bg.close(&m.reader)
+            bg.close(&m.launches)
             others.close(&m.lookup)
             if thread_valid(m.worker) { let _ = thread_join(&m.worker) }
             kit.unwatch(w,Id.Folder)
@@ -629,6 +651,8 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Context => { more(m,w,true) }
         kit.ActionKind.Undo => { if a.id == Id.Undo { change_file(m,w,true) } }
         kit.ActionKind.Message => {
+            if a.id == Id.Opened { bg.drain(m.reader,w,data) }
+            if a.id == Id.Launched { bg.drain(m.launches,w,data) }
             if a.id == Id.Applications {
                 if others.take(&m.lookup,&m.choices) {
                     for i in 0..m.choices.count { kit.row_picture(w,&m.choices.images[i]) }

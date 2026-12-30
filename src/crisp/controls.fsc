@@ -136,7 +136,7 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
     }
     if delay >= 0 { kit.after(w,Id.Poll,delay) } else { kit.cancel(w,Id.Poll) }
 }
-fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
+fn open(v: *Video, w: *kit.Window, path: *const u8, fd: i64, hear: Hear, data: *void) {
     v.active = true
     v.warned = false
     v.target = -1
@@ -145,7 +145,7 @@ fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
     words.last_name(path,v.title[..])
     let spec = StageSpec { name:"Video",background:w.theme.deep,hear:hear,data:data }
     if !kit.open_stage(w,&v.screen.stage,&spec) { v.screen.failed = true; return }
-    player.open(&v.player,path)
+    player.open_file(&v.player,fd)
     v.player.staged = true
     if v.kept { v.player.volume = v.volume; v.player.muted = v.muted }
     poll(v,w,true)

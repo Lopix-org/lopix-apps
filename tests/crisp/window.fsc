@@ -22,6 +22,7 @@ import lopix.pictures.kinds
 import lopix.theme.index
 import lopix.ui.commands
 import shared.text as txt
+import shared.background as bg
 
 const ESCAPE = 0xff1bu32
 var app: kit.App
@@ -93,7 +94,16 @@ fn picture(name: *const u8) {
     txt.add(&p,out); txt.add(&p,"/"); txt.add(&p,name); txt.add(&p,".png")
     t.check(trial.picture(w,&path),"picture")
 }
+fn drain(q: *bg.Lane) {
+    for i in 0..5000 {
+        rounds.messages(&app)
+        if !bg.busy(q) { break }
+        os_sleep_ms(1)
+    }
+    t.check(!bg.busy(q) && trial.settle(w),"file worker delivered its result")
+}
 fn opened(path: *const u8) -> bool {
+    drain(m.reader)
     let name = seq.current(&m.viewer.list)
     return name != null && str_equal(name,path) && trial.wait_images(w)
 }
@@ -112,7 +122,9 @@ fn files_and_controls() {
     t.check(trial.picture(w,files.CABIN),"create a PNG in the test folder")
     trial.click(w,window.Id.Open,1)
     t.check(trial.answer_file(w,kit.FileEnd.Picked,one[..]),"click Open, choose one picture")
-    t.check(opened(files.LAKE) && str_equal(&m.title,"North shore.svg — Crisp"),"immediate title")
+    t.check(m.image.source == 0 && !m.source.valid && str_equal(&m.title,"North shore.svg — Crisp"),
+        "title is immediate but file and Trash identity require a worker result")
+    t.check(opened(files.LAKE),"picture opens")
     let info = kit.image_info(&m.image)
     t.check(info.there && info.fit && info.format == Format.Svg && info.wide == 1200 && info.high == 640,"drawing fits")
     t.check(trial.ring(w,window.Id.Refresh),"discover neighbors after opening")
@@ -139,6 +151,11 @@ fn files_and_controls() {
         "More uses the prepared application list even before its notice arrives")
     picture("crisp-menu")
     trial.key(w,ESCAPE,0)
+    let with = kit.Action { kind:kit.ActionKind.Press,id:window.Id.With,row:1 }
+    window.press(&m,w,&with)
+    t.check(trial.message(w) == null,"the click does not resolve or launch the missing desktop entry inline")
+    drain(m.launches)
+    t.check(trial.message(w) != null,"a failed launch reports the problem")
     trial.click(w,window.Id.Larger,1)
     t.check(trial.wait_images(w) && !kit.image_info(&m.image).fit,"zoom in")
     t.check(trial.pinch(w,window.Id.Picture,3.0) && trial.wait_images(w),"pinch")
@@ -233,6 +250,7 @@ fn drop_and_recover() {
 }
 // Wait for the worker and the kit, including a change in device size while paused.
 fn frame() -> bool {
+    drain(m.reader)
     let v = &m.video
     let end = kit.now()+5000
     while v.active && kit.now() < end {
@@ -322,6 +340,8 @@ fn videos() {
     let bad = [files.BROKEN,files.LAKE]
     t.check(trial.drop(w,0,0,bad[..],""[..],kit.DropKind.Copy),"drop a damaged movie")
     let v = &m.video
+    t.check(!v.active && !m.source.valid,"the click does not open a movie or probe its parent")
+    drain(m.reader)
     var watched = false
     for q in app.rounds.watches { if q.window == w && q.fd == v.player.session.socket { watched = true } }
     t.check(watched,"watch worker replies while opening")
@@ -442,10 +462,11 @@ fn main(argc: i64, argv: **u8) -> i64 {
     p.style = &style
     w = trial.open(&app,&p,&m,p.width*scale/100,p.height*scale/100)
     if w == null { return 1 }
-    defer trial.close(w)
     files_and_controls()
     drop_and_recover()
     videos()
     trash_and_undo()
+    trial.close(w)
+    t.check(bg.wait_for_all(5000),"Crisp workers exited")
     return t.result()
 }

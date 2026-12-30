@@ -4,6 +4,8 @@
 import std.math
 import std.os
 import lopix.media.channel as ch
+import lopix.pictures.decoder as decoder
+import lopix.pictures.kinds as pictures
 import lopix.media.worker as worker
 import lopix.media.speaker as sound
 
@@ -30,10 +32,16 @@ fn close(p:*Player) {
     *p = Player {}
 }
 fn open(p:*Player, path:*const u8) {
+    var why: pictures.Why
+    let fd = decoder.picture_open(path,&why)
+    open_file(p,fd)
+    if fd >= 0 { let _ = os_close(fd) }
+}
+fn open_file(p:*Player, fd:i64) {
     close(p)
     p.volume = 100
     p.generation = 1
-    p.playing = ch.open(&p.session,path)
+    p.playing = ch.open_file(&p.session,fd)
     if !p.playing { p.error = "Crisp couldn't open this file. Check the file and its permissions." }
 }
 fn seeking(p:*Player) {

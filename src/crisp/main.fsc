@@ -1,5 +1,6 @@
 // A second launch gets its own window, with its own file selection.
 import std.io
+import shared.background as bg
 import std.mem
 import crisp.about as about
 import crisp.player as player
@@ -22,5 +23,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         else if argv[1][0] == '-' { io_eprintln("lopix-crisp: unknown option. Use -- before a file name that starts with a dash."); return 2 }
     }
     let p = window.program()
-    return kit.run(&p,&model,(argv as **const u8)[first..n])
+    let code = kit.run(&p,&model,(argv as **const u8)[first..n])
+    if !bg.wait_for_all(2000) { @syscall(231,code) }
+    return code
 }
