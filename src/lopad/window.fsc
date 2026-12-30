@@ -12,6 +12,7 @@ import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopad.says as says
 import lopad.settings as settings
+import lopad.snapshot as snapshot
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.app.rules as rules
@@ -457,19 +458,11 @@ fn save_with_form(m: *Model, w: *kit.Window, t: *Tab, over: bool, form: codec.Fo
     // Seal the current undo step so further typing while saving cannot merge into it.
     t.text.sealed = true
     let rev = t.text.revision
-    var bytes = doc.whole(&t.text)
-    if bytes.at == null {
-        t.goal.path[0] = 0
-        t.ban = Ban.Failed
-        t.error = disk.NO_MEMORY
-        stop_leaving(m)
-        return false
-    }
     t.op_gen += 1
     t.save_gen += 1
     let j = io.new_job(io.Kind.Save,t.row,t.save_gen)
-    if j == null {
-        codec.free_bytes(&bytes)
+    if j == null || !snapshot.take(&t.text.store,&j.pieces) {
+        io.free_job(j)
         t.goal.path[0] = 0
         t.ban = Ban.Failed
         t.error = disk.NO_MEMORY
@@ -478,7 +471,6 @@ fn save_with_form(m: *Model, w: *kit.Window, t: *Tab, over: bool, form: codec.Fo
     }
     j.d = t.d
     j.d.form = form
-    j.text = bytes
     j.saved_rev = rev
     j.over = over
     keeper.hold_keeper(m.keep)
@@ -549,19 +541,11 @@ fn save_as(m: *Model, w: *kit.Window, t: *Tab, goal: *const Goal) {
     if t.saving { return }
     t.text.sealed = true
     let rev = t.text.revision
-    var bytes = doc.whole(&t.text)
-    if bytes.at == null {
-        t.ban = Ban.Failed
-        t.error = disk.NO_MEMORY
-        t.goal = *goal
-        stop_leaving(m)
-        return
-    }
     t.op_gen += 1
     t.save_gen += 1
     let j = io.new_job(io.Kind.SaveAs,t.row,t.save_gen)
-    if j == null {
-        codec.free_bytes(&bytes)
+    if j == null || !snapshot.take(&t.text.store,&j.pieces) {
+        io.free_job(j)
         t.ban = Ban.Failed
         t.error = disk.NO_MEMORY
         t.goal = *goal
@@ -571,7 +555,6 @@ fn save_as(m: *Model, w: *kit.Window, t: *Tab, goal: *const Goal) {
     j.d = t.d
     j.d.form = goal.form
     j.goal = *goal
-    j.text = bytes
     j.saved_rev = rev
     keeper.hold_keeper(m.keep)
     keeper.hold_seat(m.keep,t.copy)
@@ -671,7 +654,10 @@ fn keep_copies(m: *Model, w: *kit.Window) {
         if !t.fresh { continue }
         t.fresh = false
         if !must_ask(t) { continue }
-        if keeper.keep(m.keep,t.copy,&t.d,&t.text,false) != 0 { warn(m,w) }
+        if keeper.keep(m.keep,t.copy,&t.d,&t.text,false) != 0 {
+            warn(m,w)
+            t.fresh = kit.after(w,Id.KeepCopies,2000+text_size(&t.text)/20000)
+        }
     }
     // When the message of the thread did not get through.
     if keeper.failed(m.keep) != 0 { warn(m,w) }

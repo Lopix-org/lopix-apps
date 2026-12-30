@@ -1,0 +1,43 @@
+// A private list of immutable byte ranges. A reader can outlive the tab,
+// the undo history, and the store itself. Never share a mutable TextState.
+import std.mem
+import lopad.codec as codec
+import lopix.ui.text_store
+
+struct Range { at: *const u8, len: i64, block: *StoreBlock }
+struct Snapshot { list: *Range, count: i64, len: i64 }
+
+fn take(store: *const TextStore, out: *Snapshot) -> bool {
+    if store.len < 0 || store.len > STORE_LIMIT { return false }
+    out.len = store.len
+    if store.count == 0 { return true }
+    let list = store_memory(store.count*sizeof(Range)) as *Range
+    if list == null { return false }
+    out.list = list
+    for &p in store.list[..store.count] {
+        // In a loaded file thousands of pieces can share one block.
+        if out.count > 0 {
+            let prev = &list[out.count-1]
+            if prev.block == p.block && prev.at+prev.len == p.ptr { prev.len += p.len; continue }
+        }
+        store_retain(p.block)
+        list[out.count] = Range { at:p.ptr,len:p.len,block:p.block }
+        out.count += 1
+    }
+    return true
+}
+fn release(s: *Snapshot) {
+    for &r in s.list[..s.count] { store_release(r.block) }
+    if s.list != null { heap_free(s.list as *u8) }
+    *s = Snapshot {}
+}
+// Only the writer needs contiguous bytes. Release the ranges before encoding.
+fn read(s: *Snapshot, out: *codec.Bytes) -> bool {
+    let buf = codec.new_bytes(s.len+1)
+    if buf == null { return false }
+    var n = 0
+    for &r in s.list[..s.count] { mem_copy_bytes(buf+n,r.at,r.len); n += r.len }
+    *out = codec.Bytes { at:buf,len:n }
+    release(s)
+    return true
+}

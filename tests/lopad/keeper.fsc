@@ -97,6 +97,12 @@ fn typing() {
     // All of this returns while it does.
     t.check(write_down("two") == 0 && write_down("three") == 0,"typing goes on")
     t.check(did(rescue.Step.Write) == 1 && mine == 0,"nothing was written here")
+    mutex_lock(&k.lock)
+    let flat = p.snap.text.at != null
+    mutex_unlock(&k.lock)
+    t.check(!flat,"the queued revision has no whole-text allocation")
+    // The window can even replace the entire store before the copy is read.
+    t.check(text_load(&s,"replacement"[..]),"release original store")
     open_drive(); calm()
     t.check(did(rescue.Step.Done) == 2,"a newer text takes the place of the one that waits")
     over()
@@ -173,18 +179,19 @@ fn waiting() {
 }
 fn let_go(x: *void) -> *void { later(x); return null }
 fn trouble() {
-    // No thread, and no memory while one hangs: as if there was no thread.
+    // Neither a missing thread nor an allocation failure may run disk I/O inline.
     fresh()
     keeper.no_thread = true
-    t.check(write_down("one") == 0 && mine > 0 && did(rescue.Step.Done) == 1,"without a thread it is written at once")
+    t.check(write_down("one") != 0 && mine == 0,"no worker reports failure without a synchronous write")
     keeper.drop(&k,p)
-    t.check(did(rescue.Step.Drop) == 1,"and dropped")
+    t.check(mine == 0,"drop does not fall back to the window either")
     keeper.no_thread = false
     t.check(write_down("two") == 0,"the thread is there now"); calm()
     t.check(k.runs,"it runs")
-    let before = mine
     rescue.no_room = 1
-    t.check(write_down("three") == 0 && mine > before && did(rescue.Step.Done) == 3,"short of memory it is written at once")
+    t.check(write_down("three") == 0,"retry a transient allocation failure")
+    calm()
+    t.check(mine == 0 && did(rescue.Step.Done) == 2,"low memory does not force an inline write")
     // A text that waits is not lost when there is no memory for the newer one.
     close_drive(rescue.Step.Settle)
     let _ = write_down("four"); t.check(hangs(),"hangs")

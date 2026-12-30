@@ -6,6 +6,7 @@ import std.math
 import std.mem
 import std.os
 import lopad.codec as codec
+import lopad.snapshot as snapshot
 import lopad.document as doc
 import lopix.ui.text_edit
 import lopix.ui.text_store
@@ -22,8 +23,9 @@ struct Head {
     at: i64,
     known: disk.Info, mark: u64, form: codec.Form, path: [doc.PATH]u8,
 }
-// A text as it was at one moment, for put. Without one, text.at is null.
-struct Snap { head: Head, text: codec.Bytes, revision: i64 }
+// A nonempty header also distinguishes an empty text from no request.
+// Only the writer materializes text, after removing this entry from the queue.
+struct Snap { head: Head, pieces: snapshot.Snapshot, text: codec.Bytes, revision: i64 }
 struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8 }
 
 // Tests stop here, or end the program. Called on the thread that writes, before each step.
@@ -76,19 +78,25 @@ fn make_head(d: *const doc.Document, len: i64) -> Head {
     mem_copy_bytes(&h.magic,"lopad 1\n",8)
     return h
 }
-// The text as it is now. Touches no file. For codec.free_bytes after put.
+// The text as it is now. Touches no file. For release after put.
 fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
     *s = Snap {}
     if no_room > 0 { no_room -= 1; return disk.NO_MEMORY }
     if text_size(t) > STORE_LIMIT { return disk.TOO_LARGE }
-    s.text = doc.whole(t)
+    if !snapshot.take(&t.store,&s.pieces) { return disk.NO_MEMORY }
     s.revision = t.revision
-    if s.text.at == null { return disk.NO_MEMORY }
-    s.head = make_head(d,s.text.len)
+    s.head = make_head(d,s.pieces.len)
     return 0
 }
 // Writes it, and waits for the drive. Replaces the copy of before only when it is complete.
-fn put(c: *Copy, s: *Snap) -> i64 { return put_bytes(c,&s.head,s.text.at[..s.text.len],s.revision) }
+fn put(c: *Copy, s: *Snap) -> i64 {
+    if !snapshot.read(&s.pieces,&s.text) { return disk.NO_MEMORY }
+    return put_bytes(c,&s.head,s.text.at[..s.text.len],s.revision)
+}
+fn release(s: *Snap) {
+    snapshot.release(&s.pieces)
+    codec.free_bytes(&s.text)
+}
 fn put_bytes(c: *Copy, head: *Head, text: []const u8, revision: i64) -> i64 {
     at_step(Step.Write)
     c.revision = 0
@@ -156,7 +164,7 @@ fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
     var s: Snap
     var e = take(d,t,&s)
     if e == 0 { e = put(c,&s) }
-    codec.free_bytes(&s.text)
+    release(&s)
     return e
 }
 fn now() -> i64 { var p: disk.Pair; @syscall(228,0,&p); return p.sec }

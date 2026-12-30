@@ -9,6 +9,7 @@ import lopad.about as about
 import lopad.codec as codec
 import lopad.document as doc
 import lopad.keeper as keeper
+import lopad.snapshot as snapshot
 import lopad.settings as settings
 import lopix.files.handlers as handlers
 import shared.background as bg
@@ -33,7 +34,7 @@ struct Job {
     d: doc.Document,
     orig_mark: u64,
     orig_path: [doc.PATH]u8,
-    text: codec.Bytes,
+    text: codec.Bytes, pieces: snapshot.Snapshot,
     saved_rev: i64,
     over: bool,
     goal: Goal,
@@ -106,6 +107,7 @@ fn release_keeper_refs(j: *Job) {
 fn free_job(j: *Job) {
     if j == null { return }
     codec.free_bytes(&j.text)
+    snapshot.release(&j.pieces)
     release_keeper_refs(j)
     watch.close_watch(&j.watch)
     heap_free(j as *u8)
@@ -300,6 +302,11 @@ fn run_job(j: *Job) {
         }
         Kind.Watch => { let _ = watch.watch_folder(&j.watch,&j.path) }
         Kind.Save,Kind.SaveAs => {
+            if !snapshot.read(&j.pieces,&j.text) {
+                j.err = disk.NO_MEMORY
+                release_keeper_refs(j)
+                return
+            }
             if j.keep != null && j.seat != null {
                 j.err = keeper.ensure(j.keep,j.seat,&j.d,j.text.at[..j.text.len],j.saved_rev)
                 release_keeper_refs(j)

@@ -2,11 +2,10 @@
 // drive. Every tab has a seat. A newer text takes the place of one that waits there.
 // A drop comes before the text that waits and after the one that is being written, so
 // that nothing brings back what was dropped.
-// Whoever has to wait, as saving does, writes itself what is still waiting. The same
-// happens when there is no thread or no memory for the text.
+// Only explicit synchronous callers (including final shutdown) settle work
+// themselves. Ordinary typing never waits for the writer or the drive.
 import std.mem
 import std.sync
-import lopad.codec as codec
 import lopad.document as doc
 import lopad.rescue as rescue
 import lopix.ui.text_edit
@@ -69,22 +68,20 @@ fn new_seat(to: **Seat) -> bool { *to = heap_alloc_zeroed(sizeof(Seat)) as *Seat
 // Else only an error that is known at once, later ones go to tell.
 fn keep(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState, now: bool) -> i64 {
     var s: rescue.Snap
-    var direct = now
+    // Keep the previous revision queued if we cannot retain this one.
     if rescue.take(d,t,&s) != 0 {
-        // Writing what waits gives its memory back, and is better than no copy at all.
-        let _ = settle(k,p)
         let e = rescue.take(d,t,&s)
         if e != 0 { return e }
-        direct = true
     }
+    if !now && !start(k) { rescue.release(&s); return disk.NO_MEMORY }
     mutex_lock(&k.lock)
     var old = p.snap
     p.snap = s
     p.result = 0
     enqueue(k,p)
     mutex_unlock(&k.lock)
-    codec.free_bytes(&old.text)
-    if !direct && start(k) { return 0 }
+    rescue.release(&old)
+    if !now { return 0 }
     let e = settle(k,p)
     if e != 0 { return e }
     // The thread may have been quicker. Then settle only waited for it.
@@ -110,8 +107,10 @@ fn drop(k: *Keeper, p: *Seat) {
     p.snap = rescue.Snap {}
     if any { p.drop = true; enqueue(k,p) }
     mutex_unlock(&k.lock)
-    codec.free_bytes(&old.text)
-    if any && !start(k) { let _ = settle(k,p) }
+    rescue.release(&old)
+    if any {
+        if k.ending { let _ = settle(k,p) } else { let _ = start(k) }
+    }
 }
 // Returns when nothing of this seat waits or is being written. The result is that of
 // what was still waiting.
@@ -151,7 +150,7 @@ fn ensure(k: *Keeper, p: *Seat, d: *const doc.Document, text: []const u8, revisi
     mutex_unlock(&k.lock)
     var e = 0
     if away { rescue.drop(&p.copy) }
-    if queued.text.at != null && queued.revision > revision {
+    if queued.head.size != 0 && queued.revision > revision {
         e = rescue.put(&p.copy,&queued)
     } else if !away && rescue.holds_snap(&p.copy,d,revision,text.len) {
         e = 0
@@ -161,7 +160,7 @@ fn ensure(k: *Keeper, p: *Seat, d: *const doc.Document, text: []const u8, revisi
         var h = rescue.make_head(d,text.len)
         e = rescue.put_bytes(&p.copy,&h,text,revision)
     }
-    codec.free_bytes(&queued.text)
+    rescue.release(&queued)
     mutex_lock(&k.lock)
     p.running = false
     if p.drop { e = 0 }
@@ -275,8 +274,8 @@ fn run(k: *Keeper, p: *Seat) -> i64 {
     mutex_unlock(&k.lock)
     var e = 0
     if away { rescue.drop(&p.copy) }
-    if s.text.at != null { e = rescue.put(&p.copy,&s) }
-    codec.free_bytes(&s.text)
+    if s.head.size != 0 { e = rescue.put(&p.copy,&s) }
+    rescue.release(&s)
     mutex_lock(&k.lock)
     p.running = false
     // Nobody wants that text any more.
@@ -291,6 +290,6 @@ fn run(k: *Keeper, p: *Seat) -> i64 {
 }
 fn free_seat(@consume p: *Seat) {
     rescue.let_go(&p.copy)
-    codec.free_bytes(&p.snap.text)
+    rescue.release(&p.snap)
     heap_free(p as *u8)
 }
