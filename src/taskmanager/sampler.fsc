@@ -15,6 +15,7 @@ import lopix.system.processes as programs
 import lopix.system.reading as r
 import lopix.x11.clients as clients
 import lopix.x11.core as x11
+import shared.names as clean
 import shared.text as txt
 import taskmanager.computer as computer
 import taskmanager.ledger as ledger
@@ -44,7 +45,28 @@ struct Row {
     // The place of its window in the list of windows, or -1.
     window: i64,
 }
+// A bounded cache for one desktop-entry refresh interval, including misses.
+// The displayed snapshot owns the strings, never pointers into libc or NSS.
+const USERS = 64
+struct User { id: i64, name: [96]u8 }
+struct Users { list: [USERS]User, count: i64 }
+struct Passwd { name: *const u8, word: *const u8, uid: u32, gid: u32, gecos: *const u8, home: *const u8, shell: *const u8 }
+extern "libc.so.6" fn getpwuid_r(id: u32, value: *Passwd, buf: *u8, room: u64, out: **Passwd) -> i32
+fn remember_user(u: *Users, id: i64) {
+    if id < 0 || u.count == USERS { return }
+    for &q in u.list[..u.count] { if q.id == id { return } }
+    let q = &u.list[u.count]
+    u.count += 1
+    *q = User { id:id }
+    var buf: [16384]u8
+    var value: Passwd
+    var p: *Passwd
+    if getpwuid_r(id as u32,&value,&buf,16384,&p) == 0 && p != null && p.name != null {
+        clean.shown(p.name[..str_len(p.name)],q.name[..])
+    }
+}
 struct Snapshot {
+    users: Users,
     number: i64, at: i64,
     // False for the first one after a start or a pause: then nothing has a rate.
     rates: bool,
@@ -61,6 +83,7 @@ struct Snapshot {
 }
 struct Game { number: [16]u8, name: [96]u8 }
 struct Sampler {
+    users: Users,
     life: *bg.Life,
     lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64,
     want: Want,
@@ -303,6 +326,7 @@ fn listed(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot)
     let b = &s.book.now
     if s.named == 0 || now-s.named >= NAMES_NS {
         s.named = now
+        s.users.count = 0
         let stamp = changed_at()
         if stamp != s.stamp || s.entries.count == 0 { s.stamp = stamp; names.read(&s.entries) }
     }
@@ -324,6 +348,11 @@ fn listed(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot)
     games(s)
     out.app_count = s.owners.count
     mem_copy_bytes(out.apps as *u8,s.owners.apps as *u8,s.owners.count*sizeof(owner.App))
+    for &app in out.apps[..out.app_count] {
+        if app.id[0] != 0 && app.entry >= 0 && app.entry < s.entries.count {
+            app.icon = s.entries.list[app.entry].icon
+        }
+    }
     out.windows = s.windows
     if b.count > out.row_room {
         let room = b.room
@@ -344,6 +373,7 @@ fn listed(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot)
         let f = owner.facts_of(q)
         if f != null {
             r_.user = f.user
+            remember_user(&s.users,f.user)
             r_.mine = f.user == s.owners.me && !q.p.kernel
             mem_copy_bytes(&r_.title,&f.title,96)
             mem_copy_bytes(&r_.words,&f.words,200)
@@ -353,6 +383,7 @@ fn listed(s: *Sampler, want: *const Want, now: i64, rates: bool, out: *Snapshot)
         if want.graphics && rates && !q.closed { if r_.draw < 0 { r_.draw = 0; r_.video = 0; r_.card_memory = 0 } }
         if q.cpu >= 0 { known += q.cpu+max_i64(0,q.late) }
     }
+    out.users = s.users
     if want.graphics && rates { for i in 0..b.count { let r_ = &out.rows[i]; if r_.draw >= 0 { let a = &out.apps[r_.app]; a.draw = max_i64(0,a.draw); a.video = max_i64(0,a.video); a.card_memory = max_i64(0,a.card_memory) } } }
     if rates {
         out.rest = max_i64(0,out.pc.worked-known)

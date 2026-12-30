@@ -189,7 +189,7 @@ fn users(p: *page.Put, what: facts.Of, r: *page.Rows) {
         let a = &p.m.shot.apps[u.app]
         var one = page.Row { icon:icon_of(a),name:&a.name }
         let l = look_of(p.m,a)
-        if l != null && (l.picture != null || l.icon_path[0] != 0) { one.look = l }
+        if l != null && (l.picture != null || l.icon_path[0] != 0 || l.cand_count > 0) { one.look = l }
         match what {
             facts.Of.Processor => { one.value = said(p.w,says.tenths,share(p.m,u.value)) }
             facts.Of.Graphics => { one.value = facts.percent(p.w,(u.value+500)/1000); one.small = facts.size(p.w,a.card_memory) }

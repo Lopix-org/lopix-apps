@@ -6,6 +6,7 @@
 // everything else is a list. So all of it can be tested with written lists.
 import std.math
 import std.mem
+import lopix.files.looks as looks
 import lopix.system.graphics as graphics
 import lopix.system.processes as programs
 import lopix.system.reading as r
@@ -231,7 +232,7 @@ struct App {
     key: [168]u8, hash: u64,
     name: [128]u8,
     // Of its desktop entry, for the picture. Or the picture's own name.
-    entry: i64, id: [128]u8,
+    entry: i64, id: [128]u8, icon: looks.Look,
     group: Group, how: How, terminal: bool, steam: [16]u8,
     // Its first program, its main one when it has a window, and how many there are.
     first: i64, count: i64, threads: i64,

@@ -1,6 +1,9 @@
-// Which applications open a file, and starting them. For the main thread.
+// Which applications open a file, and starting them. Discovery, launching and changes of defaults run on workers.
 import std.math
 import std.mem
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.files.app_icons as icons
 import lopix.files.handlers as handlers
 import shared.text as txt
 import shared.names as names
@@ -22,6 +25,13 @@ extern "libglib-2.0.so.0" fn g_key_file_unref(keys: *void)
 extern "libglib-2.0.so.0" fn g_key_file_load_from_file(keys: *void, path: *const u8, flags: i32, error: **void) -> i32
 extern "libglib-2.0.so.0" fn g_key_file_get_keys(keys: *void, group: *const u8, count: *u64, error: **void) -> **u8
 extern "libglib-2.0.so.0" fn g_strfreev(values: **u8)
+
+// Copy only icon names and paths while the GAppInfo is already available.
+// Ownership never crosses a thread and painting can request asynchronous decode.
+fn describe_icon(info: *void, out: *looks.Look) {
+    *out = looks.Look { thing:pictures.of_app(icons.kind_of(info)) }
+    looks.extract_app_icon_candidates(info,out)
+}
 
 struct App { id: [200]u8, name: [128]u8 }
 const APPS = 300

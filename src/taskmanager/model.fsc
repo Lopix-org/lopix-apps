@@ -34,8 +34,6 @@ enum Id {
 // How many other rows an id has at most: cards and drives.
 const PARTS = 100
 const TARGETS = 1024
-struct Picture { key: u64, look: looks.Look }
-const PICTURES = 128
 enum Drag { None, Card, Edge }
 struct Ending { list: [TARGETS]act.Target, count: i64, name: [128]u8 }
 enum ServiceColumn { Name, State, Processor, Memory }
@@ -60,7 +58,7 @@ struct Model {
     set: settings.Settings, page: settings.Page, part: i64, span: i64,
     past: past.Past, lines: rows.Rows, list: LongState, side: layouts.SideState, query: fields.FieldState,
     columns: [LONG_COLUMNS]rows.Column, column_count: i64,
-    pictures: [PICTURES]Picture, picture_count: i64,
+    uid: [32]u8,
     cells: [LONG_COLUMNS][48]u8, note: [256]u8, name: [160]u8,
     totals: [LONG_COLUMNS][32]u8,
     aside: i64, scroll: i64,
@@ -136,21 +134,10 @@ fn icon_of(a: *const owner.App) -> i64 {
     if a.how == owner.How.Steam { return icons.Icon.Game }
     return icons.Icon.Package
 }
-// Looked for once for each app.
+// The sampler owns the descriptor for exactly the lifetime of the snapshot.
 fn look_of(m: *Model, a: *const owner.App) -> *const looks.Look {
-    if a.id[0] == 0 { return null }
-    for &p in m.pictures[..m.picture_count] { if p.key == a.hash { return &p.look } }
-    if m.picture_count == PICTURES { m.picture_count = 0 }
-    let p = &m.pictures[m.picture_count]
-    m.picture_count += 1
-    p.key = a.hash
-    // The kit wants the name of the file.
-    var file: [160]u8
-    let n = str_len(&a.id)
-    mem_copy_bytes(&file,&a.id,n)
-    mem_copy_bytes(&file[n],".desktop",9)
-    p.look = kit.app_look(&file)
-    return &p.look
+    if a.id[0] == 0 || !a.icon.desktop_icon { return null }
+    return &a.icon
 }
 
 // ---- What to read ----

@@ -2,6 +2,7 @@
 // a file or a program. Reading them takes some milliseconds, so the reading thread
 // does it. Everything else works on the list alone.
 import std.mem
+import lopix.files.looks as looks
 import lopix.files.handlers as handlers
 import shared.apps as apps
 import shared.names as clean
@@ -16,6 +17,7 @@ extern "libgio-2.0.so.0" fn g_desktop_app_info_get_nodisplay(app: *void) -> i32
 const NONE = -1
 const MOST = 2048
 struct Entry {
+    icon: looks.Look,
     // The id has no ".desktop" behind it.
     id: [128]u8, name: [96]u8, class: [96]u8,
     // The file name of what it starts.
@@ -71,6 +73,7 @@ fn describe(app: *void, out: *Entry) -> bool {
     out.hidden = g_desktop_app_info_get_nodisplay(app) != 0
     let line = g_app_info_get_commandline(app)
     if line != null { command(line,out) }
+    apps.describe_icon(app,&out.icon)
     return named(id,out)
 }
 fn named(id: *const u8, out: *Entry) -> bool {

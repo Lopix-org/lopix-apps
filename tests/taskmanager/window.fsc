@@ -15,6 +15,7 @@ import shared.words as words
 import taskmanager.apps as apps
 import taskmanager.made as made
 import taskmanager.model
+import taskmanager.owner as owner
 import taskmanager.rows as rows
 import taskmanager.services as services
 import taskmanager.settings as settings
@@ -293,8 +294,20 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var light = false
     scale = 100
     if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
-    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    index.resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
     if !open() { return 1 }
+    // The sampler supplied no icon descriptor. A view must leave the
+    // fallback in place, even when this desktop ID is installed.
+    var fake = owner.App { hash:9012u64 }
+    mem_copy_bytes(&fake.id,"org.lopix.Test",15)
+    t.check(look_of(m,&fake) == null,"no desktop lookup while building a row")
+    fake.icon.desktop_icon = true
+    fake.icon.cand_count = 1
+    t.check(look_of(m,&fake) == &fake.icon,"use the sampler's themed candidate")
+    made.s.users.count = 1
+    made.s.users.list[0].id = 4242
+    mem_copy_bytes(&made.s.users.list[0].name,"sample",7)
+    t.check(str_equal(apps.user_name(m,4242),"sample") && str_equal(apps.user_name(m,4243),"4243"),"user column reads snapshot and numeric fallback")
     list()
     silent()
     ending()

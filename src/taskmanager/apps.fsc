@@ -25,8 +25,6 @@ import taskmanager.sampler as sampler
 import taskmanager.says as says
 import taskmanager.settings as settings
 
-extern "libc.so.6" fn getpwuid(id: u32) -> **const u8
-
 // ---- Columns ----
 
 fn label(c: rows.Column) -> *const u8 {
@@ -118,11 +116,16 @@ fn ask_name(d: *void, i: i64) -> *const u8 {
     if i >= m.lines.count { return "" }
     return line_name(m,&m.lines.lines[i])
 }
-fn user_name(id: i64) -> *const u8 {
+fn user_name(m: *Model, id: i64) -> *const u8 {
     if id < 0 { return "–" }
-    let p = getpwuid(id as u32)
-    if p == null || p[0] == null { return "–" }
-    return p[0]
+    if m.shot != null {
+        for &q in m.shot.users.list[..m.shot.users.count] {
+            if q.id == id && q.name[0] != 0 { return &q.name }
+        }
+    }
+    var out = txt.Text { at:&m.uid,room:32 }
+    txt.add_number(&out,id)
+    return &m.uid
 }
 fn level_name(nice: i64) -> *const u8 {
     match act.level_of(nice) {
@@ -165,7 +168,7 @@ fn cell(m: *Model, l: *const rows.Line, c: rows.Column, t: *txt.Text) -> bool {
         rows.Column.Drive => { says.rate(t,v); return v >= 512 }
         rows.Column.Threads => { if v > 0 { words.count(t,v) } else { says.unknown(t) }; return false }
         rows.Column.Number => { if l.row >= 0 { txt.add_number(t,v) }; return false }
-        rows.Column.User => { if l.row >= 0 { txt.add(t,user_name(v)) }; return false }
+        rows.Column.User => { if l.row >= 0 { txt.add(t,user_name(m,v)) }; return false }
         rows.Column.Priority => { if l.row >= 0 { txt.add(t,level_name(v)) }; return false }
         rows.Column.App => { let a = app_of(m,l); if a != null { txt.add(t,&a.name) }; return false }
         _ => { return false }
@@ -369,7 +372,7 @@ fn facts(m: *Model, w: *kit.Window, l: *const rows.Line, f: *FactList) {
     let q = main_row(m,l)
     if q == null { return }
     if s.pc.since.up >= 0 { fact(f,"Running for",said(w,says.lasts,max_i64(0,s.pc.since.up-q.start/100))) }
-    if l.kind != rows.Kind.App { fact(f,"Number",said(w,txt.add_number,q.pid)); fact(f,"User",kit.text(w,plain(user_name(q.user)))) }
+    if l.kind != rows.Kind.App { fact(f,"Number",said(w,txt.add_number,q.pid)); fact(f,"User",kit.text(w,plain(user_name(m,q.user)))) }
     fact(f,"Priority",level_name(q.nice))
     if a != null && a.group != owner.Group.System { fact(f,"Found by",found_by(a.how)) }
     if q.file[0] != 0 { fact(f,"File",&q.file) }
@@ -423,7 +426,7 @@ fn aside(m: *Model, w: *kit.Window, room: *Box) {
     let at_ = Box { x:box.x+16,y:y,w:inner.w,h:44 }
     let p = look_of(m,a_or(a))
     let picture = layouts.part_at(w,at_,0,y,44,44)
-    if l.kind == rows.Kind.App && p != null && (p.picture != null || p.icon_path[0] != 0) { kit.icon(w,picture,p) }
+    if l.kind == rows.Kind.App && p != null && (p.picture != null || p.icon_path[0] != 0 || p.cand_count > 0) { kit.icon(w,picture,p) }
     else {
         var icon = icons.Icon.Run as i64
         if a != null && l.kind == rows.Kind.App { icon = icon_of(a) }
