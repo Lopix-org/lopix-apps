@@ -363,6 +363,24 @@ fn busy() {
     kit.refresh(w)
     trial.settle(w)
 }
+fn starting() {
+    let argv = ["sh","-c","read word; echo received-$word; exit 1"]
+    let old = m.now
+    window.add_tab(m,w,PLACE,argv[..])
+    kit.refresh(w)
+    trial.settle(w)
+    let g = window.current(m)
+    window.timer(m,w,window.Id.Begin)
+    // No event from the launch lane has been delivered yet.
+    tb.send(g,m.poll,"first"[..])
+    tb.send(g,m.poll,"-line\r"[..])
+    t.check(g.shell.len == 11,"keys typed while starting wait for this tab")
+    if g.shell.len == 11 { wait("received-first-line") }
+    window.drop_tab(m,w,g.row)
+    window.select(m,w,old)
+    kit.refresh(w)
+    trial.settle(w)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     var style = kit.Style {}
     var scale = 100
@@ -391,6 +409,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     t.check(window.current(m).state == tb.State.New && !window.current(m).shell.open,
         "the event thread does not start the shell or enter its directory")
     scenes()
+    starting()
     pasting()
     long_command()
     guest()

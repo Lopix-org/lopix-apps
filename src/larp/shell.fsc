@@ -303,7 +303,13 @@ fn new_waiting(n: i64) -> *u8 {
     return heap_alloc(n)
 }
 fn give_up_to(s: *Shell, text: []const u8, limit: i64) -> bool {
-    if !s.open || s.len+text.len > limit { return false }
+    if !s.open || !queue(s,text,limit) { return false }
+    give_more(s)
+    return true
+}
+// A tab may already have keys while the worker is starting its shell.
+fn queue(s: *Shell, text: []const u8, limit: i64) -> bool {
+    if s.len+text.len > limit { return false }
     if text.len == 0 { return true }
     if s.from+s.len+text.len > s.room {
         let room = max_i64(4096,(s.len+text.len)*2)
@@ -319,7 +325,6 @@ fn give_up_to(s: *Shell, text: []const u8, limit: i64) -> bool {
     }
     mem_copy_bytes(s.waiting+s.from+s.len,text.ptr,text.len)
     s.len += text.len
-    give_more(s)
     return true
 }
 // Sends what waits. True while something still waits: call it again soon.

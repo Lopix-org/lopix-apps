@@ -101,13 +101,19 @@ fn release(data: *void) {
 fn accept(t: *Tab, q: *Launch, poll: i64) {
     t.pending = null
     t.error = q.error
-    if t.error != 0 { t.state = State.Failed; t.why = q.why; return }
+    if t.error != 0 { shell.close_shell(&t.shell); t.state = State.Failed; t.why = q.why; return }
+    // Only this launch gets the tab's typeahead. Closing or failing
+    // releases it with the unstarted shell, including before a retry.
+    q.shell.waiting = t.shell.waiting
+    q.shell.room = t.shell.room
+    q.shell.len = t.shell.len
     t.shell = q.shell
     q.shell = shell.new_shell()
     t.state = State.Running
     let c = &t.grid.cells
     shell.tell_size(&t.shell,c.cols,c.rows,c.cols*t.grid.pen.w,c.rows*t.grid.pen.h)
     watch(t,poll)
+    if t.shell.len > 0 && shell.give_more(&t.shell) { interest(t,poll) }
     look(t)
 }
 // Also after it moved to another window.
@@ -198,6 +204,7 @@ fn again(t: *Tab) {
     t.state = State.New
 }
 fn send(t: *Tab, poll: i64, s: []const u8) {
+    if t.pending != null { shell.queue(&t.shell,s,shell.WAITING_LIMIT); return }
     if t.state != State.Running { return }
     shell.give(&t.shell,s)
     interest(t,poll)
