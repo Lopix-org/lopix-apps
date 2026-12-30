@@ -87,7 +87,7 @@ struct Model {
     jobs: tasks.Tasks, busy: drives.Result, ejecting: bool, eject_name: [128]u8, reopen: [4096]u8, reopen_kind: Id,
     sheet: sheets.Sheets, dragged: u64, drags: bool,
     // What the menu for "Open with" offers.
-    fits: [faces.MOST]apps.App, fit_count: i64, menu_gen: u64,
+    fits: [faces.MOST]apps.App, fit_count: i64, menu_gen: u64, menu_pictures: faces.Pictures,
     metadata: *bg.Lane, opening: *bg.Lane, properties: *bg.Lane,
     // Looks what is in the trash, for the question.
     emptying: *emptying.Emptying,
@@ -154,6 +154,7 @@ fn tool(id: Id, part: strip.CommandPart, name: *const u8, icon: icons.Icon) -> s
 fn view(data: *void, w: *kit.Window) {
     let m = data as *Model
     m.w = w
+    faces.pictures(m,w)
     let t = current(m)
     if t == null { return }
     let p = active(m)

@@ -15,6 +15,9 @@ import lopix.app.layouts as layouts
 import lopix.app.rounds as rounds
 import lopix.app.trial as trial
 import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import lopix.draw.canvas
+import lopix.theme.metrics
 import lopix.ui.long_rows
 import shared.apps as apps
 import shared.background as bg
@@ -44,7 +47,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     t.check(env_set("XDG_DATA_HOME","/tmp/home/data") == 0,"isolated application paths")
     t.check(env_set("XDG_DATA_DIRS","/tmp/w/share") == 0,"isolated application paths")
     t.check(env_set("XDG_CONFIG_DIRS","/tmp/w/empty") == 0,"isolated application paths")
-    world.file("/tmp/home/data/applications/first.desktop","[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/true %F\nIcon=first\nMimeType=video/mp4;\n")
+    world.file("/tmp/home/first.svg","<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='red'/></svg>")
+    world.file("/tmp/home/data/applications/first.desktop","[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/true %F\nIcon=/tmp/home/first.svg\nMimeType=video/mp4;\n")
     world.file("/tmp/home/data/applications/second.desktop","[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/true %F\nIcon=second\nMimeType=video/mp4;\n")
     world.file(DEFAULTS,BEFORE)
     world.file(ONE,"movie")
@@ -67,6 +71,21 @@ fn main(argc: i64, argv: **u8) -> i64 {
     trial.settle(w)
     while bg.busy(m.metadata) { turn(w) }
     t.check(m.fit_count == 2 && str_equal(&m.fits[0].id,"first.desktop") && app.menu.subs[0].items.len == 4,"open submenu gets ranked handlers")
+    // The popup has its own copies of both the root row and the submenu.
+    let descriptor = looks.app("first.desktop")
+    let size = native_metrics(&w.theme,0,w.compact).category_icon
+    var real: *void
+    for _ in 0..400 {
+        real = looks.acquire_cached_surface(&descriptor,size,w.view.percent,0u32,false)
+        if real != null { break }
+        os_sleep_ms(5)
+    }
+    app.rounds.icons_due = 1
+    rounds.icons_ready(&app,1)
+    trial.settle(w)
+    t.check(real != null && app.menu.subs[0].items[0].picture == real &&
+        app.menu.popup.views[0].rows[0].item.picture == real,"finished icon replaces both menu stand-ins")
+    if real != null { cairo_surface_destroy(real) }
     trial.key(w,0xff1b,0)
     window.file_menu(m,w,p)
     trial.settle(w)

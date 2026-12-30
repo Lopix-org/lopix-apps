@@ -11,6 +11,7 @@ import lopix.app.menu as menu
 import lopix.files.handlers as handlers
 import lopix.files.looks as looks
 import lopix.platform.popup_menu as popup
+import lopix.theme.metrics
 import lopix.ui.long_rows
 import lopix.ui.menu as menus
 import lopix.ui.state
@@ -19,6 +20,7 @@ import shared.background as bg
 import shared.names as names
 
 const MOST = 8
+struct Pictures { icons: [MOST]looks.Look, ready: [MOST]bool }
 struct Request {
     path: names.Path, generation: u64, pane: i64, version: i64, folder: bool,
     fits: [MOST]apps.App, icons: [MOST]looks.Look, count: i64, helix: bool,
@@ -67,6 +69,7 @@ fn answer(owner: *void, w: *kit.Window, data: *void) {
         if sub == null { return }
         m.fit_count = q.count
         m.fits = q.fits
+        m.menu_pictures = Pictures { icons:q.icons }
         let k = window.with_rows(m,w,&q.icons[0],with[..])
         rows[0].picture = with[0].picture
         input.copy_items(&shown.memory,with[..k],sub[..k])
@@ -76,4 +79,35 @@ fn answer(owner: *void, w: *kit.Window, data: *void) {
     shown.items = root[..n]
     let _ = popup.popup_menu_refresh(&shown.popup)
     let _ = menu.tell(w)
+}
+
+// The kit rebuilds the owner on decode, but the open popup keeps copies of
+// its rows. Update only their pictures, without interrupting a press. At
+// most one new reference per handler lives until the menu is released.
+fn pictures(m: *window.Model, w: *kit.Window) {
+    if m.fit_count == 0 || !menu.shown(w) { return }
+    let shown = &w.app.menu
+    if shown.sub_count != 1 || !same_key(shown.subs[0].target,kit.key(window.Id.OpenWith,1)) ||
+        shown.subs[0].items.len != m.fit_count+2 { return }
+    let size = native_metrics(&w.theme,0,w.compact).category_icon
+    let p = &shown.popup
+    for i in 0..m.fit_count {
+        if m.menu_pictures.ready[i] { continue }
+        let image = looks.acquire_cached_surface(&m.menu_pictures.icons[i],size,w.view.percent,0u32,false)
+        if image == null { continue }
+        let row = &shown.subs[0].items[i]
+        m.menu_pictures.ready[i] = true
+        if image == row.picture { memory.cairo_surface_destroy(image); continue }
+        let own = memory.memory_retain_surface(&shown.memory,image)
+        memory.cairo_surface_destroy(image)
+        if own == null { continue }
+        row.picture = own
+        if i == 0 { shown.items[0].picture = own }
+        for level in 0..p.level_count {
+            let v = &p.views[level]
+            if (level == 0 && i != 0) || i >= v.count { continue }
+            v.rows[i].item.picture = own
+            popup.pm_stale_row(p,level,v.nodes[i].key)
+        }
+    }
 }
