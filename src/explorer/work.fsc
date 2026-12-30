@@ -158,7 +158,7 @@ struct Worker {
     // Bytes that the copies need on the drive. Files with holes need less than their size.
     needs: i64,
     // Undo asks nothing, it leaves alone what is in the way.
-    quiet: bool, restoring: bool, buffer: *u8,
+    quiet: bool, restoring: bool, trashing: bool, buffer: *u8,
     // The folder that grows, as another mount may show it inside of what is copied.
     part: disk.Info,
     // Where a move from another drive went. Undo and Restore go to several.
@@ -186,6 +186,8 @@ fn phase(j: *Job, p: Phase) {
 }
 fn tell(j: *Job) { if j.data != null { j.tell(j.data) } }
 fn progress(w: *Worker, files: i64, bytes: i64) {
+    // A staged trash copy is counted once, after the original has moved.
+    if w.trashing { return }
     let j = w.j
     let now = os_clock_ns()
     mutex_lock(&j.lock)
@@ -523,7 +525,7 @@ fn transfer(w: *Worker, from: i64, name: *const u8, to: i64, want: *const u8, mo
         if e == 0 && replace {
             let k = w.to.len
             names.path_up(&w.to,down)
-            e = trash.put_away(to,w.to.text[..w.to.len],&new,&note)
+            e = put_away(w,to,w.to.text[..w.to.len],&new,&note)
             names.path_down(&w.to,new[..str_len(&new)])
             if e == -disk.NOT_THERE { e = 0; replace = false }
             else if e == 0 { replace = false; away = note_step(w,Did.Trashed,&w.to,&note,&there) }
@@ -609,6 +611,7 @@ fn read_names(dir: i64, out: *Bag) -> i64 {
 // before: on a drive like FAT "a" may be the finished "A". After a stop the whole part goes.
 fn copy_tree(w: *Worker, from: i64, name: *const u8, s: *const disk.Info, to: i64, new: *const u8, moving: bool) -> i64 {
     if !go_on(w) { return STOPPED }
+    if w.trashing && s.mounted { return -disk.MOUNTED }
     match s.kind {
         disk.Kind.File => { return copy_file(w,from,name,to,new,moving) }
         disk.Kind.Link => {
@@ -656,6 +659,8 @@ fn copy_folder(w: *Worker, from: i64, name: *const u8, to: i64, new: *const u8, 
             if e == 0 && info.kind == disk.Kind.Folder && disk.same_file(&info,&w.part) { break }
             if e == 0 { e = copy_tree(w,a,one,&info,b,one,moving) }
             if e == 0 { break }
+            // Trash must contain the whole folder before any source is removed.
+            if w.trashing { break }
             let answer = trouble(w,&w.from,e)
             if answer == Answer.Go { continue }
             if answer == Answer.Skip { e = 0 } else { e = STOPPED }
@@ -997,6 +1002,62 @@ fn all_gone(w: *Worker, trashed: bool) {
 }
 // ---- Trash ----
 
+fn put_away(w: *Worker, dir: i64, folder: []const u8, name: *const u8, note: *names.Path) -> i64 {
+    var c = trash.no_can()
+    let r = trash.put_away_or_copy(dir,folder,name,note,&c)
+    if c.files < 0 { return r }
+    defer trash.close_can(&c)
+
+    // A replacement can already have a pending copy. Keep this copy's
+    // paths and records of unchanged files independent of that operation.
+    var copy = Worker { j:w.j,trashing:true }
+    defer {
+        if copy.copied != null { heap_free(copy.copied as *u8) }
+        if copy.buffer != null { heap_free(copy.buffer) }
+    }
+    names.path_set(&copy.from,folder)
+    names.path_down(&copy.from,name[..str_len(name)])
+    var original: disk.Info
+    var e = disk.look(dir,name,false,&original)
+    if e < 0 { return e }
+    let tree = original.kind == disk.Kind.Folder
+    if tree && (goes_into(&original,c.files) || goes_into(&original,c.info)) { return -disk.INTO_ITSELF }
+
+    // Stage outside files so neither listing nor emptying Trash sees a
+    // partial item. Only publish the copy alongside a complete .trashinfo.
+    var part: [64]u8
+    hidden_name(&part)
+    e = copy_tree(&copy,dir,name,&original,c.info,&part,true)
+    if e < 0 {
+        if copy.part.ino != 0 { drop_part(&copy,c.info,&part) }
+        return e
+    }
+    var staged: disk.Info
+    var current: disk.Info
+    e = disk.look(c.info,&part,false,&staged)
+    if e == 0 && !go_on(&copy) { e = STOPPED }
+    if e == 0 { e = trash.into_can(&c,c.info,&part,name,tree,copy.from.text[..copy.from.len],note) }
+    if e < 0 { drop_part(&copy,c.info,&part); return e }
+
+    // After publication keep the note with the copy even on a write
+    // error. Never remove the source if the destination disappeared.
+    e = disk.settle_drive(c.files)
+    if e < 0 { return e }
+    var file: [256]u8
+    var published = trash.no_can()
+    e = trash.can_of(note.text[..note.len],&published,&file)
+    if e < 0 { return e }
+    defer trash.close_can(&published)
+    var receipt: trash.Note
+    trash.read_note(&published,&file,&receipt)
+    if !receipt.known || !str_equal(&receipt.path.text,&copy.from.text) { return -disk.BAD_TRASH }
+    if disk.look(published.files,&file,false,&current) < 0 || !disk.same_file(&staged,&current) ||
+       disk.look(dir,name,false,&current) < 0 || !disk.same_file(&original,&current) || original.touched != current.touched {
+        return -disk.CHANGED
+    }
+    return drop_tree(&copy,dir,name,Drop.Copied)
+}
+
 fn all_away(w: *Worker) {
     let j = w.j
     set_total(w,j.items.count)
@@ -1011,7 +1072,7 @@ fn all_away(w: *Worker) {
             var e = dir
             if dir >= 0 {
                 e = disk.look(dir,&name,false,&info)
-                if e == 0 { e = trash.put_away(dir,w.from.text[..w.from.len],&name,&note) }
+                if e == 0 { e = put_away(w,dir,w.from.text[..w.from.len],&name,&note) }
                 names.path_down(&w.from,name[..str_len(&name)])
                 disk.shut(dir)
             }
@@ -1230,7 +1291,7 @@ fn undo_step(w: *Worker, s: *const Step) -> bool {
             if e == 0 && (info.ino != s.ino || info.dev != s.dev) { e = -disk.CHANGED }
             if e == 0 && info.kind == disk.Kind.Folder && disk.remove(dir,&name,true) == 0 { return true }
             // Into the trash and not away: the original may be gone by now.
-            if e == 0 { e = trash.put_away(dir,w.from.text[..w.from.len],&name,&note) }
+            if e == 0 { e = put_away(w,dir,w.from.text[..w.from.len],&name,&note) }
             if e < 0 { problem(j,s.to,e); return false }
             progress(w,1,0)
             return true

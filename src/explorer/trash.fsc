@@ -157,6 +157,22 @@ fn write_info(t: *txt.Text, path: []const u8) {
 // Moves name out of the open folder dir. Folder is the path of dir. Note gets
 // the path of the info file, which is what restore needs.
 fn put_away(dir: i64, folder: []const u8, name: *const u8, note: *names.Path) -> i64 {
+    return put_away_or_copy(dir,folder,name,note,null)
+}
+// A separate home trash (for example a Btrfs subvolume) rejects rename.
+// Offer the open trash to Explorer's copy worker only for home items on
+// the home mount. Removable drives still use their own trash.
+fn home_item(dir: i64, folder: []const u8) -> bool {
+    var home: [4096]u8
+    var n = env_get("HOME",home[..])
+    if n <= 0 || n >= 4096 || home[0] != '/' { return false }
+    while n > 1 && home[n-1] == '/' { n -= 1 }
+    var base: disk.Info
+    var source: disk.Info
+    return inside(folder,home[..n]) && disk.look(disk.HERE,&home,true,&base) == 0 &&
+        disk.look_at(dir,&source) == 0 && base.mount != 0 && source.mount == base.mount
+}
+fn put_away_or_copy(dir: i64, folder: []const u8, name: *const u8, note: *names.Path, copy: *Can) -> i64 {
     var info: disk.Info
     let n = str_len(name)
     let r = disk.look(dir,name,false,&info)
@@ -176,7 +192,11 @@ fn put_away(dir: i64, folder: []const u8, name: *const u8, note: *names.Path) ->
         return -disk.NO_TRASH
     }
     if home_can(c,true) == 0 {
-        let done = into_can(c,dir,name,is_folder,whole.text[..whole.len],note)
+        let done = into_can(c,dir,name,name,is_folder,whole.text[..whole.len],note)
+        if done == -disk.OTHER_DRIVE && copy != null && home_item(dir,folder) {
+            *copy = *c
+            return done
+        }
         close_can(c)
         if done != -disk.OTHER_DRIVE { return done }
     }
@@ -192,7 +212,7 @@ fn put_away(dir: i64, folder: []const u8, name: *const u8, note: *names.Path) ->
     for i in 0..2 {
         if drive_can(c,top.text[..top.len],i == 0,true) < 0 { continue }
         if inside(real.text[..real.len],c.root.text[..c.root.len]) { close_can(c); return -disk.NO_TRASH }
-        let done = into_can(c,dir,name,is_folder,real.text[from..real.len],note)
+        let done = into_can(c,dir,name,name,is_folder,real.text[from..real.len],note)
         close_can(c)
         return done
     }
@@ -215,7 +235,9 @@ fn inside(path: []const u8, folder: []const u8) -> bool {
     if path.len < folder.len || mem_cmp_bytes(path.ptr,folder.ptr,folder.len) != 0 { return false }
     return path.len == folder.len || path[folder.len] == '/'
 }
-fn into_can(c: *Can, dir: i64, name: *const u8, folder: bool, path: []const u8, note: *names.Path) -> i64 {
+// A staged copy has a temporary source name. The public name and note
+// always use the original one.
+fn into_can(c: *Can, dir: i64, source: *const u8, name: *const u8, folder: bool, path: []const u8, note: *names.Path) -> i64 {
     let words = heap_alloc(INFO_ROOM)
     if words == null { return -disk.NO_MEMORY }
     defer heap_free(words)
@@ -234,6 +256,7 @@ fn into_can(c: *Can, dir: i64, name: *const u8, folder: bool, path: []const u8, 
         var info = txt.Text { at:&room,room:256 }
         txt.add(&info,&file)
         txt.add(&info,ENDING)
+        if c.root.len+6+info.len >= names.PATH_MAX { return -disk.NAME_TOO_LONG }
         // The note comes first, so that nothing ever lies there without one.
         let fd = disk.new_file(c.info,&room,0x180)
         if fd == -disk.THERE { continue }
@@ -242,7 +265,7 @@ fn into_can(c: *Can, dir: i64, name: *const u8, folder: bool, path: []const u8, 
         if os_write(fd,words,t.len) != t.len { r = -disk.FULL }
         let shut = disk.shut(fd)
         if r == 0 { r = shut }
-        if r == 0 { r = disk.rename_new(dir,name,c.files,&file,folder) }
+        if r == 0 { r = disk.rename_new(dir,source,c.files,&file,folder) }
         if r == 0 {
             names.path_set(note,c.root.text[..c.root.len])
             names.path_put(note,"/info/"[..])

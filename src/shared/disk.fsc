@@ -225,6 +225,7 @@ fn copy_notes(a: i64, b: i64, lists: bool) {
     if list == null { return }
     let value = list+NOTES_ROOM
     let n = @syscall(196,a,list,NOTES_ROOM)
+    when memory != "off" && memory != "fast" { if n > 0 { @rt_mark_init(list,n) } }
     var i = 0
     while i < n {
         let key = list+i
@@ -279,6 +280,7 @@ fn next_name(r: *Reader) -> *u8 {
         if r.at >= r.len {
             let n = @syscall(217,r.fd,r.room,READ_ROOM)
             if n <= 0 { r.bad = n; return null }
+            when memory != "off" && memory != "fast" { @rt_mark_init(r.room,n) }
             r.at = 0
             r.len = n
         }

@@ -1,4 +1,5 @@
 // Every rule of the file work, one by one. Each test makes its own folders.
+import std.env
 import std.fs
 import std.mem
 import std.os
@@ -263,6 +264,60 @@ fn throwing() {
         let q = w.go(work.Work.Trash,p,null)
         t.check(w.asked == 1 && w.there(p),"the trash is no trash"); work.end_job(q)
     }
+}
+// The home trash can be on a different filesystem, including a Btrfs
+// subvolume. A separate data directory exercises the same EXDEV path.
+fn separate_trash() {
+    w.fresh()
+    t.check(env_set("XDG_DATA_HOME","/other/data") == 0,"separate data directory")
+    defer env_unset("XDG_DATA_HOME")
+    w.folder("/tmp/home/Downloads/notes")
+    let file = "/tmp/home/Downloads/report 1"
+    let folder = "/tmp/home/Downloads/notes"
+    w.file(file,"original")
+    w.file("/tmp/home/Downloads/notes/page","page")
+    w.symlink("../report 1","/tmp/home/Downloads/notes/link")
+    let before = w.tree(folder)
+    let j = w.job(work.Work.Trash,file,null)
+    work.add_item(j,folder)
+    w.finish(j)
+    clean(j,"move items to a separate home trash")
+    t.check(!w.there(file) && !w.there(folder) && w.has("/other/data/Trash/files/report 1","original") &&
+        w.tree("/other/data/Trash/files/notes") == before,"home trash holds the complete file and folder")
+    w.file(file,"second")
+    let k = w.go(work.Work.Trash,file,null)
+    clean(k,"repeat the name in a separate trash")
+    t.check(w.has("/other/data/Trash/files/report 1 (2)","second") && w.undone(k) == 0 && w.has(file,"second"),"undo the duplicate")
+    work.end_job(k)
+    let _ = fs_unlink(file)
+    t.check(w.undone(j) == 0 && w.has(file,"original") && w.tree(folder) == before &&
+        !w.there("/other/data/Trash/info/report 1.trashinfo") && !w.there("/other/data/Trash/files/notes"),"undo the original items")
+    work.end_job(j)
+
+    w.file("/tmp/w/a/report 1","replacement")
+    w.reply(work.Answer.Replace)
+    let replace = w.go(work.Work.Copy,"/tmp/w/a/report 1","/tmp/home/Downloads")
+    t.check(w.asked == 1 && replace.seen.problems == 0 && w.has(file,"replacement") &&
+        w.has("/other/data/Trash/files/report 1","original"),"replace saves the old file in the home trash")
+    t.check(w.undone(replace) == 0 && w.has(file,"original") &&
+        w.has("/other/data/Trash/files/report 1 (2)","replacement"),"undo restores the old file and trashes the copy")
+    work.end_job(replace)
+
+    var info: disk.Info
+    disk.look(disk.HERE,"/other",false,&info)
+    disk.broken_drive = info.dev
+    w.reply(work.Answer.Skip)
+    let q = w.go(work.Work.Trash,file,null)
+    disk.broken_drive = 0
+    t.check(w.asked == 1 && w.last.error == 5 && w.has(file,"original") && q.steps == null,"a failed write keeps the original")
+    work.end_job(q)
+    t.check(@syscall(259,disk.HERE,"/tmp/home/Downloads/notes/pipe",0x1180,0) == 0,"make a pipe")
+    w.reply(work.Answer.Skip)
+    let r = w.go(work.Work.Trash,folder,null)
+    t.check(w.asked == 1 && w.last.error == disk.SPECIAL && w.has("/tmp/home/Downloads/notes/page","page") &&
+        !w.there("/other/data/Trash/files/notes") && !w.there("/other/data/Trash/info/notes.trashinfo") &&
+        w.rest("/other/data/Trash") == 0,"an incomplete folder stays intact")
+    work.end_job(r)
 }
 fn deleting() {
     w.fresh()
@@ -641,6 +696,7 @@ fn main() -> i64 {
     merging()
     trouble()
     throwing()
+    separate_trash()
     deleting()
     naming()
     meanwhile()
