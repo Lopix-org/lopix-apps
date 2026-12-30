@@ -2,6 +2,7 @@
 // borrows the existing catalog while the window only reads the visible rows.
 import std.mem
 import std.sync
+import shared.background as bg
 import shared.bag
 import shared.disk as disk
 import shared.names as names
@@ -16,9 +17,12 @@ struct Job {
     kind: Kind, path: names.Path, inputs: Bag, book: *cat.Catalog,
     fresh: cat.Catalog, progress: cat.Progress, next: [256]u8, error: i64,
     record: undo.Receipt, previous: *const undo.Receipt,
-    thread: Thread, done: i32, tell: fn(*void), receiver: *void,
+    life: *bg.Life, thread: Thread, done: i32, tell: fn(*void), receiver: *void,
 }
+// Tests can hold an archive operation while closing its window.
+var before_work: fn()
 fn work(j: *Job) {
+    if before_work != null { before_work() }
     // The window looks at the path only after join.
     var place: names.Path
     match j.kind {
@@ -38,14 +42,23 @@ fn work(j: *Job) {
         Kind.Idle => { j.error = disk.INVALID }
     }
     @atomic_store(&j.done,1,seq_cst)
-    if j.tell != null { j.tell(j.receiver) }
+    if j.life != null { bg.notify(j.life,j.tell,j.receiver); bg.done(j.life) }
+    else if j.tell != null { j.tell(j.receiver) }
 }
 fn start(j: *Job) -> bool {
+    if j.life == null || !bg.hold(j.life) { return false }
     j.thread = thread_spawn(work,j)
-    return thread_valid(j.thread)
+    if thread_valid(j.thread) { return true }
+    bg.done(j.life)
+    return false
 }
 fn stop(j: *Job) { @atomic_store(&j.progress.stop,1,seq_cst) }
 fn ready(j: *Job) -> bool { return @atomic_load(&j.done,seq_cst) != 0 }
+// Both catalogs and the undo receipt live in the retained model.
+fn leave(j: *Job) {
+    stop(j)
+    if thread_valid(j.thread) { let _ = thread_detach(&j.thread); j.thread = Thread {} }
+}
 fn join(j: *Job) {
     if thread_valid(j.thread) { let _ = thread_join(&j.thread); j.thread = Thread {} }
 }

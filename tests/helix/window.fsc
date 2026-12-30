@@ -15,6 +15,7 @@ import lopix.config.values as values
 import lopix.theme.index
 import lopix.ui.commands
 import lopix.ui.long_rows
+import shared.background as bg
 import shared.names as names
 import shared.text as txt
 
@@ -246,6 +247,12 @@ fn exercise() {
     trial.answer(w,0)
     idle()
 }
+var blocked: bool
+var entered: bool
+fn hold_archive() {
+    @atomic_store(&entered,true,release)
+    while @atomic_load(&blocked,acquire) { os_sleep_ms(1) }
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],helper.OPTION) { return helper.serve() }
     world.safe()
@@ -267,7 +274,16 @@ fn main(argc: i64, argv: **u8) -> i64 {
     w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
     if w == null { return 1 }
     exercise()
+    @atomic_store(&blocked,true,release)
+    job.before_work = hold_archive
+    ui.open(m,w,ZIP)
+    for i in 0..5000 { if @atomic_load(&entered,acquire) { break }; os_sleep_ms(1) }
+    t.check(@atomic_load(&entered,acquire),"archive worker inside the read")
     trial.close(w)
     ui.sweep()
+    t.check(@atomic_load(&blocked,acquire),"closing does not join the blocked reader")
+    @atomic_store(&blocked,false,release)
+    t.check(bg.wait_for_all(5000),"retired archive and MIME workers release the model")
+    job.before_work = null
     return t.result()
 }

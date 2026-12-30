@@ -2,6 +2,7 @@
 import std.mem
 import std.math
 import std.sync
+import shared.background as bg
 import shared.bag
 import shared.disk as disk
 import shared.names as names
@@ -38,6 +39,7 @@ struct MimeWorker {
     q: [MIME_Q_CAP]MimeReq, head: i64, tail: i64, count: i64,
 }
 struct Model {
+    life: bg.Life,
     mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
     searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
@@ -57,6 +59,7 @@ fn mime_hash(s: []const u8) -> u64 {
     return h ^ (h >> 29)
 }
 fn mime_worker_main(m: *Model) {
+    defer bg.done(&m.life)
     let mw = &m.mime_worker
     loop {
         mutex_lock(&mw.mtx)
@@ -79,11 +82,11 @@ fn mime_worker_main(m: *Model) {
         let w = mw.w
         let tell = !mw.told && !mw.stop && w != null
         if tell { mw.told = true }
-        mutex_unlock(&mw.mtx)
         if tell {
             let msg = kit.Message { id:Id.Icons }
             let _ = kit.post_to(w,&msg)
         }
+        mutex_unlock(&mw.mtx)
     }
 }
 fn mime_tail(raw: []const u8) -> []const u8 {
@@ -107,8 +110,9 @@ fn enqueue_mime(m: *Model, raw: []const u8) {
     }
     if !mw.started {
         mem_enable_mt()
+        if !bg.hold(&m.life) { mutex_unlock(&mw.mtx); return }
         let t = thread_spawn(mime_worker_main,m)
-        if !thread_valid(t) { mutex_unlock(&mw.mtx); return }
+        if !thread_valid(t) { mutex_unlock(&mw.mtx); bg.done(&m.life); return }
         mw.thread = t
         mw.started = true
     }
@@ -134,10 +138,9 @@ fn stop_mime_worker(m: *Model) {
     cond_notify_all(&mw.cv)
     mutex_unlock(&mw.mtx)
     if started {
-        let _ = thread_join(&mw.thread)
+        let _ = thread_detach(&mw.thread)
         mw.started = false
     }
-    mw.count = 0
 }
 fn new_model() -> *Model {
     let m = heap_alloc_zeroed(sizeof(Model)) as *Model
@@ -146,11 +149,21 @@ fn new_model() -> *Model {
         heap_free(m as *u8)
         return null
     }
+    bg.init(&m.life,m as *void,dispose)
     return m
 }
 fn forget(m: *Model) {
     if m == null { return }
     stop_mime_worker(m)
+    bg.leave(&m.life)
+}
+// The worker can still be reading the old catalog and receipt. They and
+// the MIME cache belong to the model until both workers release it.
+fn dispose(data: *void) {
+    let m = data as *Model
+    job.clear(&m.task)
+    undo.clear(&m.last)
+    cat.close(&m.book)
     inaming.mime_cache_close(&m.mime_cache)
     heap_free(m as *u8)
 }
@@ -164,16 +177,14 @@ fn is_retired(target: *const Model) -> bool {
     return false
 }
 fn sweep() {
-    while left != null { let m = left; left = m.retired; heap_free(m as *u8) }
+    while left != null { let m = left; left = m.retired; bg.release(&m.life) }
 }
 fn stop(m: *Model) {
+    bg.silence(&m.life)
     stop_mime_worker(m)
-    job.clear(&m.task)
-    undo.clear(&m.last)
+    job.leave(&m.task)
     long_close(&m.list)
     rows.close(&m.rows)
-    cat.close(&m.book)
-    inaming.mime_cache_close(&m.mime_cache)
     m.retired = left; left = m
 }
 fn closing(data: *void, w: *kit.Window) -> bool {
@@ -224,6 +235,7 @@ fn launch(m: *Model, w: *kit.Window, kind: job.Kind) {
     m.waiting = false
     kit.cancel(w,Id.Review)
     m.error = 0
+    m.task.life = &m.life
     m.task.kind = kind
     m.task.book = &m.book
     m.task.tell = tell; m.task.receiver = w as *void

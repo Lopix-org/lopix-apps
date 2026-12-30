@@ -1,4 +1,5 @@
 import std.io
+import shared.background as bg
 import std.mem
 import helix.about as about
 import helix.catalog as cat
@@ -63,5 +64,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
         window.forget(m)
     }
     window.sweep()
+    if !bg.wait_for_all(2000) { @syscall(231,code) }
     return code
 }
