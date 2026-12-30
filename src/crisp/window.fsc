@@ -5,6 +5,7 @@ import std.mem
 import std.sync
 import crisp.about as about
 import crisp.controls as controls
+import crisp.others as others
 import crisp.recycle as recycle
 import crisp.rotate as rotate
 import crisp.sequence as seq
@@ -18,7 +19,6 @@ import lopix.app.menu as menus
 import lopix.app.stage
 import lopix.draw.canvas
 import lopix.draw.icons as icons
-import lopix.files.handlers as handlers
 import lopix.media.speaker as sound
 import lopix.pictures.kinds
 import lopix.service.file_types
@@ -40,12 +40,12 @@ enum Id {
     Picture = 1, Open, Previous, Next, Position, Smaller, Zoom, Larger, Information, Full, More,
     Status, Empty, Copy, Reveal, Animation, Actual, Fit, Close, Retry, Opening, Details,
     Path, Field, Head, Cancel, Confirm, Folder, Refresh, Loaded, Other, With, Slide, Tick, Right, Left,
-    Trash, Undo, Recycled,
+    Trash, Undo, Recycled, Applications,
 }
 struct Model {
     viewer: viewer.Viewer, image: images.ImageState, video: controls.Video,
     name: [1024]u8, title: [1100]u8, size: [64]u8, field: fields.FieldState, wrong: *const u8,
-    others: [12]apps.App, count: i64, slideshow: bool, original: Format,
+    lookup: others.Worker, choices: others.List, offered: bool, slideshow: bool, original: Format,
     source: recycle.Original, undo: recycle.Receipt, job: recycle.Job, worker: Thread,
 }
 const LOGO = @embed_bytes("../../data/org.lopix.Crisp.svg")
@@ -84,8 +84,16 @@ fn stage_event(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
     }
     return controls.hear(&m.video,w,e)
 }
+fn applications(data:*void) {
+    let msg = kit.Message { id:Id.Applications }
+    let _ = kit.post_to(data as *kit.Window,&msg)
+}
 fn display(m: *Model, w: *kit.Window) {
     let path = seq.current(&m.viewer.list)
+    m.choices.count = 0
+    m.offered = false
+    if path != null { others.start(&m.lookup,others.discover,applications,w as *void) }
+    others.ask(&m.lookup,path)
     if path == null {
         controls.close(&m.video,w)
         kit.close_image(&m.image)
@@ -519,19 +527,15 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
         n += 1
     }
     rows[n] = menu_item(Id.Reveal,"Show in folder",null,icons.Icon.Files); n += 1
-    let a = handlers.local(path)
-    let count = apps.fitting(&a,m.others[..])
-    var with: [12]MenuItem
-    m.count = 0
-    for i in 0..count {
-        let one = &m.others[i]
-        if str_equal(&one.id,about.DESKTOP) { continue }
-        m.others[m.count] = *one
-        let look = kit.app_look(&one.id)
-        with[m.count] = MenuItem { target:kit.key(Id.With,m.count+1),name:&m.others[m.count].name,picture:kit.row_picture(w,&look) }
-        m.count += 1
+    var with: [others.LIMIT]MenuItem
+    let list = &m.choices
+    // A menu can beat the notice, or the kit's message queue may be full.
+    others.take(&m.lookup,list)
+    for i in 0..list.count {
+        with[i] = MenuItem { target:kit.key(Id.With,i+1),name:&list.items[i].name,picture:kit.row_picture(w,&list.images[i]) }
     }
-    if m.count > 0 {
+    m.offered = list.count > 0
+    if m.offered {
         rows[n] = menu_item(Id.Other,"Open with",null,icons.Icon.OpenFolder)
         rows[n].role = MenuRole.Submenu
         n += 1
@@ -540,7 +544,7 @@ fn more(m: *Model, w: *kit.Window, context: bool) {
     if m.undo.valid { rows[n] = menu_item(Id.Undo,"Undo move to Trash","Ctrl+Z",icons.Icon.Undo); n += 1 }
     rows[n] = menu_item(Id.Close,"Close","Ctrl+W",icons.Icon.Close); n += 1
     if context { kit.menu(w,0,rows[..n]) } else { layouts.open_menu(w,Id.More,rows[..n]) }
-    if m.count > 0 { kit.submenu(w,Id.Other,1,with[..m.count]) }
+    if m.offered { kit.submenu(w,Id.Other,1,with[..list.count]) }
 }
 fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
     if thread_valid(m.worker) && a.id != Id.Close { return }
@@ -571,7 +575,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.More => { more(m,w,false) }
         Id.With => {
             let paths = [seq.current(&m.viewer.list)]
-            if a.row > 0 && a.row <= m.count && !apps.launch(&m.others[a.row-1].id,paths[..]) {
+            if m.offered && a.row > 0 && a.row <= m.choices.count && !apps.launch(&m.choices.items[a.row-1].id,paths[..]) {
                 kit.notice(w,0,"Could not open the other application.",null)
             }
         }
@@ -584,6 +588,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     match a.kind {
         kit.ActionKind.Start => { viewer.init(&m.viewer) }
         kit.ActionKind.Stop => {
+            others.close(&m.lookup)
             if thread_valid(m.worker) { let _ = thread_join(&m.worker) }
             kit.unwatch(w,Id.Folder)
             viewer.close(&m.viewer)
@@ -615,6 +620,12 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Context => { more(m,w,true) }
         kit.ActionKind.Undo => { if a.id == Id.Undo { change_file(m,w,true) } }
         kit.ActionKind.Message => {
+            if a.id == Id.Applications {
+                if others.take(&m.lookup,&m.choices) {
+                    for i in 0..m.choices.count { kit.row_picture(w,&m.choices.images[i]) }
+                }
+                kit.still(w)
+            }
             if a.id == Id.Loaded { finish(m,w) }
             if a.id == Id.Recycled { changed(m,w) }
         }

@@ -1,0 +1,114 @@
+// One selection at a time, plus the latest pending path. Only this
+// worker opens the file for its type or looks up desktop entries. The
+// result owns plain strings, never borrowed icons or GIO references.
+import std.mem
+import std.sync
+import crisp.about as about
+import lopix.files.app_icons as icons
+import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import shared.apps as apps
+import shared.names as names
+
+const LIMIT = 12
+struct List { items:[LIMIT]apps.App, images:[LIMIT]looks.Look, count:i64 }
+type Find = fn(*const u8,*List)
+struct State {
+    lock:Mutex, wake:CondVar, stop:bool, working:bool, pending:bool,
+    path:names.Path, generation:i64, ready:i64, result:List,
+    find:Find, tell:fn(*void), data:*void,
+}
+struct Worker { state:*State, thread:Thread }
+
+fn discover(path:*const u8, out:*List) {
+    let kind = handlers.local(path)
+    let count = apps.fitting(&kind,out.items[..])
+    for i in 0..count {
+        let one = &out.items[i]
+        if str_equal(&one.id,about.DESKTOP) { continue }
+        out.items[out.count] = *one
+        let image = &out.images[out.count]
+        out.count += 1
+        image.thing = pictures.Thing.Document
+        let info = looks.g_desktop_app_info_new(&one.id)
+        if info == null { continue }
+        image.thing = pictures.of_app(icons.kind_of(info))
+        looks.extract_app_icon_candidates(info,image)
+        looks.g_object_unref(info)
+    }
+}
+fn work(s:*State) {
+    mutex_lock(&s.lock)
+    loop {
+        while !s.pending && !s.stop { cond_wait(&s.wake,&s.lock) }
+        if s.stop { break }
+        let path = s.path
+        let generation = s.generation
+        s.pending = false
+        s.working = true
+        mutex_unlock(&s.lock)
+        var found: List
+        s.find(&path.text,&found)
+        mutex_lock(&s.lock)
+        s.working = false
+        if !s.stop && generation == s.generation {
+            s.result = found
+            s.ready = generation
+            // Only post a notice under this lock. Close revokes the
+            // destination here before the window can be released.
+            s.tell(s.data)
+        }
+    }
+    mutex_unlock(&s.lock)
+    heap_free(s as *u8)
+}
+fn start(q:*Worker, find:Find, tell:fn(*void), data:*void) -> bool {
+    if q.state != null { return true }
+    let s = heap_alloc_zeroed(sizeof(State)) as *State
+    if s == null { return false }
+    s.find = find; s.tell = tell; s.data = data
+    q.thread = thread_spawn(work,s)
+    if !thread_valid(q.thread) { heap_free(s as *u8); return false }
+    q.state = s
+    return true
+}
+fn ask(q:*Worker, path:*const u8) {
+    let s = q.state
+    if s == null { return }
+    mutex_lock(&s.lock)
+    s.generation += 1
+    s.ready = 0
+    s.pending = false
+    if path != null {
+        names.path_set(&s.path,path[..str_len(path)])
+        s.pending = !s.path.cut
+        if s.pending { cond_notify_one(&s.wake) }
+    }
+    mutex_unlock(&s.lock)
+}
+fn take(q:*Worker, out:*List) -> bool {
+    let s = q.state
+    if s == null { return false }
+    mutex_lock(&s.lock)
+    defer mutex_unlock(&s.lock)
+    if s.ready == 0 || s.ready != s.generation { return false }
+    *out = s.result
+    s.ready = 0
+    return true
+}
+fn close(q:*Worker) {
+    let s = q.state
+    if s == null { return }
+    mutex_lock(&s.lock)
+    s.stop = true
+    s.data = null
+    let busy = s.working
+    cond_notify_one(&s.wake)
+    mutex_unlock(&s.lock)
+    // The worker owns its allocation. A stuck mount may retain that one
+    // allocation, but can never hold up close or reach the window again.
+    if busy { let _ = thread_detach(&q.thread) }
+    else { let _ = thread_join(&q.thread) }
+    *q = Worker {}
+}

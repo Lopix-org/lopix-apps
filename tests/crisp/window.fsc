@@ -6,6 +6,7 @@ import std.os
 import std.sync
 import crisp.controls as controls
 import crisp.frames as frames
+import crisp.others as others
 import crisp.fixtures as files
 import crisp.player as player
 import crisp.sequence as seq
@@ -29,6 +30,61 @@ var out: *const u8
 var style: kit.Style
 var scale: i64
 
+// Block a resolver, not the window, while the selection changes twice.
+var lock: Mutex
+var wake: CondVar
+var started: i64
+var finished: i64
+var notices: i64
+var released: i64
+var caller: u64
+var pending: others.State
+fn blocked(path:*const u8, result:*others.List) {
+    mutex_lock(&lock)
+    started += 1
+    caller = thread_id()
+    cond_notify_all(&wake)
+    while released < started { cond_wait(&wake,&lock) }
+    result.count = 1
+    mem_copy_bytes(&result.items[0].id,path,str_len(path)+1)
+    finished += 1
+    cond_notify_all(&wake)
+    mutex_unlock(&lock)
+}
+fn notice(data:*void) {
+    mutex_lock(&lock)
+    notices += 1
+    cond_notify_all(&wake)
+    mutex_unlock(&lock)
+}
+fn lookup() {
+    var q: others.Worker
+    if !others.start(&q,blocked,notice,null) { t.check(false,"start application lookup"); return }
+    others.ask(&q,"first")
+    mutex_lock(&lock)
+    while started == 0 { cond_wait(&wake,&lock) }
+    mutex_unlock(&lock)
+    others.ask(&q,"skipped")
+    others.ask(&q,"last")
+    var result: others.List
+    t.check(!others.take(&q,&result),"no old choices while a lookup is in progress")
+    mutex_lock(&lock)
+    released = 2; cond_notify_all(&wake)
+    while notices == 0 { cond_wait(&wake,&lock) }
+    t.check(started == 2 && finished == 2 && notices == 1 && caller != thread_id(),"coalesce and discard obsolete lookup")
+    mutex_unlock(&lock)
+    t.check(others.take(&q,&result) && str_equal(&result.items[0].id,"last"),"only latest application IDs")
+    others.ask(&q,"stuck")
+    mutex_lock(&lock)
+    while started < 3 { cond_wait(&wake,&lock) }
+    mutex_unlock(&lock)
+    others.close(&q)
+    mutex_lock(&lock)
+    released = 3; cond_notify_all(&wake)
+    while finished < 3 { cond_wait(&wake,&lock) }
+    t.check(q.state == null && notices == 1,"close without waiting for a mount")
+    mutex_unlock(&lock)
+}
 fn picture(name: *const u8) {
     if out == null { return }
     var path: [512]u8
@@ -67,7 +123,19 @@ fn files_and_controls() {
     t.check(question != null && str_equal(question,"North shore.svg"),"information")
     picture("crisp-information")
     trial.answer(w,0)
+    // The menu must use this selection's prepared list, without replacing
+    // it from the filesystem on the thread opening the menu.
+    others.close(&m.lookup)
+    pending = others.State { generation:4,ready:4 }
+    pending.result.count = 1
+    mem_copy_bytes(&pending.result.items[0].id,"fixture.desktop",16)
+    mem_copy_bytes(&pending.result.items[0].name,"Fixture",8)
+    m.choices.count = 0
+    m.lookup.state = &pending
     trial.click(w,window.Id.More,1)
+    m.lookup.state = null
+    t.check(m.offered && m.choices.count == 1 && str_equal(&m.choices.items[0].id,"fixture.desktop"),
+        "More uses the prepared application list even before its notice arrives")
     picture("crisp-menu")
     trial.key(w,ESCAPE,0)
     trial.click(w,window.Id.Larger,1)
@@ -76,6 +144,8 @@ fn files_and_controls() {
     trial.key(w,0xff53,0)
     t.check(opened(files.LAKE),"arrow pans when zoomed")
     trial.key(w,0xff56,0)
+    t.check(!m.offered && (m.choices.count == 0 || !str_equal(&m.choices.items[0].id,"fixture.desktop")),
+        "drop old menu targets when changing files")
     t.check(opened(files.SOUTH) && kit.image_info(&m.image).high == 1600,"Page Down still opens the next picture")
     trial.key(w,0xff51,0)
     t.check(opened(files.LAKE),"Left when fitted")
@@ -333,6 +403,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     kit.picture_helper()
     mem_enable_mt()
     world.safe()
+    lookup()
     var light = false
     scale = 100
     if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }
