@@ -1,0 +1,102 @@
+// Opening files and changing defaults share one ordered queue. Neither
+// action uses the menu's snapshot of the file type or its preferred handler.
+import std.mem
+import explorer.archives as archives
+import explorer.commands as commands
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import shared.apps as apps
+import shared.background as bg
+import shared.bag
+import shared.disk as disk
+
+enum Action { Open, With, Always, Remember, Compress, Extract }
+struct Request {
+    paths: Bag, id: [200]u8, action: Action, expected: disk.Info,
+    no_app: *const u8, failed: bool, unchanged: bool, generation: u64,
+    fits: [8]apps.App, icons: [8]looks.Look, count: i64,
+}
+fn send(m: *window.Model, w: *kit.Window, paths: []const *const u8, id: *const u8, action: Action) -> bool {
+    if paths.len == 0 || (action != Action.Compress && action != Action.Extract && commands.too_many(w,paths)) { return false }
+    let q = heap_alloc_zeroed(sizeof(Request)) as *Request
+    if q != null {
+        q.action = action
+        if action == Action.Always { q.expected = m.sheet.info }
+        if action == Action.Remember { q.expected = m.sheet.chooser.catalog.info }
+        q.generation = m.sheet.pick_gen
+        if id != null {
+            let n = str_len(id)
+            if n == 0 || n >= 200 { drop(q as *void); return false }
+            mem_copy_bytes(&q.id,id,n+1)
+        }
+        for path in paths { if !bag_add(&q.paths,path[..str_len(path)]) { break } }
+        if q.paths.count != paths.len { drop(q as *void) }
+        else if bg.send(&m.opening,w,window.Id.Background,bg.Item { data:q as *void,work:run,apply:answer,drop:drop }) { return true }
+    }
+    kit.notice(w,window.Id.Open,"Could not start this request",null)
+    return false
+}
+fn drop(data: *void) { bag_close(&(data as *Request).paths); heap_free(data as *u8) }
+fn run(data: *void, _stop: *const bool) {
+    let q = data as *Request
+    let paths = (q.paths.at as **const u8)[..q.paths.count]
+    if q.action == Action.Extract || q.action == Action.Compress {
+        q.failed = archives.launch(paths,q.action == Action.Extract) != handlers.Result.Ok
+        return
+    }
+    if q.action != Action.Open {
+        if q.action == Action.Remember || q.action == Action.Always {
+            let kind = handlers.local(paths[0])
+            var now: disk.Info
+            q.unchanged = disk.look(disk.HERE,paths[0],true,&now) != 0 || !disk.same_file(&now,&q.expected) || !apps.always(&kind,&q.id)
+            if q.action == Action.Always && !q.unchanged { q.count = apps.fitting_icons(&kind,q.fits[..],&q.icons[0]) }
+        }
+        if q.action != Action.Always { q.failed = !apps.launch(&q.id,paths) }
+        return
+    }
+    // Only comparisons of the copied keys are repeated, never file queries.
+    // Somebody asked for these files. Closing the window does not take that back.
+    var kinds: [apps.AT_ONCE]handlers.Association
+    for i in 0..paths.len {
+        kinds[i] = handlers.local(paths[i])
+    }
+    var done: [apps.AT_ONCE]bool
+    for i in 0..paths.len {
+        if done[i] { continue }
+        var same: [apps.AT_ONCE]*const u8
+        var n = 0
+        for j in i..paths.len {
+            if !done[j] && str_equal(&kinds[j].key,&kinds[i].key) {
+                same[n] = paths[j]
+                n += 1
+                done[j] = true
+            }
+        }
+        var one: [1]apps.App
+        if apps.fitting(&kinds[i],one[..]) == 0 { q.no_app = paths[i]; continue }
+        if !apps.launch(&one[0].id,same[..n]) { q.failed = true }
+    }
+}
+fn answer(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *window.Model
+    let q = data as *Request
+    if q.action == Action.Extract || q.action == Action.Compress {
+        if q.failed {
+            var id = window.Id.Compress
+            if q.action == Action.Extract { id = window.Id.Extract }
+            kit.notice(w,id,"Helix could not be started with this selection",null)
+        }
+        return
+    }
+    if q.no_app != null { commands.no_app(w,q.no_app) }
+    if q.unchanged { kit.notice(w,window.Id.Choose,"It could not be made the usual app",null) }
+    if q.failed { kit.notice(w,window.Id.Open,"The program could not be started",null) }
+    let s = &m.sheet
+    if q.action == Action.Always && !q.unchanged && s.pick_gen == q.generation && kit.panel_open(w,window.Id.Sheet) {
+        s.fits = q.fits
+        s.fit_looks = q.icons
+        s.fit_count = q.count
+    }
+}

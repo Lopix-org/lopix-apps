@@ -11,6 +11,7 @@ import explorer.emptying as emptying
 import explorer.errand as errand
 import explorer.icons as eicons
 import explorer.listing as listing
+import explorer.opening as opening
 import explorer.pane as pn
 import explorer.places as places
 import explorer.probes as probes
@@ -21,7 +22,6 @@ import explorer.window as window
 import shared.words as words
 import explorer.work as work
 import lopix.app.kit as kit
-import lopix.files.handlers as handlers
 import lopix.ui.long_rows
 import shared.bag
 import shared.disk as disk
@@ -45,7 +45,7 @@ fn open(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
         if listing.row(&p.l,row).folder { folders[k] = path; k += 1 } else { files[n] = path; n += 1 }
         row = long_next_selected(&p.rows,row+1)
     }
-    if n > 0 { open_files(w,files[..n]) }
+    if n > 0 { let _ = opening.send(m,w,files[..n],null,opening.Action.Open) }
     if k > MOST_TABS { kit.notice(w,window.Id.Open,"These are too many folders to open at once",null); return }
     for i in 1..k { window.add_tab(m,w,folders[i],null,false) }
     if k > 0 { window.go(m,w,folders[0],null) }
@@ -58,41 +58,11 @@ fn no_app(w: *kit.Window, path: *const u8) {
     txt.add(&out,"No program opens "); words.quoted(&out,&name); txt.add(&out,". Choose one with “Open with”.")
     kit.notice(w,window.Id.Open,&b,null)
 }
-// Files of one kind go to one start of their program.
-fn open_files(w: *kit.Window, paths: []const *const u8) {
-    if too_many(w,paths) { return }
-    var done: [apps.AT_ONCE]bool
-    for i in 0..paths.len {
-        if done[i] { continue }
-        let kind = handlers.local(paths[i])
-        var one: [1]apps.App
-        if apps.fitting(&kind,one[..]) == 0 { no_app(w,paths[i]); done[i] = true; continue }
-        var best: [8]apps.App
-        apps.fitting(&kind,best[..])
-        var same: [apps.AT_ONCE]*const u8
-        var n = 0
-        for j in i..paths.len {
-            if done[j] { continue }
-            let other = handlers.local(paths[j])
-            if j > i && !str_equal(&other.key,&kind.key) { continue }
-            same[n] = paths[j]
-            n += 1
-            done[j] = true
-        }
-        start_app(w,&best[0].id,same[..n])
-    }
-}
 fn too_many(w: *kit.Window, paths: []const *const u8) -> bool {
     if paths.len <= apps.AT_ONCE { return false }
     kit.notice(w,window.Id.Open,"These are too many files to open at once",null)
     return true
 }
-fn start_app(w: *kit.Window, id: *const u8, paths: []const *const u8) {
-    if too_many(w,paths) { return }
-    if apps.launch(id,paths) { return }
-    kit.notice(w,window.Id.Open,"The program could not be started",null)
-}
-
 // ---- Jobs ----
 
 fn run(m: *window.Model, w: *kit.Window, @consume t: *tasks.Task) -> bool {
@@ -459,7 +429,7 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.Open => { open(m,w,p) }
         window.Id.OpenTab => { for path in pn.chosen(p,w) { window.add_tab(m,w,path,null,true) } }
         window.Id.OpenWindow => { for path in pn.chosen(p,w) { window.open_window(m,w,path); break } }
-        window.Id.With => { if a.row >= 1 && a.row <= m.fit_count { start_app(w,&m.fits[a.row-1].id,pn.chosen(p,w)) } }
+        window.Id.With => { if a.row >= 1 && a.row <= m.fit_count { let _ = opening.send(m,w,pn.chosen(p,w),&m.fits[a.row-1].id,opening.Action.With) } }
         window.Id.Choose => { sheets.open_chooser(m,w,p) }
         window.Id.Compress,window.Id.Extract => {
             let offer = archives.offer(p,m.office != null || m.called != null)
@@ -468,8 +438,10 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
             let paths = pn.chosen(p,w)
             if paths.len != p.chosen {
                 kit.notice(w,a.id,"The whole selection could not be read",null)
-            } else if archives.launch(paths,extract) != handlers.Result.Ok {
-                kit.notice(w,a.id,"Helix could not be started with this selection",null)
+            } else {
+                var action = opening.Action.Compress
+                if extract { action = opening.Action.Extract }
+                let _ = opening.send(m,w,paths,null,action)
             }
         }
         window.Id.Show => {

@@ -1,0 +1,166 @@
+// Real GIO content probes and desktop files, with only our own handlers in XDG.
+import std.env
+import std.mem
+import std.os
+import explorer.commands as commands
+import explorer.drives as drives
+import explorer.painter as painter
+import explorer.pane as pn
+import explorer.sheets as sheets
+import explorer.window as window
+import explorer.world as world
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.files.handlers as handlers
+import lopix.files.looks as looks
+import lopix.draw.canvas
+import lopix.theme.metrics
+import lopix.ui.long_rows
+import shared.apps as apps
+import shared.background as bg
+
+var app: kit.App
+const ONE = "/tmp/w/a/one.mp4"
+const TWO = "/tmp/w/a/two.mp4"
+const DEFAULTS = "/tmp/home/mimeapps.list"
+const BEFORE = "[Default Applications]\nvideo/mp4v-es=first.desktop;\nvideo/mp4=first.desktop;\n[Added Associations]\nvideo/mp4=first.desktop;second.desktop;\n"
+
+fn contains(s: []const u8, word: *const u8) -> bool {
+    let n = str_len(word)
+    for i in 0..s.len-n+1 { if mem_cmp_bytes(&s[i],word,n) == 0 { return true } }
+    return false
+}
+fn turn(w: *kit.Window) {
+    rounds.messages(&app)
+    trial.settle(w)
+    os_sleep_ms(1)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
+    world.fresh()
+    world.folder("/tmp/home/data/applications")
+    world.folder("/tmp/w/share")
+    world.symlink("/usr/share/mime","/tmp/w/share/mime")
+    t.check(env_set("XDG_DATA_HOME","/tmp/home/data") == 0,"isolated application paths")
+    t.check(env_set("XDG_DATA_DIRS","/tmp/w/share") == 0,"isolated application paths")
+    t.check(env_set("XDG_CONFIG_DIRS","/tmp/w/empty") == 0,"isolated application paths")
+    world.file("/tmp/home/first.svg","<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='red'/></svg>")
+    world.file("/tmp/home/data/applications/first.desktop","[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/true %F\nIcon=/tmp/home/first.svg\nMimeType=video/mp4;\n")
+    world.file("/tmp/home/data/applications/second.desktop","[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/true %F\nIcon=second\nMimeType=video/mp4;\n")
+    world.folder("/tmp/home/bin")
+    world.file("/tmp/home/bin/lopix-helix","#!/bin/sh\n")
+    t.check(@syscall(90,"/tmp/home/bin/lopix-helix",493) == 0 && env_set("PATH","/tmp/home/bin:/usr/bin") == 0,"a Helix that can start")
+    world.file("/tmp/home/data/applications/org.lopix.Helix.desktop","[Desktop Entry]\nType=Application\nName=Helix\nExec=lopix-helix -- %F\nMimeType=application/zip;\n")
+    world.file(DEFAULTS,BEFORE)
+    world.file(ONE,"movie")
+    world.file(TWO,"movie")
+    let kind = handlers.local(ONE)
+    t.check(str_equal(&kind.key,"video/mp4"),"GIO sees the test type")
+    let m = window.new_model()
+    if m == null { return 1 }
+    window.begin_with(m,"/tmp/w/a")
+    let program = window.program()
+    let w = trial.open(&app,&program,m,960,640)
+    if w == null { window.forget(m); return 1 }
+    let p = window.active(m)
+    while p.state == pn.State.Reading { turn(w) }
+    t.check(p.l.row_count == 2,"files listed")
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.helix,"Helix is known before the first menu")
+    long_add(&p.rows,0)
+    pn.tally(p)
+    // As if Helix had just been installed. The answer may not move the rows
+    // of the open menu, where the pointer already is over one of them.
+    m.helix = false
+    window.file_menu(m,w,p)
+    trial.settle(w)
+    let short = app.menu.items.len
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.helix && m.fit_count == 2 && app.menu.items.len == short,"an answer never moves the rows of an open menu")
+    trial.key(w,0xff1b,0)
+    window.file_menu(m,w,p)
+    t.check(m.fit_count == 0,"no handler discovery inline in the menu")
+    trial.settle(w)
+    t.check(app.menu.items.len == short+2,"the next menu offers Compress")
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.fit_count == 2 && str_equal(&m.fits[0].id,"first.desktop") && app.menu.subs[0].items.len == 4,"open submenu gets ranked handlers")
+    // The popup has its own copies of both the root row and the submenu.
+    let descriptor = looks.app("first.desktop")
+    let size = native_metrics(&w.theme,0,w.compact).category_icon
+    var real: *void
+    for _ in 0..400 {
+        real = looks.acquire_cached_surface(&descriptor,size,w.view.percent,0u32,false)
+        if real != null { break }
+        os_sleep_ms(5)
+    }
+    app.rounds.icons_due = 1
+    rounds.icons_ready(&app,1)
+    trial.settle(w)
+    t.check(real != null && app.menu.subs[0].items[0].picture == real &&
+        app.menu.popup.views[0].rows[0].item.picture == real,"finished icon replaces both menu stand-ins")
+    if real != null { cairo_surface_destroy(real) }
+    trial.key(w,0xff1b,0)
+    window.file_menu(m,w,p)
+    trial.settle(w)
+    trial.key(w,0xff1b,0)
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.fit_count == 0,"late completion leaves a dismissed menu alone")
+
+    let paths = [ONE,TWO]
+    sheets.choose_for(m,w,paths[..],true)
+    let c = m.sheet.chooser
+    t.check(c != null && c.count == 0,"no app scan inline in the chooser")
+    trial.settle(w)
+    if c != null { layouts.put_text(&c.find,"sec"); sheets.sift(c) }
+    while bg.busy(m.metadata) { turn(w) }
+    if c != null {
+        t.check(c.count == 1 && str_equal(sheets.app_name(c as *void,0),"Second"),"filter typed during discovery still applies")
+        layouts.put_text(&c.find,"")
+        sheets.sift(c)
+        t.check(c.count == 3 && str_equal(sheets.app_name(c as *void,2),"Second"),"all test handlers")
+        let _ = long_go(&c.rows,2)
+        // No spare worker. A request refused here must not save or launch inline.
+        var held = 0
+        while bg.reserve() { held += 1 }
+        sheets.use_app(m,w)
+        for _ in 0..held { bg.finished() }
+        t.check(world.has(DEFAULTS,BEFORE),"no synchronous default write on worker exhaustion")
+        t.check(kit.panel_open(w,window.Id.Chooser),"failed submission keeps the choice")
+        sheets.use_app(m,w)
+        while bg.busy(m.opening) { turn(w) }
+        let saved = t.whole_file(DEFAULTS)
+        t.check(saved.ptr != null && contains(saved,"video/mp4=second.desktop\n") &&
+            contains(saved,"video/mp4v-es=second.desktop\n"),"worker saves the choice for both names of the type")
+        if saved.ptr != null { heap_free(saved.ptr) }
+        var first: [1]apps.App
+        t.check(apps.fitting(&kind,first[..]) == 1 && str_equal(&first[0].id,"second.desktop"),"chosen default wins")
+        kit.close_panel(w)
+        trial.settle(w)
+    }
+    long_add(&p.rows,1)
+    pn.tally(p)
+    let reads = @atomic_load(&handlers.local_queries,relaxed)
+    commands.open(m,w,p)
+    while bg.busy(m.opening) { turn(w) }
+    t.check(@atomic_load(&handlers.local_queries,relaxed)-reads == 2,"one content query per selected file")
+    sheets.open_for(m,w,paths[..1])
+    t.check(m.sheet.fit_count == 0 && m.sheet.pending,"Properties starts without synchronous handlers")
+    trial.settle(w)
+    while bg.busy(m.properties) { turn(w) }
+    t.check(m.sheet.fit_count == 2 && str_equal(&m.sheet.fits[0].id,"second.desktop"),"Properties shows the chosen app")
+    if m.sheet.fit_count == 2 {
+        let change = kit.Action { kind:kit.ActionKind.Change,id:window.Id.SheetWith,value:1 }
+        window.act(m as *void,w,&change)
+        t.check(str_equal(&m.sheet.fits[0].id,"second.desktop"),"no inline default change in Properties")
+        while bg.busy(m.opening) { turn(w) }
+        t.check(str_equal(&m.sheet.fits[0].id,"first.desktop"),"Properties receives the new default")
+    }
+    trial.close(w)
+    window.sweep()
+    drives.wait_for_all()
+    t.check(bg.wait_for_all(5000),"worker cleanup")
+    return t.result()
+}

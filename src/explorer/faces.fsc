@@ -1,33 +1,122 @@
-// The pictures of programs for a menu. Looking for them asks many folders, so a thread
-// does it, and lopix.files.looks keeps what it found. The menu waits a moment and shows
-// a drawing in place of those that are not there by then. They are there the next time.
-import std.math
+// The menu opens immediately. The worker owns a path, never a selection or
+// popup. Only the same still-open menu may accept the ranked applications.
 import std.mem
-import explorer.errand as errand
+import explorer.archives as archives
+import explorer.pane as pn
+import explorer.window as window
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.menu as menu
+import lopix.files.handlers as handlers
 import lopix.files.looks as looks
+import lopix.platform.popup_menu as popup
+import lopix.theme.metrics
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.state
 import shared.apps as apps
+import shared.background as bg
+import shared.names as names
 
 const MOST = 8
-struct Faces { e: errand.Errand, ids: [MOST][200]u8, count: i64, looks: [MOST]looks.Look, ready: i64 }
-fn start(all: []const apps.App) -> *Faces {
-    let f = heap_alloc_zeroed(sizeof(Faces)) as *Faces
-    if f == null { return null }
-    f.count = min_i64(MOST,all.len)
-    for i in 0..f.count { f.ids[i] = all[i].id }
-    if !errand.start(&f.e,null,0,0,look,drop,f as *void) { heap_free(f as *u8); return null }
-    return f
+struct Pictures { icons: [MOST]looks.Look, ready: [MOST]bool }
+struct Request {
+    path: names.Path, generation: u64, pane: i64, version: i64, folder: bool,
+    fits: [MOST]apps.App, icons: [MOST]looks.Look, count: i64, helix: bool,
 }
-fn look(data: *void) {
-    let f = data as *Faces
-    for i in 0..f.count {
-        if errand.is_stopped(&f.e) { return }
-        f.looks[i] = looks.app(&f.ids[i])
-        @atomic_store(&f.ready,i+1,release)
-    }
+fn start(m: *window.Model, w: *kit.Window, p: *pn.Pane, folder: bool) {
+    let q = heap_alloc_zeroed(sizeof(Request)) as *Request
+    if q == null { return }
+    q.generation = m.menu_gen
+    q.pane = p.number
+    q.version = p.version
+    q.folder = folder
+    if !pn.path_of(p,long_next_selected(&p.rows,0),&q.path) { drop(q as *void); return }
+    let _ = bg.send(&m.metadata,w,window.Id.Background,bg.Item { data:q as *void,key:1,work:read,apply:answer,drop:drop })
+}
+// Before the first menu, so that its rows are complete when it opens.
+fn look_for_helix(m: *window.Model, w: *kit.Window) {
+    let q = heap_alloc_zeroed(sizeof(Request)) as *Request
+    if q == null { return }
+    q.folder = true
+    q.generation = m.menu_gen
+    let _ = bg.send(&m.metadata,w,window.Id.Background,bg.Item { data:q as *void,key:1,work:read,apply:answer,drop:drop })
 }
 fn drop(data: *void) { heap_free(data as *u8) }
-// Null while it is not there.
-fn face(f: *const Faces, i: i64) -> *const looks.Look {
-    if f == null || i >= @atomic_load(&f.ready,acquire) { return null }
-    return &f.looks[i]
+fn read(data: *void, stop: *const bool) {
+    let q = data as *Request
+    q.helix = archives.installed()
+    if q.folder || @atomic_load(stop,acquire) { return }
+    let kind = handlers.local(&q.path.text)
+    if !@atomic_load(stop,acquire) { q.count = apps.fitting_icons(&kind,q.fits[..],&q.icons[0]) }
+}
+fn answer(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *window.Model
+    let q = data as *Request
+    // For the next menu. The rows of an open one stay where the pointer is.
+    m.helix = q.helix
+    if q.count == 0 { return }
+    let p = window.active(m)
+    if m.menu_gen != q.generation || p == null || p.number != q.pane || p.version != q.version { return }
+    let shown = &w.app.menu
+    if !menu.shown(w) || shown.items.len == 0 || !same_key(shown.items[0].target,kit.key(window.Id.Open,1)) { return }
+    var path: names.Path
+    if !pn.path_of(p,long_next_selected(&p.rows,0),&path) || !str_equal(&path.text,&q.path.text) { return }
+    let e = pn.one(p)
+    if e == null || e.folder != q.folder || (!q.folder && (shown.sub_count != 1 ||
+        !same_key(shown.subs[0].target,kit.key(window.Id.OpenWith,1)))) { return }
+
+    // Use the popup's own arena and references, as for the initial rows. A
+    // refresh keeps its anchor and grabs and cannot reopen a dismissed menu.
+    var rows: [16]menus.MenuItem
+    var with: [10]menus.MenuItem
+    let n = window.file_rows(m,p,e,rows[..],m.menu_helix)
+    if n != shown.items.len { return }
+    let root = memory.memory_take(&shown.memory,n*sizeof(menus.MenuItem)) as *menus.MenuItem
+    if root == null { return }
+    let sub = memory.memory_take(&shown.memory,(q.count+2)*sizeof(menus.MenuItem)) as *menus.MenuItem
+    if sub == null { return }
+    m.fit_count = q.count
+    m.fits = q.fits
+    m.menu_pictures = Pictures { icons:q.icons }
+    let k = window.with_rows(m,w,&q.icons[0],with[..])
+    rows[0].picture = with[0].picture
+    input.copy_items(&shown.memory,with[..k],sub[..k])
+    shown.subs[0].items = sub[..k]
+    input.copy_items(&shown.memory,rows[..n],root[..n])
+    shown.items = root[..n]
+    let _ = popup.popup_menu_refresh(&shown.popup)
+    let _ = menu.tell(w)
+}
+
+// The kit rebuilds the owner on decode, but the open popup keeps copies of
+// its rows. Update only their pictures, without interrupting a press. At
+// most one new reference per handler lives until the menu is released.
+fn pictures(m: *window.Model, w: *kit.Window) {
+    if m.fit_count == 0 || !menu.shown(w) { return }
+    let shown = &w.app.menu
+    if shown.sub_count != 1 || !same_key(shown.subs[0].target,kit.key(window.Id.OpenWith,1)) ||
+        shown.subs[0].items.len != m.fit_count+2 { return }
+    let size = native_metrics(&w.theme,0,w.compact).category_icon
+    let p = &shown.popup
+    for i in 0..m.fit_count {
+        if m.menu_pictures.ready[i] { continue }
+        let image = looks.acquire_cached_surface(&m.menu_pictures.icons[i],size,w.view.percent,0u32,false)
+        if image == null { continue }
+        let row = &shown.subs[0].items[i]
+        m.menu_pictures.ready[i] = true
+        if image == row.picture { memory.cairo_surface_destroy(image); continue }
+        let own = memory.memory_retain_surface(&shown.memory,image)
+        memory.cairo_surface_destroy(image)
+        if own == null { continue }
+        row.picture = own
+        if i == 0 { shown.items[0].picture = own }
+        for level in 0..p.level_count {
+            let v = &p.views[level]
+            if (level == 0 && i != 0) || i >= v.count { continue }
+            v.rows[i].item.picture = own
+            popup.pm_stale_row(p,level,v.nodes[i].key)
+        }
+    }
 }

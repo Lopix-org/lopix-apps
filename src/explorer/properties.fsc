@@ -1,0 +1,158 @@
+// One ordered lane per window. Reads may replace a waiting read, writes
+// never replace each other. A worker owns its path and any helper reference.
+// Closing detaches the lane, so a stalled mount cannot hold the window.
+import std.mem
+import explorer.admin as admin
+import explorer.icons as icons
+import explorer.measure as measure
+import explorer.window as window
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.files.handlers as handlers
+import lopix.files.kinds as kinds
+import lopix.files.looks as looks
+import lopix.icons.decode as decode
+import lopix.icons.directory as directory
+import lopix.icons.index as index
+import shared.apps as apps
+import shared.background as bg
+import shared.disk as disk
+import shared.names as names
+import shared.text as txt
+
+struct Read {
+    path: names.Path, generation: u64, office: *admin.Admin,
+    info: disk.Info, what: kinds.What, look: looks.Look, icon: directory.DirIcon,
+    editable: bool, writable: bool, fits: [8]apps.App, pictures: [8]looks.Look, count: i64,
+}
+fn ask(m: *window.Model, w: *kit.Window, path: *const u8) -> bool {
+    let q = heap_alloc_zeroed(sizeof(Read)) as *Read
+    if q == null { return false }
+    names.path_set(&q.path,path[..str_len(path)])
+    if q.path.cut { heap_free(q as *u8); return false }
+    q.generation = m.sheet.pick_gen
+    q.office = admin.hold(m.office)
+    return bg.send(&m.properties,w,window.Id.Background,bg.Item { data:q as *void,key:1,work:read,apply:arrive,drop:drop_read })
+}
+fn drop_read(data: *void) {
+    admin.release((data as *Read).office)
+    heap_free(data as *u8)
+}
+fn read(data: *void, stop: *const bool) {
+    let q = data as *Read
+    let path = &q.path.text as *const u8
+    var folder: names.Path
+    var name: [256]u8
+    let _ = names.split(q.path.text[..q.path.len],&folder,&name)
+    var broken: bool
+    if q.office != null {
+        broken = admin.look_stop(q.office,path,true,stop,&q.info) != 0
+        if broken { admin.look_stop(q.office,path,false,stop,&q.info) }
+    } else {
+        broken = disk.look(disk.HERE,path,true,&q.info) != 0
+        if broken { disk.look(disk.HERE,path,false,&q.info) }
+    }
+    if @atomic_load(stop,acquire) { return }
+    q.what = kinds.kind_of(name[..str_len(&name)],q.info.kind == disk.Kind.Folder,broken,q.info.mode)
+    if q.info.kind == disk.Kind.Folder {
+        icons.fill_folder_look_sync(path,q.office == null,&q.icon,&q.look)
+        var link: disk.Info
+        if q.office == null && disk.look(disk.HERE,path,false,&link) == 0 &&
+            link.kind == disk.Kind.Folder && disk.same_file(&link,&q.info) {
+            q.editable = true
+            q.writable = @syscall(439,disk.HERE,path,2,0x200) == 0
+        }
+        return
+    }
+    icons.fill_file_look_sync(name[..str_len(&name)],q.info.mode,broken,kinds.thing(q.what),&q.look)
+    if !broken && !@atomic_load(stop,acquire) {
+        let kind = handlers.local(path)
+        q.count = apps.fitting_icons(&kind,q.fits[..],&q.pictures[0])
+    }
+}
+fn arrive(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *window.Model
+    let q = data as *Read
+    let s = &m.sheet
+    if s.pick_gen != q.generation || !kit.panel_open(w,window.Id.Sheet) { return }
+    if m.office != q.office { kit.close_panel(w); return }
+    s.pending = false
+    s.what = q.what
+    s.info = q.info
+    s.look = q.look
+    s.can_edit_icon = q.editable
+    s.dir_writable = q.writable
+    s.has_dir_icon = q.editable && q.icon.kind != directory.DirIconKind.None
+    if s.has_dir_icon { layouts.put_text(&s.dir_icon,&q.icon.value) }
+    s.fits = q.fits
+    s.fit_looks = q.pictures
+    s.fit_count = q.count
+    if s.info.kind == disk.Kind.Folder {
+        let one = [s.items.at[0] as *const u8]
+        s.sum = measure.start_measure(m.office,one[..],window.measured,w as *void)
+    }
+}
+
+struct Change {
+    path: names.Path, expected: disk.Info, generation: u64, edit: u64,
+    value: [512]u8, ext: index.IconExt, colors: decode.SymbolicColors,
+    error: *const u8, look: looks.Look,
+}
+fn save(m: *window.Model, w: *kit.Window, value: []const u8, ext: index.IconExt) -> bool {
+    let s = &m.sheet
+    let q = heap_alloc_zeroed(sizeof(Change)) as *Change
+    if q == null { return false }
+    names.path_set(&q.path,s.items.at[0][..str_len(s.items.at[0])])
+    if q.path.cut || value.len >= q.value[..].len { heap_free(q as *u8); return false }
+    if value.len > 0 { mem_copy_bytes(&q.value,value.ptr,value.len) }
+    q.ext = ext
+    q.colors = decode.symbolic_colors_from_theme(&w.theme)
+    q.expected = s.info
+    q.generation = s.pick_gen
+    q.edit = s.edit_gen
+    return bg.send(&m.properties,w,window.Id.Background,bg.Item { data:q as *void,work:write,apply:saved,drop:drop_change })
+}
+fn drop_change(data: *void) { heap_free(data as *u8) }
+fn write(data: *void, stop: *const bool) {
+    let q = data as *Change
+    if q.ext != index.IconExt.None {
+        let surf = decode.decode_icon_file(&q.value,q.ext,48,false,q.colors,true)
+        if surf == null { q.error = "That file is not a valid icon image"; return }
+        cairo_surface_destroy(surf)
+    }
+    if @atomic_load(stop,acquire) { return }
+    // Pin the original folder without following a replacement symlink. Keep
+    // the descriptor through the checked read, synced rename and parent sync.
+    q.error = "Could not save the folder icon"
+    if q.value[0] == 0 { q.error = "Could not restore the default folder icon" }
+    let fd = disk.open_folder(disk.HERE,&q.path.text,false)
+    if fd < 0 { return }
+    defer disk.shut(fd)
+    var now: disk.Info
+    if disk.look_at(fd,&now) != 0 || !disk.same_file(&now,&q.expected) || @atomic_load(stop,acquire) { return }
+    var pinned: [64]u8
+    var t = txt.Text { at:&pinned,room:64 }
+    txt.add(&t,"/proc/self/fd/")
+    txt.add_number(&t,fd)
+    if !directory.write_directory_icon(&pinned,&q.value) { return }
+    // Clearing the only key can unlink the file instead of replacing it.
+    if q.value[0] == 0 && @syscall(74,fd) != 0 { return }
+    q.error = null
+    var icon: directory.DirIcon
+    icons.fill_folder_look_sync(&q.path.text,true,&icon,&q.look)
+}
+fn saved(owner: *void, w: *kit.Window, data: *void) {
+    let q = data as *Change
+    if q.error == null { window.invalidate_dir_icon_all(w,&q.path.text) }
+    let s = &(owner as *window.Model).sheet
+    if s.pick_gen != q.generation || s.items.count != 1 || !str_equal(s.items.at[0],&q.path.text) { return }
+    if q.error == null {
+        s.has_dir_icon = q.value[0] != 0
+        s.look = q.look
+    }
+    // A late reset must not erase new input.
+    if s.edit_gen != q.edit { return }
+    s.dir_icon_err = q.error
+    if q.error == null && q.value[0] == 0 { layouts.put_text(&s.dir_icon,"") }
+}
