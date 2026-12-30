@@ -1,0 +1,9 @@
+*.fsc text eol=lf
+*.mk text eol=lf
+Makefile text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.png binary
+*.webp binary
+*.ttf binary
+tests/larp/records/** -text
