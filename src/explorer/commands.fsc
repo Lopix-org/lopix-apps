@@ -13,6 +13,7 @@ import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.pane as pn
 import explorer.places as places
+import explorer.probes as probes
 import explorer.sheets as sheets
 import explorer.tasks as tasks
 import explorer.window as window
@@ -434,8 +435,8 @@ fn ended(m: *window.Model, w: *kit.Window, t: *tasks.Task) {
     if now != null {
         if now.one != p { pn.refresh(now.one) }
         if now.two != null && now.two != p { pn.refresh(now.two) }
-        if now.one.show == pn.Show.Search { searched(now.one,t) }
-        if now.two != null && now.two.show == pn.Show.Search { searched(now.two,t) }
+        if now.one.show == pn.Show.Search { probes.searched(m,w,now.one) }
+        if now.two != null && now.two.show == pn.Show.Search { probes.searched(m,w,now.two) }
     }
     if s.problems > 0 {
         var a: [100]u8
@@ -463,27 +464,6 @@ fn ended(m: *window.Model, w: *kit.Window, t: *tasks.Task) {
         kit.notice(w,window.Id.Undone+number,&b,undo_word)
     }
 }
-// Results that are gone or have another name now.
-fn searched(p: *pn.Pane, t: *const tasks.Task) {
-    var to = 0
-    let l = &p.l
-    for i in 0..l.count {
-        var one: names.Path
-        names.path_set(&one,(&p.top)[..str_len(&p.top)])
-        names.path_down(&one,l.at[i].name[..str_len(l.at[i].name)])
-        var info: disk.Info
-        if disk.look(disk.HERE,&one.text,false,&info) == -disk.NOT_THERE { continue }
-        l.at[to] = l.at[i]
-        to += 1
-    }
-    if to == l.count { return }
-    l.count = to
-    let _ = long_reset(&p.rows,0)
-    let _ = listing.arrange(l,listing.Order.Found,false,true)
-    let _ = long_reset(&p.rows,l.row_count)
-    pn.tally(p)
-}
-
 // ---- Rows of menus, keys, buttons of the bar ----
 
 fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {

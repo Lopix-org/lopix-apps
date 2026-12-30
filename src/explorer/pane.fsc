@@ -24,7 +24,7 @@ const READ = 900
 const FOUND = 901
 // Belongs to the pane until it is left, then to its thread.
 struct Reading {
-    e: errand.Errand, trash: bool, path: [4096]u8, l: listing.Listing,
+    e: errand.Errand, argument: bool, select: [256]u8, trash: bool, path: [4096]u8, l: listing.Listing,
     free: i64, dev: u64, may_write: bool, began: i64, took: i64, office: *admin.Admin,
     // Watching: the thread watches the folder from before it reads, so no change is lost.
     watching: bool, watch: watch.Watch,
@@ -33,7 +33,7 @@ const WAYS = 60
 // A place in the history, with the file that had the cursor.
 struct Way { path: *u8, name: *u8 }
 struct Pane {
-    number: i64, w: *kit.Window, show: Show, state: State, error: i64, slow: bool,
+    number: i64, version: i64, review: i64, argument: bool, w: *kit.Window, show: Show, state: State, error: i64, slow: bool,
     path: [4096]u8, l: listing.Listing, rows: LongState, reading: *Reading,
     // Fresh: the next contents are other ones, not the same folder again.
     fresh: bool, again: bool, took: i64, read_at: i64, want: Bag, rename: bool,
@@ -133,6 +133,7 @@ fn go_up(p: *Pane) -> bool {
 // ---- Reading ----
 
 fn load(p: *Pane, path: *const u8, select: *const u8) {
+    p.version += 1
     end_search(p)
     var keep: [4096]u8
     var t = txt.Text { at:&keep,room:4096 }
@@ -170,6 +171,8 @@ fn read(p: *Pane) {
     let r = heap_alloc_zeroed(sizeof(Reading)) as *Reading
     if r != null {
         r.trash = p.show == Show.Trash
+        r.argument = p.argument && !r.trash && p.office == null
+        p.argument = false
         mem_copy_bytes(&r.path,&p.path,4096)
         r.began = kit.now()
         r.watching = p.watch.fd < 0
@@ -202,6 +205,15 @@ fn read_far(r: *Reading) {
 fn read_through(data: *void) {
     let r = data as *Reading
     r.free = -1
+    // A command-line file opens its parent with the file selected. Resolve
+    // it before starting the watch, in the same worker that reads the parent.
+    if r.argument {
+        var i: disk.Info
+        var folder: names.Path
+        if !places.is_folder(&r.path) && disk.look(disk.HERE,&r.path,false,&i) == 0 && names.split((&r.path)[..str_len(&r.path)],&folder,&r.select) {
+            mem_copy_bytes(&r.path,&folder.text,folder.len+1)
+        } else { r.select[0] = 0 }
+    }
     if r.watching { begin_watch(r) }
     if r.trash { listing.read_trash(&r.l) }
     else if r.office != null { read_far(r) }
@@ -241,7 +253,8 @@ fn take(p: *Pane) -> bool {
     p.free = r.free
     p.dev = r.dev
     p.may_write = r.may_write || r.trash
-    if r.office != null { mem_copy_bytes(&p.path,&r.path,4096) }
+    if r.office != null || r.select[0] != 0 { mem_copy_bytes(&p.path,&r.path,4096) }
+    if r.select[0] != 0 { let _ = bag_add(&p.want,(&r.select)[..str_len(&r.select)]) }
     var new = r.l
     let failed = new.error != 0 && new.count == 0
     if !failed && p.shown && p.watch.fd < 0 && r.watch.fd >= 0 { p.watch = r.watch; r.watch = watch.new_watch(); register(p) }
@@ -386,6 +399,7 @@ fn begin_search(p: *Pane, home: *const u8) {
     }
 }
 fn search_now(p: *Pane, home: *const u8, word: []const u8) {
+    p.version += 1
     end_search(p)
     listing.close_listing(&p.l)
     let _ = long_reset(&p.rows,0)

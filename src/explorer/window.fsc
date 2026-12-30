@@ -18,6 +18,8 @@ import explorer.listing as listing
 import explorer.measure as measure
 import explorer.pane as pn
 import explorer.places as places
+import explorer.probes as probes
+import shared.background as bg
 import explorer.settings as settings
 import explorer.sheets as sheets
 import explorer.tasks as tasks
@@ -67,7 +69,7 @@ enum Id {
     // Commands supplied by Helix.
     Compress, Extract,
     // Messages of errands.
-    Guessed, Gathered,
+    Guessed, Gathered, Background,
     // Beside Retry, when a drive is full.
     Fits,
     Undone = 1000,
@@ -80,6 +82,7 @@ struct Model {
     home: [4096]u8, places: [8]places.Place, place_count: i64,
     watcher: *drives.Watcher, drives: [drives.DRIVES]drives.Drive, drive_count: i64, side: layouts.SideState, side_row: i64,
     crumbs: [2]places.Crumbs, path: layouts.PathState, lost: *const u8, guesses: [guesser.MOST]names.Path, guess_count: i64, guesser: *guesser.Guesser,
+    probes: *bg.Lane, reviews: *bg.Lane, path_request: i64,
     query: fields.FieldState, details_offset: i64,
     jobs: tasks.Tasks, busy: drives.Result, ejecting: bool, eject_name: [128]u8, reopen: [4096]u8, reopen_kind: Id,
     sheet: sheets.Sheets, dragged: u64, drags: bool,
@@ -753,6 +756,7 @@ fn add_tab(m: *Model, w: *kit.Window, path: *const u8, name: *const u8, select_i
 }
 // Only what is seen is watched. The rest is read again when it comes back.
 fn select(m: *Model, w: *kit.Window, i: i64) {
+    m.path_request += 1
     let before = current(m)
     m.now = i
     let t = current(m)
@@ -918,18 +922,9 @@ fn typed(m: *Model, w: *kit.Window) {
     if m.path.guess > 0 && m.path.guess <= m.guess_count { to = m.guesses[m.path.guess-1] }
     else if !places.typed(s.bytes[..s.len],&p.path,&m.home,&to) { m.lost = "This is not a path" }
     if m.lost == null {
-        var i: disk.Info
-        var e = disk.look(disk.HERE,&to.text,true,&i)
-        if m.office != null { e = admin.look(m.office,&to.text,true,&i) }
         if s.len >= 6 && mem_cmp_bytes(&s.bytes,"trash:",6) == 0 { go(m,w,places.TRASH,null); return }
-        if e == 0 || e == -disk.DENIED {
-            var folder: names.Path
-            var name: [256]u8
-            if e != 0 || i.kind == disk.Kind.Folder { go(m,w,&to.text,null); return }
-            // A file: its folder, with the file selected.
-            if names.split(to.text[..to.len],&folder,&name) { go(m,w,&folder.text,&name); return }
-        }
-        m.lost = "There is no such folder"
+        if probes.find(m,w,p,&to,false) { return }
+        m.lost = "Could not check this path"
     }
     layouts.edit_path(w,Id.Path,kit.text(w,s.bytes[..s.len]),&m.path)
 }
@@ -1066,10 +1061,12 @@ fn start(m: *Model, w: *kit.Window) {
     drives.fill(&m.drives[0])
     m.watcher = drives.start_watcher(drives_told,w as *void)
     for s in m.starts[..m.start_count] {
-        var folder: names.Path
-        var name: [256]u8
-        if places.is_trash(s) || places.is_folder(s) || !fs_there(s) || !names.split(s[..str_len(s)],&folder,&name) { add_tab(m,w,s,null,false) }
-        else { add_tab(m,w,&folder.text,&name,false) }
+        let t = new_tab(m,w)
+        if t == null { break }
+        t.one.argument = true
+        pn.open(t.one,s,null)
+        if m.count == 1 { select(m,w,0) }
+        waits(w,t.one)
     }
     for s in m.starts[..m.start_count] { heap_free(s) }
     m.start_count = 0
@@ -1077,8 +1074,9 @@ fn start(m: *Model, w: *kit.Window) {
     if m.count == 0 { kit.close_now(w); return }
     focus(m,w)
 }
-fn fs_there(path: *const u8) -> bool { var i: disk.Info; return disk.look(disk.HERE,path,false,&i) == 0 }
 fn stop(m: *Model) {
+    bg.close(&m.probes)
+    bg.close(&m.reviews)
     tasks.close_all(&m.jobs)
     sheets.close(m)
     if m.guesser != null { errand.leave(&m.guesser.e); m.guesser = null }
@@ -1119,6 +1117,10 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Job => { commands.look(m,w) }
         Id.ModeTold => { mode_told(m,w) }
         Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
+        Id.Background => {
+            bg.drain(m.probes,w,m as *void)
+            bg.drain(m.reviews,w,m as *void)
+        }
         Id.Measured => {}
         Id.Guessed => { guessed(m,w) }
         Id.Gathered => { commands.gathered(m,w) }
@@ -1233,7 +1235,7 @@ fn other(m: *Model, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Change => {
             match a.id {
                 Id.Files,Id.Others => { pn.tally(p) }
-                Id.Path => { guess(m,w) }
+                Id.Path => { m.path_request += 1; guess(m,w) }
                 Id.Query => { kit.after(w,Id.Typing,180) }
                 Id.Where => { p.where = a.value; search(m,w) }
                 _ => {}
@@ -1243,7 +1245,7 @@ fn other(m: *Model, w: *kit.Window, a: *const kit.Action) {
             if a.id == Id.Path as i64 { typed(m,w) }
             if a.id == Id.Query as i64 { kit.cancel(w,Id.Typing); let s = &m.query.edit.line.text; if !same(s.bytes[..s.len],&p.query) { search(m,w) } else if p.l.row_count > 0 { let _ = long_go(&p.rows,0); pn.tally(p); focus(m,w) } }
         }
-        kit.ActionKind.Escape => { if p.show == pn.Show.Search { end_search(m,w) } }
+        kit.ActionKind.Escape => { m.path_request += 1; if p.show == pn.Show.Search { end_search(m,w) } }
         kit.ActionKind.Sort => { sort(m,p,a) }
         kit.ActionKind.Rename => { commands.renamed(m,w,p,a.row-1,a.text) }
         kit.ActionKind.Context => { context(m,w,p,a) }
@@ -1412,7 +1414,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.BusyClose => { m.busy = drives.Result {} }
         Id.Path => { crumb(m,w,t.one,&m.crumbs[0],a.row) }
         Id.HalfPath => { t.half.second = true; crumb(m,w,t.two,&m.crumbs[1],a.row) }
-        Id.TypePath => { m.lost = null; m.guess_count = 0; layouts.edit_path(w,Id.Path,&p.path,&m.path) }
+        Id.TypePath => { m.path_request += 1; m.lost = null; m.guess_count = 0; layouts.edit_path(w,Id.Path,&p.path,&m.path) }
         Id.Stop => { pn.stop_reading(p) }
         Id.Reload => { pn.load(p,kit.text(w,(&p.path)[..str_len(&p.path)]),null); waits(w,p) }
         Id.Refresh => { eicons.clear_dir_cache(m.icons); eicons.refresh_trash(m.icons); if p.show == pn.Show.Search { search(m,w) } else { pn.refresh(p) } }
@@ -1434,15 +1436,9 @@ fn again(m: *Model, w: *kit.Window) {
 }
 // The nearest folder above that is there.
 fn near(m: *Model, w: *kit.Window, p: *const pn.Pane) {
-    var folder: names.Path
-    var name: [256]u8
     var from: names.Path
     names.path_set(&from,(&p.path)[..str_len(&p.path)])
-    while names.split(from.text[..from.len],&folder,&name) {
-        if places.is_folder(&folder.text) && @syscall(439,disk.HERE,&folder.text,5,0x200) == 0 { go(m,w,&folder.text,null); return }
-        from = folder
-    }
-    go(m,w,&m.home,null)
+    if !probes.find(m,w,p,&from,true) { kit.notice(w,Id.GoNear,"Could not check this path",null) }
 }
 fn shape(p: *pn.Pane, tiles: bool) { p.tiles = tiles; remember(p) }
 fn zoom(p: *pn.Pane, by: i64) {

@@ -6,6 +6,8 @@ import std.mem
 import std.os
 import explorer.admin as admin
 import explorer.drives as drives
+import shared.background as bg
+import std.sync
 import explorer.errand as errand
 import explorer.pane as pn
 import explorer.painter as painter
@@ -54,7 +56,7 @@ fn soon() -> i64 { return os_clock_ns()+5000000000 }
 // Until the folder is read.
 fn read() {
     let end = soon()
-    while window.active(m).state != pn.State.Ready || window.active(m).reading != null { if late(end,"reading") { return }; turn() }
+    while bg.busy(m.probes) || bg.busy(m.reviews) || window.active(m).state != pn.State.Ready || window.active(m).reading != null { if late(end,"reading") { return }; turn() }
     kit.refresh(w)
     trial.settle(w)
 }
@@ -100,7 +102,7 @@ fn picture(name: *const u8) {
     // The small views come from another process.
     let end = os_clock_ns()+3000000000
     for i in 0..5 { turn() }
-    while views.pool != null && (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && os_clock_ns() < end { turn() }
+    while views.pool != null && pictures_pending() && os_clock_ns() < end { turn() }
     turn()
     kit.refresh(w)
     trial.settle(w)
@@ -309,6 +311,11 @@ fn halves() {
     picture("explorer-path")
     trial.key(w,0xff1b,0)
     trial.key(w,'l',CTRL)
+    trial.write(w,window.Id.Path,"~/Documents/Projects"[..]); trial.submit(w,false)
+    t.check(bg.busy(m.probes),"checking a submitted path belongs to a worker")
+    window.go(m,w,HOME,null); read()
+    at(HOME)
+    trial.key(w,'l',CTRL)
     trial.write(w,window.Id.Path,"~/Documents/Travel"[..]); trial.submit(w,false); read()
     at("/tmp/home/Documents/Travel")
 }
@@ -370,9 +377,16 @@ fn helpers_die() {
     }
     window.go(m,w,"/tmp/w/more",null); read()
     for i in 0..5 { turn() }
-    while (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && !late(end,"helpers that died") { turn() }
+    while pictures_pending() && !late(end,"helpers that died") { turn() }
     t.check(window.active(m).l.row_count == 3,"the window goes on")
     views.program = null
+}
+fn pictures_pending() -> bool {
+    let p = views.pool
+    mutex_lock(&p.lock)
+    let busy = p.busy > 0 || p.count > 0 || p.done_count > 0
+    mutex_unlock(&p.lock)
+    return busy
 }
 // Many large ones quickly, and then nobody asks for more.
 fn large_views() {
@@ -381,7 +395,15 @@ fn large_views() {
     if before == null { t.check(false,"views"); return }
     for i in 0..24 { let _ = views.large_picture(w,sun,i,1,912) }
     let end = soon()
-    while (views.pool.busy > 0 || views.pool.count > 0 || views.pool.done_count > 0) && !late(end,"large views") { turn() }
+    while pictures_pending() && !late(end,"large views") { turn() }
+    if pictures_pending() {
+        mutex_lock(&before.lock)
+        if before.busy > 0 { io_println("helpers still painting") }
+        if before.count > 0 { io_println("orders still waiting") }
+        if before.done_count > 0 { io_println("outstanding results") }
+        if before.told { io_println("notification sent") }
+        mutex_unlock(&before.lock)
+    }
     turn()
     t.check(views.pool.bytes <= views.BYTES && views.large_picture(w,sun,23,1,912) != null,"no more room than allowed, and the last one is there")
 }

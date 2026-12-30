@@ -241,11 +241,14 @@ fn help(h: *Helper) {
         p.busy -= 1
         p.done[p.done_count] = a
         p.done_count += 1
-        let tell = !p.told && !p.stop
-        p.told = true
-        if tell {
-            let news = kit.Message { id:window.Id.Views }
-            if !kit.post_to(p.w,&news) { p.told = false }
+        let news = kit.Message { id:window.Id.Views }
+        while !p.stop && !p.told && p.done_count > 0 {
+            p.told = kit.post_to(p.w,&news)
+            if p.told { break }
+            // Even the final result needs a notification after a full queue.
+            mutex_unlock(&p.lock)
+            os_sleep_ms(20)
+            mutex_lock(&p.lock)
         }
     }
     mutex_unlock(&p.lock)
