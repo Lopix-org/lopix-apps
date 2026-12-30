@@ -12,6 +12,8 @@ import lopix.app.stage
 import lopix.draw.canvas
 import lopix.draw.icons as icons
 import lopix.media.remote as remote
+import lopix.media.channel as ch
+import lopix.media.speaker as sound
 import lopix.theme.metrics
 import lopix.ui.commands as commands
 import lopix.ui.image_view as view
@@ -19,7 +21,7 @@ import lopix.ui.slider
 import shared.text as txt
 import shared.words as words
 
-enum Id { Movie = 100, Play, Mute, Seek, Volume, Before, Ahead, Lower, Raise, Elapsed, Duration, Poll }
+enum Id { Movie = 100, Play, Mute, Seek, Volume, Before, Ahead, Lower, Raise, Elapsed, Duration, Poll, Worker, Speaker }
 struct Video {
     active: bool, player: player.Player, screen: frames.Screen,
     warned: bool, next_update: i64, target: i64,
@@ -31,9 +33,14 @@ fn disconnect(v: *Video, w: *kit.Window) {
     if v.watched >= 0 { kit.unwatch(w,Id.Poll); v.watched = -1 }
     if v.linked { remote.close(&v.service); v.linked = false }
 }
+fn unwatch(w: *kit.Window) {
+    kit.unwatch(w,Id.Worker)
+    kit.unwatch(w,Id.Speaker)
+}
 fn close(v: *Video, w: *kit.Window) {
     if !v.active { return }
     kit.cancel(w,Id.Poll)
+    unwatch(w)
     disconnect(v,w)
     frames.close(&v.screen)
     if v.player.audio { v.volume = v.player.volume; v.muted = v.player.muted; v.kept = true }
@@ -79,6 +86,8 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
     let p = &v.player
     let first = p.frame == 0
     let now = kit.now()
+    // A failed turn can retire either descriptor. Re-arm only live ones.
+    unwatch(w)
     if p.error == null && !v.screen.failed {
         player.turn(p,now)
         frames.present(&v.screen,p)
@@ -98,9 +107,20 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
         v.linked = remote.open(&v.service,about.NAME,about.ID,&v.title)
     }
     let changed = v.linked && receive(v)
-    let busy = p.frame == 0 || p.playing || p.seeking
-    var delay = -1
-    if busy { delay = 10 }
+    if changed { player.turn(p,now); frames.present(&v.screen,p) }
+    if (p.session.busy && !kit.watch(w,Id.Worker,p.session.socket)) ||
+        (p.audio && !kit.watch(w,Id.Speaker,sound.fd(&p.sink))) {
+        unwatch(w)
+        player.fail(p,ch.NO_WORKER)
+    }
+    if error(v) != null { kit.cancel(w,Id.Poll); disconnect(v,w); return }
+    var delay = player.wait_ms(p,now)
+    // The stage presents independently of the labels and position slider.
+    let running = p.frame > 0 && p.playing && !p.seeking
+    if !command && !changed && (!first || p.frame == 0) && !p.ended && now < v.next_update {
+        kit.still(w)
+    } else { v.next_update = now+200 }
+    if running { delay = player.earlier(delay,v.next_update-now) }
     // A paused window wakes for a desktop command or a pending bus deadline.
     if v.linked {
         let next = remote.interest(&v.service)
@@ -112,10 +132,6 @@ fn poll(v: *Video, w: *kit.Window, command: bool) {
         }
     }
     if delay >= 0 { kit.after(w,Id.Poll,delay) } else { kit.cancel(w,Id.Poll) }
-    // The stage presents independently. Only the time labels and slider
-    // need a new layout as the movie runs.
-    if !command && !changed && busy && (!first || p.frame == 0) && now < v.next_update { kit.still(w) }
-    else { v.next_update = now+100 }
 }
 fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
     v.active = true
@@ -127,6 +143,7 @@ fn open(v: *Video, w: *kit.Window, path: *const u8, hear: Hear, data: *void) {
     let spec = StageSpec { name:"Video",background:w.theme.deep,hear:hear,data:data }
     if !kit.open_stage(w,&v.screen.stage,&spec) { v.screen.failed = true; return }
     player.open(&v.player,path)
+    v.player.staged = true
     if v.kept { v.player.volume = v.volume; v.player.muted = v.muted }
     poll(v,w,true)
 }
@@ -166,7 +183,7 @@ fn hear(v: *Video, w: *kit.Window, e: *const StageEvent) -> bool {
     match e.kind {
         StageKind.Size,StageKind.Released,StageKind.Failed => {
             frames.event(&v.screen,&v.player,e)
-            if v.screen.failed { kit.after(w,Id.Poll,0) }
+            if v.screen.failed || e.kind == StageKind.Size { kit.after(w,Id.Poll,0) }
         }
         StageKind.KeyDown => {
             // A stage accepts text, so handle the two printable shortcuts here.

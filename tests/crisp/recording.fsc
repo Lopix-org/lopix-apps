@@ -167,6 +167,14 @@ fn playback() -> bool {
     player.seek(&p,target)
     if !wait_for(&p,target) || p.position != target || p.playing ||
         (p.pixels[220*480+60] & 255) < 150 { return desk.fail("seek to the new band and discard the old reply") }
+    player.resize(&p,321,181)
+    player.turn(&p,jobs.now_ms())
+    while p.session.busy && p.error == null {
+        player.turn(&p,jobs.now_ms())
+        if p.session.busy { os_sleep_ms(2) }
+    }
+    if p.error != null || p.position != target || p.playing || p.frame_w != 321 || p.frame_h != 181 ||
+        p.pixels == null || (p.pixels[151*321+40] & 255) < 150 { return desk.fail("worker refit while paused") }
     player.volume(&p,35)
     player.mute(&p,true)
     player.toggle(&p)

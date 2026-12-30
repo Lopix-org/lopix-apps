@@ -5,6 +5,7 @@ import std.mem
 import std.os
 import std.sync
 import crisp.controls as controls
+import crisp.frames as frames
 import crisp.fixtures as files
 import crisp.player as player
 import crisp.sequence as seq
@@ -185,11 +186,28 @@ fn colors() -> bool {
         ((green >> 8) & 255) > 140 && (green & 255) < 100 &&
         (blue & 255) > 140 && ((blue >> 16) & 255) < 100
 }
+fn scheduling() {
+    var v = controls.Video { active:true,watched:-1 }
+    let p = &v.player
+    p.frame = 1; p.playing = true; p.width = 2; p.height = 2; p.next = 42; p.duration = 2000
+    p.frame_w = 2; p.frame_h = 2
+    var src: [4]u32
+    var dst: [128]u32
+    p.pixels = &src
+    var b = frames.Slot { memory:&dst as *u8,width:64,height:2 }
+    t.check(!frames.paint(&b,p,4,2),"no UI scaling of a stale size")
+    src[2] = 0xff123456u32
+    t.check(frames.paint(&b,p,2,2) && dst[64] == src[2],"copy into padded rows")
+}
 fn videos() {
+    scheduling()
     world.file(files.BROKEN,"not a movie")
     let bad = [files.BROKEN,files.LAKE]
     t.check(trial.drop(w,0,0,bad[..],""[..],kit.DropKind.Copy),"drop a damaged movie")
     let v = &m.video
+    var watched = false
+    for q in app.rounds.watches { if q.window == w && q.fd == v.player.session.socket { watched = true } }
+    t.check(watched,"watch worker replies while opening")
     let end = kit.now()+5000
     while controls.error(v) == null && kit.now() < end && trial.ring(w,controls.Id.Poll) { os_sleep_ms(2) }
     t.check(v.active && controls.error(v) != null && trial.spot(w,window.Id.Retry,1).w > 0,"playback issue with a way out")

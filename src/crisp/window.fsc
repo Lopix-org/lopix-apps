@@ -19,6 +19,7 @@ import lopix.app.stage
 import lopix.draw.canvas
 import lopix.draw.icons as icons
 import lopix.files.handlers as handlers
+import lopix.media.speaker as sound
 import lopix.pictures.kinds
 import lopix.service.file_types
 import lopix.theme.metrics
@@ -618,7 +619,11 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             if a.id == Id.Recycled { changed(m,w) }
         }
         kit.ActionKind.Ready => {
-            if a.id == controls.Id.Poll { controls.poll(&m.video,w,true) }
+            if a.id == controls.Id.Poll || a.id == controls.Id.Worker || a.id == controls.Id.Speaker {
+                if a.id == controls.Id.Speaker { sound.drain(&m.video.player.sink) }
+                controls.poll(&m.video,w,false)
+                if controls.over(&m.video) && !thread_valid(m.worker) { step(m,w,1) }
+            }
             if a.id == Id.Folder {
                 let c = watch.changes(&m.viewer.changes)
                 if c != watch.Change.None { kit.after(w,Id.Refresh,125) }

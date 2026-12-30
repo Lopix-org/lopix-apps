@@ -33,6 +33,30 @@ fn clock() {
     t.check(p.volume == 100 && !p.muted,"volume adjustment unmutes")
     player.close(&p)
 }
+fn deadlines() {
+    var pixel: u32
+    var p = player.Player { duration:10000,playing:true,frame:1,width:1,height:1,
+        frame_w:1,frame_h:1,pixels:&pixel,next:42 }
+    t.check(player.wait_ms(&p,200) == 42,"sleep to the next picture")
+    p.playing = false
+    t.check(player.wait_ms(&p,200) == -1,"no timer for a paused player")
+    player.resize(&p,37,28)
+    t.check(player.wait_ms(&p,200) == 0,"paused resize requests the same picture now")
+    p.session.picture.busy = true; p.session.busy = true; p.session.until = 15200
+    t.check(player.wait_ms(&p,200) == 15000,"a paused resize waits for readiness or timeout")
+    p.session = ch.Session {}
+    player.resize(&p,1,1)
+    p.audio = true; p.playing = true; p.sink.on = true; p.progress = 200
+    t.check(player.wait_ms(&p,200) == 1500 && p.sink.target == 42*48,
+        "the sound callback owns picture timing, leaving only the stall deadline")
+    p.sink.played = 42*48
+    t.check(player.wait_ms(&p,200) == 0,"do not miss an intervening sound callback")
+    p.sink.on = false; p.audio = false
+    p.session.order = ch.Order { sound:true,generation:1 }
+    p.generation = 2; p.seek_sound = true
+    let late = ch.Reply { generation:1,count:500 }
+    t.check(player.accept(&p,&late) && p.seek_sound && p.sink.offered == 0,"ignore sound from an old seek")
+}
 // This directory exists only inside the test's private home. The invalid
 // library shadows the system copy only in the newly executed worker.
 fn unavailable() {
@@ -56,6 +80,7 @@ fn main() -> i64 {
     world.safe()
     defer jobs.decoder_end()
     clock()
+    deadlines()
     unavailable()
     return t.result()
 }

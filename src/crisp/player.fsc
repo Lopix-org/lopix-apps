@@ -1,6 +1,6 @@
-// A player belongs to one window. The worker maps one video or song and writes
-// only to the slot that the stage is not reading. Seeking invalidates any
-// outstanding request before resetting the sound queue and clocks.
+// A player belongs to one window. Seeking invalidates both pending replies
+// before resetting the sound queue and clocks. The worker can return either
+// stream first. Neither a late picture nor a resize delays sound.
 import std.math
 import std.os
 import lopix.media.channel as ch
@@ -13,6 +13,8 @@ struct Player {
     error:*const u8, warning:*const u8, pixels:*const u32,
     session:ch.Session, sink:sound.Output, slot:i64, generation:i64,
     wall:i64, next:i64, sound_start:i64, sound_end:bool, draining:bool, progress:i64,
+    seek_picture:bool, seek_sound:bool,
+    staged:bool, target_w:i64, target_h:i64, frame_w:i64, frame_h:i64,
 }
 fn helper() { worker.helper() }
 fn stop(p:*Player) {
@@ -40,6 +42,9 @@ fn seek(p:*Player, ms:i64) {
     p.position = max_i64(0,min_i64(ms,p.duration))
     p.ended = false
     p.seeking = true
+    p.seek_picture = !music(p)
+    p.seek_sound = p.audio
+    p.sound_start = p.position
     p.sound_end = false
     p.draining = false
     p.wall = 0
@@ -66,6 +71,7 @@ fn silent(p:*Player) {
     }
     sound.close(&p.sink)
     p.audio = false
+    p.seek_sound = false
     p.warning = "Sound is unavailable. The video will continue without it."
     p.wall = 0
 }
@@ -81,21 +87,30 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
         p.has_audio = r.has_audio
         if r.audio {
             p.audio = sound.open(&p.sink)
-            if !p.audio { silent(p) }
+            if !p.audio { silent(p); if p.error != null { return true } }
         } else if p.has_audio {
             p.warning = "This audio track cannot be decoded. The video will continue without sound."
         }
+        // The opening sound reply also describes the tracks. A window
+        // can now lay out its stage before requesting any BGRA pixels.
+        if !o.video { p.frame = 1 }
+        if music(p) { p.next = p.duration }
     } else if r.width != p.width || r.height != p.height || r.has_audio != p.has_audio ||
         (r.duration+999)/1000 != p.duration { return false }
     if p.audio && !r.audio { silent(p) }
     if o.video {
         p.slot = o.slot
-        if p.width > 0 { p.pixels = ch.pixels(&p.session,p.slot) }
+        if p.width > 0 {
+            p.pixels = ch.pixels(&p.session,p.slot)
+            p.frame_w = o.width; p.frame_h = o.height
+            if o.width == 0 { p.frame_w = p.width; p.frame_h = p.height }
+        }
         p.next = (r.next+999)/1000
         p.frame += 1
-        if p.seeking { p.seeking = false; p.wall = 0 }
+        p.seek_picture = false
     }
     if o.sound && p.audio {
+        p.seek_sound = false
         if r.count < 0 {
             if music(p) { return false }
             silent(p)
@@ -107,6 +122,7 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
             if !sound.put(&p.sink,pcm[..r.count*2]) { return false }
         }
     }
+    p.seeking = p.seek_picture || p.seek_sound
     return true
 }
 // The number of stereo frames actually consumed by PipeWire determines
@@ -114,9 +130,9 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
 fn clock(p:*Player, now:i64) -> i64 {
     var level = p.volume
     if p.muted { level = 0 }
-    let running = p.playing && !p.seeking && p.frame > 0
-    if p.wall == 0 { p.wall = now-p.position }
-    let output = running && !p.draining && now-p.wall >= p.sound_start
+    let running = p.playing && (!p.seeking || (p.audio && !p.seek_sound)) && p.frame > 0
+    if !running || p.wall == 0 { p.wall = now-p.position }
+    let output = running && p.audio && !p.draining && now-p.wall >= p.sound_start
     let state = sound.state(&p.sink,output,level,false)
     if running {
         if p.audio && !p.draining && output {
@@ -126,7 +142,8 @@ fn clock(p:*Player, now:i64) -> i64 {
             if p.sound_end && state.queued == 0 {
                 p.draining = true
                 p.wall = now-p.position
-            } else if now-p.progress > 1500 { silent(p) }
+                sound.state(&p.sink,false,0,false)
+            } else if now-p.progress >= 1500 { silent(p) }
         } else { p.position = min_i64(p.duration,now-p.wall) }
         if p.position >= p.duration {
             p.playing = false
@@ -140,22 +157,72 @@ fn fail(p:*Player, code:i64) {
     p.error = ch.error_text(code)
     stop(p)
 }
+fn resize(p:*Player, w:i64, h:i64) {
+    p.target_w = w
+    p.target_h = h
+}
+fn can_request(p:*const Player) -> bool {
+    return p.width > 0 && !p.session.picture.busy && (!p.staged || (p.target_w > 0 && p.target_h > 0))
+}
+fn picture_due(p:*const Player) -> bool {
+    return p.seek_picture || p.pixels == null ||
+        (p.target_w > 0 && (p.frame_w != p.target_w || p.frame_h != p.target_h)) ||
+        (p.playing && p.position >= p.next)
+}
+fn ask_picture(p:*Player, now:i64) {
+    var slot = 1-p.slot
+    // Only the stage's own copy stays live when the new or preceding
+    // picture spans both slots. Never read a slot while it is being filled.
+    if p.target_w*p.target_h > ch.PIXELS { slot = 0; p.pixels = null }
+    if p.frame_w*p.frame_h > ch.PIXELS { p.pixels = null }
+    let o = ch.Order { generation:p.generation,position:p.position*1000,slot:slot,video:true,
+        width:p.target_w,height:p.target_h,seek:p.seek_picture }
+    if !ch.ask(&p.session,o,now) { fail(p,ch.NO_WORKER) }
+}
 fn turn(p:*Player, now:i64) {
     if p.error != null || p.session.child == null { return }
-    if p.session.busy {
+    let frame = p.frame
+    // At most one reply for each stream, then give input another turn.
+    for i in 0..2 {
+        if !p.session.busy { break }
         var r: ch.Reply
         let result = ch.poll(&p.session,&r,now)
-        if result != ch.WAIT {
-            if result != ch.READY { fail(p,result); return }
-            if !accept(p,&r) { fail(p,ch.BROKEN); return }
-        }
+        if result == ch.WAIT { break }
+        if result != ch.READY { fail(p,result); return }
+        if !accept(p,&r) { fail(p,ch.BROKEN); return }
+        if p.error != null { return }
     }
-    if p.error != null { return }
     let queued = clock(p,now)
-    if p.error != null || p.session.busy || p.ended { return }
-    let image = p.frame == 0 || p.seeking || (p.playing && p.position >= p.next)
-    let audio = p.frame == 0 || (p.audio && !p.sound_end && (p.playing || p.seeking) && queued < 8192)
-    if !image && !audio { return }
-    let o = ch.Order { generation:p.generation,position:p.position*1000,slot:1-p.slot,video:image,sound:audio,seek:p.seeking }
-    if !ch.ask(&p.session,o,now) { fail(p,ch.NO_WORKER) }
+    if p.error != null { return }
+    if !p.session.audio.busy && (p.frame == 0 || (p.audio && !p.sound_end &&
+        (p.playing || p.seek_sound) && queued < sound.REFILL)) {
+        let o = ch.Order { generation:p.generation,position:p.position*1000,sound:true,seek:p.seek_sound }
+        if !ch.ask(&p.session,o,now) { fail(p,ch.NO_WORKER); return }
+    }
+    // Give the stage one chance to copy a newly completed double slot.
+    if p.frame != frame && p.frame_w*p.frame_h > ch.PIXELS { return }
+    if can_request(p) && picture_due(p) { ask_picture(p,now) }
+}
+fn earlier(old:i64, delay:i64) -> i64 {
+    if old < 0 || delay < old { return max_i64(0,delay) }
+    return old
+}
+// Socket and ring readiness do the usual work. A timer supplies only
+// wall-clock deadlines or a watchdog for a decoder or sink that stopped.
+fn wait_ms(p:*Player, now:i64) -> i64 {
+    var delay = -1
+    if p.session.busy { delay = earlier(delay,p.session.until-now) }
+    if p.frame == 0 { return delay }
+    if can_request(p) && picture_due(p) { return 0 }
+    if !p.playing || p.seek_sound || (p.seeking && !p.audio) { return delay }
+    var next = p.duration
+    if can_request(p) { next = min_i64(next,p.next) }
+    if p.audio && !p.draining {
+        if p.sink.on {
+            if !sound.notify_at(&p.sink,(next-p.sound_start)*48) { return 0 }
+            return earlier(delay,p.progress+1500-now)
+        }
+        next = min_i64(next,p.sound_start)
+    }
+    return earlier(delay,next-p.position)
 }
