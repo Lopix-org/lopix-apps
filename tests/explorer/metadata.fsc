@@ -50,6 +50,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
     world.file("/tmp/home/first.svg","<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='red'/></svg>")
     world.file("/tmp/home/data/applications/first.desktop","[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/true %F\nIcon=/tmp/home/first.svg\nMimeType=video/mp4;\n")
     world.file("/tmp/home/data/applications/second.desktop","[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/true %F\nIcon=second\nMimeType=video/mp4;\n")
+    world.folder("/tmp/home/bin")
+    world.file("/tmp/home/bin/lopix-helix","#!/bin/sh\n")
+    t.check(@syscall(90,"/tmp/home/bin/lopix-helix",493) == 0 && env_set("PATH","/tmp/home/bin:/usr/bin") == 0,"a Helix that can start")
+    world.file("/tmp/home/data/applications/org.lopix.Helix.desktop","[Desktop Entry]\nType=Application\nName=Helix\nExec=lopix-helix -- %F\nMimeType=application/zip;\n")
     world.file(DEFAULTS,BEFORE)
     world.file(ONE,"movie")
     world.file(TWO,"movie")
@@ -64,11 +68,23 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let p = window.active(m)
     while p.state == pn.State.Reading { turn(w) }
     t.check(p.l.row_count == 2,"files listed")
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.helix,"Helix is known before the first menu")
     long_add(&p.rows,0)
     pn.tally(p)
+    // As if Helix had just been installed. The answer may not move the rows
+    // of the open menu, where the pointer already is over one of them.
+    m.helix = false
+    window.file_menu(m,w,p)
+    trial.settle(w)
+    let short = app.menu.items.len
+    while bg.busy(m.metadata) { turn(w) }
+    t.check(m.helix && m.fit_count == 2 && app.menu.items.len == short,"an answer never moves the rows of an open menu")
+    trial.key(w,0xff1b,0)
     window.file_menu(m,w,p)
     t.check(m.fit_count == 0,"no handler discovery inline in the menu")
     trial.settle(w)
+    t.check(app.menu.items.len == short+2,"the next menu offers Compress")
     while bg.busy(m.metadata) { turn(w) }
     t.check(m.fit_count == 2 && str_equal(&m.fits[0].id,"first.desktop") && app.menu.subs[0].items.len == 4,"open submenu gets ranked handlers")
     // The popup has its own copies of both the root row and the submenu.
@@ -104,8 +120,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         t.check(c.count == 1 && str_equal(sheets.app_name(c as *void,0),"Second"),"filter typed during discovery still applies")
         layouts.put_text(&c.find,"")
         sheets.sift(c)
-        t.check(c.count == 2,"all test handlers")
-        let _ = long_go(&c.rows,1)
+        t.check(c.count == 3 && str_equal(sheets.app_name(c as *void,2),"Second"),"all test handlers")
+        let _ = long_go(&c.rows,2)
         // No spare worker. A request refused here must not save or launch inline.
         var held = 0
         while bg.reserve() { held += 1 }

@@ -88,6 +88,8 @@ struct Model {
     sheet: sheets.Sheets, dragged: u64, drags: bool,
     // What the menu for "Open with" offers.
     fits: [faces.MOST]apps.App, fit_count: i64, menu_gen: u64, menu_pictures: faces.Pictures,
+    // Whether Helix is there, as last heard, and as the rows of the open menu have it.
+    helix: bool, menu_helix: bool,
     metadata: *bg.Lane, opening: *bg.Lane, properties: *bg.Lane,
     // Looks what is in the trash, for the question.
     emptying: *emptying.Emptying,
@@ -1057,6 +1059,7 @@ fn measured(data: *void) { let w = data as *kit.Window; let q = kit.Message { id
 fn start(m: *Model, w: *kit.Window) {
     m.w = w
     let _ = terminal.ask(m,w,null)
+    faces.look_for_helix(m,w)
     eicons.attach(m.icons,w)
     eicons.refresh_trash(m.icons)
     m.now = 0
@@ -1605,7 +1608,8 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     }
     m.menu_gen += 1u64
     m.fit_count = 0
-    n = file_rows(m,p,e,rows[..],false)
+    m.menu_helix = m.helix
+    n = file_rows(m,p,e,rows[..],m.menu_helix)
     kit.menu(w,0,rows[..n])
     if !e.folder {
         let choose = [item(Id.Choose,icons.Icon.Workspaces,"Choose an app…",null)]

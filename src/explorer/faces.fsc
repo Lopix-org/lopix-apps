@@ -35,6 +35,14 @@ fn start(m: *window.Model, w: *kit.Window, p: *pn.Pane, folder: bool) {
     if !pn.path_of(p,long_next_selected(&p.rows,0),&q.path) { drop(q as *void); return }
     let _ = bg.send(&m.metadata,w,window.Id.Background,bg.Item { data:q as *void,key:1,work:read,apply:answer,drop:drop })
 }
+// Before the first menu, so that its rows are complete when it opens.
+fn look_for_helix(m: *window.Model, w: *kit.Window) {
+    let q = heap_alloc_zeroed(sizeof(Request)) as *Request
+    if q == null { return }
+    q.folder = true
+    q.generation = m.menu_gen
+    let _ = bg.send(&m.metadata,w,window.Id.Background,bg.Item { data:q as *void,key:1,work:read,apply:answer,drop:drop })
+}
 fn drop(data: *void) { heap_free(data as *u8) }
 fn read(data: *void, stop: *const bool) {
     let q = data as *Request
@@ -46,6 +54,9 @@ fn read(data: *void, stop: *const bool) {
 fn answer(owner: *void, w: *kit.Window, data: *void) {
     let m = owner as *window.Model
     let q = data as *Request
+    // For the next menu. The rows of an open one stay where the pointer is.
+    m.helix = q.helix
+    if q.count == 0 { return }
     let p = window.active(m)
     if m.menu_gen != q.generation || p == null || p.number != q.pane || p.version != q.version { return }
     let shown = &w.app.menu
@@ -60,21 +71,19 @@ fn answer(owner: *void, w: *kit.Window, data: *void) {
     // refresh keeps its anchor and grabs and cannot reopen a dismissed menu.
     var rows: [16]menus.MenuItem
     var with: [10]menus.MenuItem
-    let n = window.file_rows(m,p,e,rows[..],q.helix)
-    if n == shown.items.len && q.count == 0 { return }
+    let n = window.file_rows(m,p,e,rows[..],m.menu_helix)
+    if n != shown.items.len { return }
     let root = memory.memory_take(&shown.memory,n*sizeof(menus.MenuItem)) as *menus.MenuItem
     if root == null { return }
-    if q.count > 0 {
-        let sub = memory.memory_take(&shown.memory,(q.count+2)*sizeof(menus.MenuItem)) as *menus.MenuItem
-        if sub == null { return }
-        m.fit_count = q.count
-        m.fits = q.fits
-        m.menu_pictures = Pictures { icons:q.icons }
-        let k = window.with_rows(m,w,&q.icons[0],with[..])
-        rows[0].picture = with[0].picture
-        input.copy_items(&shown.memory,with[..k],sub[..k])
-        shown.subs[0].items = sub[..k]
-    }
+    let sub = memory.memory_take(&shown.memory,(q.count+2)*sizeof(menus.MenuItem)) as *menus.MenuItem
+    if sub == null { return }
+    m.fit_count = q.count
+    m.fits = q.fits
+    m.menu_pictures = Pictures { icons:q.icons }
+    let k = window.with_rows(m,w,&q.icons[0],with[..])
+    rows[0].picture = with[0].picture
+    input.copy_items(&shown.memory,with[..k],sub[..k])
+    shown.subs[0].items = sub[..k]
     input.copy_items(&shown.memory,rows[..n],root[..n])
     shown.items = root[..n]
     let _ = popup.popup_menu_refresh(&shown.popup)
