@@ -79,7 +79,7 @@ const DRIVE_ROWS = 100
 struct Tab { row: i64, one: *pn.Pane, two: *pn.Pane, half: layouts.HalfState }
 struct Model {
     w: *kit.Window, tabs: [TABS]*Tab, count: i64, now: i64, last_row: i64,
-    home: [4096]u8, places: [8]places.Place, place_count: i64,
+    home: [4096]u8, places: [places.PLACES]places.Place, place_count: i64,
     watcher: *drives.Watcher, drives: [drives.DRIVES]drives.Drive, drive_count: i64, side: layouts.SideState, side_row: i64,
     crumbs: [2]places.Crumbs, path: layouts.PathState, lost: *const u8, guesses: [guesser.MOST]names.Path, guess_count: i64, guesser: *guesser.Guesser,
     probes: *bg.Lane, reviews: *bg.Lane, path_request: i64,

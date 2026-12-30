@@ -6,6 +6,7 @@ import std.os
 import std.sync
 import shared.disk as disk
 import explorer.listing as list
+import explorer.places as places
 import shared.names as names
 import explorer.search as search
 import explorer.trash as trash
@@ -16,6 +17,7 @@ import explorer.world as w
 import shared.text as txt
 
 extern "libc.so.6" fn setlocale(what: i32, @reads_cstr name: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_reload_user_special_dirs_cache()
 var l: list.Listing
 var never: bool
 fn order(want: *const u8, name: *const u8) {
@@ -81,6 +83,20 @@ fn finding() {
     list.rows_of(&l,wanted[6..9],&found)
     t.check(found[0] == 393 && found[1] == -1 && found[2] == 391,"a few names")
     list.close_listing(&l)
+}
+fn desktop_place() {
+    w.fresh()
+    w.folder("/tmp/home/Desktop")
+    w.file("/tmp/home/user-dirs.dirs","XDG_DESKTOP_DIR=\"$HOME/Bureau\"\n")
+    g_reload_user_special_dirs_cache()
+    var side: [places.PLACES]places.Place
+    t.check(places.read_places(side[..]) == 2,"skip a missing configured desktop")
+    w.folder("/tmp/home/Bureau")
+    t.check(places.read_places(side[..]) == 3 && str_equal(&side[1].path,"/tmp/home/Bureau") &&
+        str_equal(&side[1].name,"Bureau"),"use the configured desktop path and name")
+    w.file("/tmp/home/user-dirs.dirs","XDG_DESKTOP_DIR=\"$HOME/\"\n")
+    g_reload_user_special_dirs_cache()
+    t.check(places.read_places(side[..]) == 2 && places.is_trash(&side[1].path),"a disabled desktop does not repeat Home")
 }
 fn naming() {
     var b: [256]u8
@@ -193,6 +209,7 @@ fn main() -> i64 {
     setlocale(6,"C.UTF-8")
     listing()
     finding()
+    desktop_place()
     naming()
     watching()
     searching()

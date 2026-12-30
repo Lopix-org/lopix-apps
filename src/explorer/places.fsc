@@ -14,7 +14,8 @@ extern "libglib-2.0.so.0" fn g_get_home_dir() -> *const u8
 const TRASH = "trash:/"
 // Dev is the drive that it is on, zero when that is not known.
 struct Place { path: [4096]u8, name: [256]u8, icon: i64, dev: u64 }
-const PLACES = 7
+const PLACES = 8
+struct Special { dir: i32, name: *const u8, icon: i64 }
 fn keep(out: []u8, s: *const u8) -> bool {
     let n = str_len(s)
     if n >= out.len { return false }
@@ -38,21 +39,27 @@ fn drive_of(path: *const u8) -> u64 {
 }
 // Return the number of existing places in sidebar order, starting with Home.
 fn read_places(out: []Place) -> i64 {
-    let what = [1,2,4,3,7]
-    let other = ["Documents","Downloads","Pictures","Music","Videos"]
-    let look = [icons.Icon.File,icons.Icon.Download,icons.Icon.Desktop,icons.Icon.Music,icons.Icon.Video]
+    let folders: [PLACES-2]Special = [
+        Special { dir:0,name:"Desktop",icon:icons.Icon.Display },
+        Special { dir:1,name:"Documents",icon:icons.Icon.File },
+        Special { dir:2,name:"Downloads",icon:icons.Icon.Download },
+        Special { dir:4,name:"Pictures",icon:icons.Icon.Desktop },
+        Special { dir:3,name:"Music",icon:icons.Icon.Music },
+        Special { dir:7,name:"Videos",icon:icons.Icon.Video },
+    ]
     var n = 1
     home(out[0].path[..])
     keep(out[0].name[..],"Home")
     out[0].icon = icons.Icon.Home
     out[0].dev = drive_of(&out[0].path)
-    for i in 0..5 {
+    for folder in folders {
         let p = &out[n]
-        let set = g_get_user_special_dir(what[i] as i32)
+        let set = g_get_user_special_dir(folder.dir)
         if set != null { if !keep(p.path[..],set) { continue } }
         else {
             var t = txt.Text { at:&p.path,room:4096 }
-            txt.add(&t,&out[0].path); txt.add(&t,"/"); txt.add(&t,other[i])
+            txt.add(&t,&out[0].path); txt.add(&t,"/"); txt.add(&t,folder.name)
+            if t.cut { continue }
         }
         // Many set what they do not use to the home folder.
         if str_equal(&p.path,&out[0].path) { continue }
@@ -62,7 +69,7 @@ fn read_places(out: []Place) -> i64 {
         var at = str_len(s)
         while at > 0 && s[at-1] != '/' { at -= 1 }
         names.shown(s[at..str_len(s)],p.name[..])
-        p.icon = look[i]
+        p.icon = folder.icon
         n += 1
     }
     keep(out[n].path[..],TRASH)

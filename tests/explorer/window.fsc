@@ -146,7 +146,11 @@ fn walking() {
     trial.key(w,0xff52,COMMAND_ALT); read()
     at(HOME)
     trial.key(w,0xff53,COMMAND_ALT); trial.key(w,0xff51,COMMAND_ALT); read()
-    window.go(m,w,DOCS,null); read()
+    t.check(m.place_count == places.PLACES && places.is_trash(&m.places[m.place_count-1].path),"all places fit through Trash")
+    t.check(trial.click(w,window.Id.Places,2),"Desktop below Home"); read()
+    at("/tmp/home/Desktop")
+    t.check(trial.click(w,window.Id.Places,3),"Documents below Desktop"); read()
+    at(DOCS)
     // The list, with three of them.
     press(window.Id.AsList)
     only("Build notes.txt"); also("Budget 2026.ods"); also("Meeting 14 December.txt")
