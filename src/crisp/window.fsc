@@ -73,7 +73,7 @@ fn finish(m: *Model, w: *kit.Window) {
 }
 fn slide(m: *Model, w: *kit.Window, on: bool) {
     m.slideshow = on && !m.video.active && m.viewer.list.paths.count > 1
-    if m.slideshow { kit.after(w,Id.Tick,5000) } else { kit.cancel(w,Id.Tick) }
+    if m.slideshow && !w.native.hidden { kit.after(w,Id.Tick,5000) } else { kit.cancel(w,Id.Tick) }
 }
 fn stage_event(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
     let m = data as *Model
@@ -590,6 +590,12 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     if m.video.active && m.video.player.hidden != w.native.hidden { kit.after(w,controls.Id.Poll,0) }
     match a.kind {
         kit.ActionKind.Start => { viewer.init(&m.viewer) }
+        kit.ActionKind.Visibility => {
+            // Keep the selection and restart the interval on restore.
+            if m.slideshow {
+                if w.native.hidden { kit.cancel(w,Id.Tick) } else { kit.after(w,Id.Tick,5000) }
+            }
+        }
         kit.ActionKind.Stop => {
             others.close(&m.lookup)
             if thread_valid(m.worker) { let _ = thread_join(&m.worker) }
@@ -651,7 +657,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
                 if controls.over(&m.video) && !thread_valid(m.worker) { step(m,w,1) }
             }
             if a.id == Id.Refresh { discover(m,w) }
-            if a.id == Id.Tick && m.slideshow {
+            if a.id == Id.Tick && m.slideshow && !w.native.hidden {
                 if !kit.image_info(&m.image).loading && !kit.panel_open(w,Id.Path) &&
                     !menus.shown(w) && w.popup.kind == input.PopupKind.None {
                     if !seq.move(&m.viewer.list,1) { m.viewer.list.index = 0 }

@@ -27,7 +27,7 @@ import lopix.ui.long_rows
 enum Id {
     Files = 1, Prompt, Open, New, More, Path, Up, Search, Query, Create, Extract, Add, AddFolder, Remove, Status,
     News, Dismiss, Show, Progress, Stop, Exit, Leaving, Panel, Heading, Info, Location, Browse, Name, Commit, Cancel,
-    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, Review, SaveLabel, Format, FormatLabel, Undo, Icons,
+    Problem, Clash, Tick, Opening, Adding, AddingFolder, Choosing, SaveLabel, Format, FormatLabel, Undo, Icons,
 }
 enum Mode { Empty, Archive, Draft }
 enum Panel { Open, Add, Create, Extract }
@@ -43,7 +43,7 @@ struct Model {
     mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
     searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
-    prompt: bool, waiting: bool, reviews: i64, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
+    prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
     saved: names.Path, suggested: names.Path, done: *const u8, last: undo.Receipt,
     cells: [3][128]u8, shown: [1024]u8, icon_size: i64, icon_percent: i64, icon_colors: idec.SymbolicColors,
     mime_cache: inaming.MimeCache, mime_worker: MimeWorker,
@@ -233,8 +233,6 @@ fn tell(data: *void) {
 }
 fn launch(m: *Model, w: *kit.Window, kind: job.Kind) {
     m.waiting = false
-    m.reviews = 0
-    kit.cancel(w,Id.Review)
     m.error = 0
     m.task.life = &m.life
     m.task.kind = kind
@@ -388,12 +386,7 @@ fn destination(m: *Model, w: *kit.Window) {
 // dismisses a kit panel. The worker and its resources are already released.
 fn review(m: *Model, w: *kit.Window) {
     m.waiting = !w.native.mapped || !w.native.active
-    if m.waiting {
-        if m.reviews < 5 { let _ = kit.after(w,Id.Review,60 << m.reviews); m.reviews += 1 }
-        return
-    }
-    m.reviews = 0
-    kit.cancel(w,Id.Review)
+    if m.waiting { return }
     var focus = Id.Name
     if m.panel == Panel.Extract { focus = Id.Location }
     kit.open_panel(w,Id.Panel,Id.Files,focus)
@@ -570,9 +563,12 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             if m.mode == Mode.Empty && m.task.kind == job.Kind.Idle { open(m,w,&path.text) }
             else { another(w,&path.text) }
         }
+        kit.ActionKind.Active,kit.ActionKind.Visibility => {
+            // The kit delivers these without scheduling a layout on focus.
+            if m.waiting && w.native.mapped && w.native.active { kit.refresh(w) }
+        }
         kit.ActionKind.Message,kit.ActionKind.Timer => {
             if a.id == Id.Tick { tick(m,w) }
-            if a.id == Id.Review && m.waiting { review(m,w) }
             if a.id == Id.Icons {
                 mutex_lock(&m.mime_worker.mtx)
                 m.mime_worker.told = false

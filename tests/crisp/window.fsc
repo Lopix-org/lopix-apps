@@ -16,6 +16,7 @@ import help.check as t
 import lopix.app.kit as kit
 import lopix.app.rounds as rounds
 import lopix.app.trial as trial
+import lopix.app.surface as surface
 import lopix.config.values as values
 import lopix.pictures.kinds
 import lopix.theme.index
@@ -260,13 +261,13 @@ fn scheduling() {
     // The kit publishes the new cached state before sending a window
     // notification. Wake even a silent player with no timer pending.
     m.video.active = true
-    w.native.hidden = true
+    w.native.map_reported = true
+    w.native.away = true
     kit.cancel(w,controls.Id.Poll)
-    let notice = kit.Action { kind:kit.ActionKind.Notified }
-    window.act(&m,w,&notice)
+    surface.visibility(w)
     var heard = false
     for timer in app.rounds.timers { if timer.window == w && timer.id == controls.Id.Poll { heard = true } }
-    t.check(heard,"a change of cached visibility wakes playback on the notification")
+    t.check(heard && w.native.hidden && w.native.map_reported,"HIDDEN alone wakes playback while still mapped")
     kit.cancel(w,controls.Id.Poll)
     m.video.active = false
     var v = controls.Video { active:true,watched:-1 }
@@ -290,7 +291,8 @@ fn scheduling() {
     t.check(v.screen.shown == 0 && v.screen.slots[0].memory == null,"no presentation while hidden")
     v.screen.width = 0; v.screen.height = 0
     w.quiet = false
-    w.native.hidden = false
+    w.native.away = false
+    surface.visibility(w)
     kit.cancel(w,controls.Id.Poll)
     let area = kit.AreaView { data:&v }
     controls.restored(null,w,null,&area)
@@ -299,6 +301,19 @@ fn scheduling() {
     t.check(armed,"a visible paint wakes silent playback")
     controls.poll(&v,w,false)
     t.check(!w.quiet && player.can_request(p),"restore refreshes the controls")
+    m.slideshow = true
+    kit.after(w,window.Id.Tick,5000)
+    w.native.away = true
+    surface.visibility(w)
+    for timer in app.rounds.timers {
+        t.check(timer.window != w || timer.id != window.Id.Tick,"a hidden slideshow stops waking and loading pictures")
+    }
+    w.native.away = false
+    surface.visibility(w)
+    var resumed = false
+    for timer in app.rounds.timers { if timer.window == w && timer.id == window.Id.Tick { resumed = true } }
+    t.check(resumed,"a visible slideshow resumes")
+    window.slide(&m,w,false)
     kit.cancel(w,controls.Id.Poll)
 }
 fn videos() {

@@ -214,10 +214,12 @@ fn exercise() {
     ui.add(m,w,picked[..],false,false)
     if !idle() { return }
     t.check(m.waiting && !kit.panel_open(w,ui.Id.Panel),"unfocused scan releases worker before review")
-    for i in 0..10 { let _ = trial.ring(w,ui.Id.Review) }
-    t.check(!trial.ring(w,ui.Id.Review),"a hidden window stops polling for focus")
+    w.rebuild = false
     w.native.active = true
-    kit.refresh(w)
+    let active = kit.Action { kind:kit.ActionKind.Active,value:1 }
+    ui.act(m as *void,w,&active)
+    t.check(w.rebuild,"focus alone schedules the waiting review")
+    if !w.rebuild { kit.refresh(w) }
     trial.settle(w)
     t.check(kit.panel_open(w,ui.Id.Panel),"review after placement")
     trial.click(w,ui.Id.Browse,1)
