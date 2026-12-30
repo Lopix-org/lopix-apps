@@ -214,8 +214,11 @@ fn exercise() {
     ui.add(m,w,picked[..],false,false)
     if !idle() { return }
     t.check(m.waiting && !kit.panel_open(w,ui.Id.Panel),"unfocused scan releases worker before review")
+    for i in 0..10 { let _ = trial.ring(w,ui.Id.Review) }
+    t.check(!trial.ring(w,ui.Id.Review),"a hidden window stops polling for focus")
     w.native.active = true
-    trial.ring(w,ui.Id.Review)
+    kit.refresh(w)
+    trial.settle(w)
     t.check(kit.panel_open(w,ui.Id.Panel),"review after placement")
     trial.click(w,ui.Id.Browse,1)
     let chosen = ["/other"]

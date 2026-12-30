@@ -296,6 +296,7 @@ fn panel(m: *Model, w: *kit.Window) {
 fn over(data: *void, w: *kit.Window, a: *const kit.DropAt) -> kit.DropKind { return kit.DropKind.Copy }
 fn view(data: *void, w: *kit.Window) {
     let m = data as *Model
+    if m.waiting && w.native.mapped && w.native.active { review(m,w) }
     var room = w.area
     kit.shortcut(w,Id.Exit,'w',strip.COMMAND_CTRL)
     if m.task.kind == job.Kind.Idle {

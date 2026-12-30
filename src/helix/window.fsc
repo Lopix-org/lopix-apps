@@ -43,7 +43,7 @@ struct Model {
     mode: Mode, book: cat.Catalog, task: job.Job, rows: rows.Rows, list: LongState,
     folder: *cat.Node, path: layouts.PathState, name: [1024]u8, title: [1100]u8,
     searching: bool, query: fields.FieldState, error: i64, format: cat.Format,
-    prompt: bool, waiting: bool, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
+    prompt: bool, waiting: bool, reviews: i64, panel: Panel, location: fields.FieldState, leaf: fields.FieldState, wrong: *const u8,
     saved: names.Path, suggested: names.Path, done: *const u8, last: undo.Receipt,
     cells: [3][128]u8, shown: [1024]u8, icon_size: i64, icon_percent: i64, icon_colors: idec.SymbolicColors,
     mime_cache: inaming.MimeCache, mime_worker: MimeWorker,
@@ -233,6 +233,7 @@ fn tell(data: *void) {
 }
 fn launch(m: *Model, w: *kit.Window, kind: job.Kind) {
     m.waiting = false
+    m.reviews = 0
     kit.cancel(w,Id.Review)
     m.error = 0
     m.task.life = &m.life
@@ -387,8 +388,12 @@ fn destination(m: *Model, w: *kit.Window) {
 // dismisses a kit panel. The worker and its resources are already released.
 fn review(m: *Model, w: *kit.Window) {
     m.waiting = !w.native.mapped || !w.native.active
-    if m.waiting && kit.after(w,Id.Review,60) { return }
-    m.waiting = false
+    if m.waiting {
+        if m.reviews < 5 { let _ = kit.after(w,Id.Review,60 << m.reviews); m.reviews += 1 }
+        return
+    }
+    m.reviews = 0
+    kit.cancel(w,Id.Review)
     var focus = Id.Name
     if m.panel == Panel.Extract { focus = Id.Location }
     kit.open_panel(w,Id.Panel,Id.Files,focus)
