@@ -111,6 +111,27 @@ fn retained_tail() {
     t.same(bytes.at[..bytes.len],"first","the retained tail cannot be overwritten")
     codec.free_bytes(&bytes)
 }
+// A queued rescue must not depend on allocating another document to write
+// it. Run across 8-byte checksum words, multiple output chunks and a tail.
+fn fragmented() {
+    fresh()
+    var data: [65539]u8
+    for i in 0..data[..].len { data[i] = ('a'+i%23) as u8 }
+    t.check(text_load(&s,data[..]),"long original")
+    t.check(text_type(&s,"beg"[..]),"short insertion")
+    var snap: rescue.Snap
+    t.check(rescue.take(&d,&s,&snap) == 0 && snap.pieces.count > 1,"retain both ranges")
+    let ranges = snap.pieces.count
+    var expected = doc.whole(&s)
+    t.check(rescue.put(&p.copy,&snap) == 0 && snap.pieces.count == ranges,
+        "the writer uses the retained ranges directly")
+    t.check(p.copy.head.sum == codec.mark_of(expected.at[..expected.len]),"same checksum across ranges")
+    rescue.release(&snap)
+    over()
+    expected.at[expected.len] = 0
+    finds(expected.at,"the whole fragmented rescue reopens")
+    codec.free_bytes(&expected)
+}
 fn typing() {
     fresh()
     close_drive(rescue.Step.Settle)
@@ -119,9 +140,9 @@ fn typing() {
     t.check(write_down("two") == 0 && write_down("three") == 0,"typing goes on")
     t.check(did(rescue.Step.Write) == 1 && mine == 0,"nothing was written here")
     mutex_lock(&k.lock)
-    let flat = p.snap.text.at != null
+    let shared = p.snap.pieces.count == 1 && p.snap.pieces.list[0].at == s.store.list[0].ptr
     mutex_unlock(&k.lock)
-    t.check(!flat,"the queued revision has no whole-text allocation")
+    t.check(shared,"the queued revision shares the text block")
     // The window can even replace the entire store before the copy is read.
     t.check(text_load(&s,"replacement"[..]),"release original store")
     open_drive(); calm()
@@ -320,7 +341,7 @@ fn main() -> i64 {
     crash(rescue.Step.Rename as i64,false,"older","a crash before the name")
     crash(rescue.Step.Done as i64,false,"newer","a crash after it")
     crash(rescue.Step.Drop as i64,true,"older","a crash before dropping")
-    retained_tail(); typing(); dropping(); waiting(); trouble(); known()
+    retained_tail(); fragmented(); typing(); dropping(); waiting(); trouble(); known()
     text_close(&s)
     return t.result()
 }

@@ -24,8 +24,7 @@ struct Head {
     known: disk.Info, mark: u64, form: codec.Form, path: [doc.PATH]u8,
 }
 // A nonempty header also distinguishes an empty text from no request.
-// Only the writer materializes text, after removing this entry from the queue.
-struct Snap { head: Head, pieces: snapshot.Snapshot, text: codec.Bytes, revision: i64 }
+struct Snap { head: Head, pieces: snapshot.Snapshot, revision: i64 }
 struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8, file: disk.Info }
 // The I/O worker owns these stores and locks until the window adopts them.
 // A rejected or late result leaves the files for the next start.
@@ -94,14 +93,47 @@ fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
 }
 // Writes it, and waits for the drive. Replaces the copy of before only when it is complete.
 fn put(c: *Copy, s: *Snap) -> i64 {
-    if !snapshot.read(&s.pieces,&s.text) { return disk.NO_MEMORY }
-    return put_bytes(c,&s.head,s.text.at[..s.text.len],s.revision)
+    return put_ranges(c,&s.head,s.pieces.list[..s.pieces.count],s.revision)
 }
-fn release(s: *Snap) {
-    snapshot.release(&s.pieces)
-    codec.free_bytes(&s.text)
-}
+fn release(s: *Snap) { snapshot.release(&s.pieces) }
 fn put_bytes(c: *Copy, head: *Head, text: []const u8, revision: i64) -> i64 {
+    let one = [snapshot.Range { at:text.ptr,len:text.len }]
+    return put_ranges(c,head,one[..],revision)
+}
+// Keep memory bounded even after the window replaces a queued revision.
+// Pack short ranges into whole checksum words and full-sized writes. The
+// temporary file stays private until both the text and the header are synced.
+fn write_ranges(fd: i64, head: *Head, ranges: []const snapshot.Range) -> i64 {
+    var buf: [32768]u8
+    var used = 0
+    var total = 0
+    head.sum = codec.mark_start(head.len)
+    let start = @syscall(8,fd,sizeof(Head),0)
+    if start < 0 { return -start }
+    for &r in ranges {
+        var at = 0
+        while at < r.len {
+            let n = min_i64(r.len-at,buf[..].len-used)
+            mem_copy_bytes(&buf[used],r.at+at,n)
+            at += n
+            used += n
+            total += n
+            if used < buf[..].len { continue }
+            head.sum = codec.mark_more(head.sum,buf[..])
+            let e = whole_write(fd,buf[..])
+            if e != 0 { return e }
+            used = 0
+        }
+    }
+    if total != head.len { return disk.DAMAGED }
+    head.sum = codec.mark_more(head.sum,buf[..used])
+    let e = whole_write(fd,buf[..used])
+    if e != 0 { return e }
+    let back = @syscall(8,fd,0,0)
+    if back < 0 { return -back }
+    return whole_write(fd,(head as *const u8)[..sizeof(Head)])
+}
+fn put_ranges(c: *Copy, head: *Head, ranges: []const snapshot.Range, revision: i64) -> i64 {
     at_step(Step.Write)
     c.revision = 0
     let dir = folder()
@@ -116,7 +148,6 @@ fn put_bytes(c: *Copy, head: *Head, text: []const u8, revision: i64) -> i64 {
         if fd < 0 { return -fd }
         c.lock = fd
     }
-    head.sum = codec.mark_of(text)
     var part: [48]u8
     var name: [48]u8
     file_name(&c.name,".part",&part)
@@ -124,8 +155,7 @@ fn put_bytes(c: *Copy, head: *Head, text: []const u8, revision: i64) -> i64 {
     disk.remove(dir,&part,false)
     let fd = disk.new_file(dir,&part,0x180)
     if fd < 0 { return -fd }
-    var e = whole_write(fd,(head as *const u8)[..sizeof(Head)])
-    if e == 0 { e = whole_write(fd,text) }
+    var e = write_ranges(fd,head,ranges)
     at_step(Step.Settle)
     if e == 0 { e = -disk.settle_file(fd) }
     at_step(Step.Rename)

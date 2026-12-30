@@ -70,6 +70,9 @@ fn keep(k: *Keeper, p: *Seat, d: *const doc.Document, t: *const TextState, now: 
     var s: rescue.Snap
     // Keep the previous revision queued if we cannot retain this one.
     if rescue.take(d,t,&s) != 0 {
+        // Forced shutdown has already stopped the writer. Let the older
+        // copy finish and release its ranges before retrying the last one.
+        if now { let _ = settle(k,p) }
         let e = rescue.take(d,t,&s)
         if e != 0 { return e }
     }

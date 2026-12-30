@@ -256,7 +256,12 @@ fn lines_name(l: Lines) -> *const u8 {
 }
 // Two files with the same number are the same for all that matters here.
 fn mark_of(s: []const u8) -> u64 {
-    var h = 0x9e3779b97f4a7c15u64 ^ s.len as u64
+    return mark_more(mark_start(s.len),s)
+}
+fn mark_start(len: i64) -> u64 { return 0x9e3779b97f4a7c15u64 ^ len as u64 }
+// All chunks except the last must contain whole 8-byte words.
+fn mark_more(start: u64, s: []const u8) -> u64 {
+    var h = start
     var i = 0
     while i+8 <= s.len {
         var v: u64

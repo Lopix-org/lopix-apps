@@ -31,7 +31,7 @@ fn release(s: *Snapshot) {
     if s.list != null { heap_free(s.list as *u8) }
     *s = Snapshot {}
 }
-// Only the writer needs contiguous bytes. Release the ranges before encoding.
+// Only a file save needs contiguous bytes. Release the ranges before encoding.
 fn read(s: *Snapshot, out: *codec.Bytes) -> bool {
     let buf = codec.new_bytes(s.len+1)
     if buf == null { return false }
