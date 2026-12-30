@@ -111,9 +111,12 @@ fn sink(p: **u8, n: i64, start: i64, skip: i64) {
     }
     p[i] = one
 }
+// A test can hold the reader at the drive.
+var before_read: fn()
 // The worker owns out. Keep the opened name even if hidden, missing or
 // unrecognized, so that the next command goes to its neighbor.
 fn read_folder(out: *Sequence, folder: *const names.Path, opened: *const u8, stop: *const bool) -> bool {
+    if before_read != null { before_read() }
     let dir = disk.open_folder(disk.HERE,&folder.text,true)
     if dir < 0 { return false }
     defer disk.shut(dir)

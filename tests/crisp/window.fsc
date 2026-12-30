@@ -107,13 +107,18 @@ fn opened(path: *const u8) -> bool {
     let name = seq.current(&m.viewer.list)
     return name != null && str_equal(name,path) && trial.wait_images(w)
 }
+var reader: i64
+var scans: i64
+var changed_reader: bool
+fn reading() {
+    let tid = @syscall(186)
+    if scans > 0 && reader != tid { changed_reader = true }
+    reader = tid
+    scans += 1
+}
 fn scanned() {
-    let end = kit.now()+5000
-    while thread_valid(m.viewer.thread) && kit.now() < end {
-        rounds.messages(&app)
-        if thread_valid(m.viewer.thread) { os_sleep_ms(2) }
-    }
-    t.check(!thread_valid(m.viewer.thread) && trial.settle(w),"folder discovery finished")
+    drain(m.viewer.reader)
+    t.check(m.viewer.scan == null,"folder discovery finished")
 }
 fn files_and_controls() {
     let one = [files.LAKE]
@@ -127,6 +132,7 @@ fn files_and_controls() {
     t.check(opened(files.LAKE),"picture opens")
     let info = kit.image_info(&m.image)
     t.check(info.there && info.fit && info.format == Format.Svg && info.wide == 1200 && info.high == 640,"drawing fits")
+    seq.before_read = reading
     t.check(trial.ring(w,window.Id.Refresh),"discover neighbors after opening")
     scanned()
     t.check(m.viewer.list.paths.count == 5 && m.viewer.list.index == 2,"third of five")
@@ -193,6 +199,8 @@ fn files_and_controls() {
     window.act(&m,w,&changed)
     t.check(trial.ring(w,window.Id.Refresh),"watch asks for a fresh list")
     scanned()
+    seq.before_read = null
+    t.check(scans == 2 && !changed_reader && reader != @syscall(186),"both scans reuse the viewer's reader")
     t.check(m.viewer.list.index == 3 && m.viewer.list.paths.count == 6 && opened(files.LAKE),"watched folder keeps the current picture")
 }
 fn drop_and_recover() {
@@ -445,6 +453,24 @@ fn trash_and_undo() {
     scanned()
     t.check(m.viewer.list.paths.count == 2 && m.viewer.list.index == 0,"folder order after Undo")
 }
+var entered: bool
+var resume: bool
+fn hold_scan() {
+    @atomic_store(&entered,true,release)
+    while !@atomic_load(&resume,acquire) { os_sleep_ms(1) }
+}
+fn close_during_scan() {
+    let only = [files.LAKE]
+    t.check(window.open_files(&m,w,only[..]),"browse before closing")
+    drain(m.reader)
+    scanned()
+    seq.before_read = hold_scan
+    window.discover(&m,w)
+    for i in 0..5000 { if @atomic_load(&entered,acquire) { break }; os_sleep_ms(1) }
+    trial.close(w)
+    t.check(@atomic_load(&entered,acquire) && m.viewer.reader == null,"close returned while folder read was held")
+    @atomic_store(&resume,true,release)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     player.helper()
     kit.picture_helper()
@@ -466,7 +492,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     drop_and_recover()
     videos()
     trash_and_undo()
-    trial.close(w)
+    close_during_scan()
     t.check(bg.wait_for_all(5000),"Crisp workers exited")
     return t.result()
 }

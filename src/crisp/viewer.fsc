@@ -1,62 +1,66 @@
-// Folder discovery is independent of decoding. Only the window changes the
-// live sequence. One worker at a time owns the next one and its watch.
+// Only the window changes the live sequence. The lane owns one scan and
+// its watch until delivery, with at most one request to scan again.
 import std.mem
-import std.sync
 import crisp.sequence as seq
+import lopix.app.kit as kit
+import shared.background as bg
 import shared.names as names
 import shared.watch as watch
 
 struct Scan {
     folder: names.Path, leaf: [256]u8, result: seq.Sequence, changes: watch.Watch,
-    stop: bool, ok: bool, tell: fn(*void), data: *void,
+    stop: bool, ok: bool,
 }
 struct Viewer {
-    list: seq.Sequence, scan: Scan, thread: Thread, again: bool,
+    list: seq.Sequence, scan: *Scan, reader: *bg.Lane, again: bool,
     changes: watch.Watch,
 }
 
 fn init(v: *Viewer) { v.changes = watch.new_watch() }
 fn cancel(v: *Viewer) {
-    if thread_valid(v.thread) { @atomic_store(&v.scan.stop,true,relaxed) }
+    if v.scan != null { @atomic_store(&v.scan.stop,true,release) }
     v.again = false
 }
 fn close(v: *Viewer) {
     cancel(v)
-    if thread_valid(v.thread) {
-        let _ = thread_join(&v.thread)
-        watch.close_watch(&v.scan.changes)
-        seq.close(&v.scan.result)
-    }
+    v.scan = null
+    bg.close(&v.reader)
     watch.close_watch(&v.changes)
     seq.close(&v.list)
 }
-fn work(s: *Scan) {
+fn release(data: *void) {
+    let s = data as *Scan
+    watch.close_watch(&s.changes)
+    seq.close(&s.result)
+    heap_free(s as *u8)
+}
+fn work(data: *void, stop: *const bool) {
+    let s = data as *Scan
+    if @atomic_load(stop,acquire) || @atomic_load(&s.stop,acquire) { return }
     // Watch first, so a change during enumeration will cause another pass.
     watch.watch_folder(&s.changes,&s.folder.text)
-    s.ok = seq.read_folder(&s.result,&s.folder,&s.leaf,&s.stop)
-    s.tell(s.data)
+    if !@atomic_load(&s.stop,acquire) { s.ok = seq.read_folder(&s.result,&s.folder,&s.leaf,&s.stop) }
 }
-fn start(v: *Viewer, tell: fn(*void), data: *void) -> bool {
+fn start(v: *Viewer, w: *kit.Window, id: i64, apply: fn(*void,*kit.Window,*void)) -> bool {
     if !v.list.browse { return true }
-    if thread_valid(v.thread) { v.again = true; return true }
+    if v.scan != null { v.again = true; return true }
     let file = seq.current(&v.list)
-    v.scan = Scan { changes:watch.new_watch(),tell:tell,data:data }
-    if file == null || !names.split(file[..str_len(file)],&v.scan.folder,&v.scan.leaf) { return false }
-    v.thread = thread_spawn(work,&v.scan)
-    return thread_valid(v.thread)
+    let s = heap_alloc_zeroed(sizeof(Scan)) as *Scan
+    if s == null { return false }
+    s.changes = watch.new_watch()
+    if file == null || !names.split(file[..str_len(file)],&s.folder,&s.leaf) { release(s as *void); return false }
+    if !bg.send(&v.reader,w,id,bg.Item { data:s as *void,work:work,apply:apply,drop:release }) { return false }
+    v.scan = s
+    return true
 }
-// Called once after the worker signalled. The caller puts the new watch
-// into its event loop and schedules any scan requested in the meantime.
-fn finish(v: *Viewer) -> bool {
-    if !thread_valid(v.thread) || !thread_join(&v.thread) { return false }
-    let s = &v.scan
-    let used = !s.stop && s.ok && seq.accept(&v.list,&s.result)
-    if used {
+// The pending pointer identifies this scan until the lane releases it.
+// A new selection cancels the old scan even if the paths are identical.
+fn finish(v: *Viewer, s: *Scan) {
+    if s != v.scan { return }
+    v.scan = null
+    if !@atomic_load(&s.stop,acquire) && s.ok && seq.accept(&v.list,&s.result) {
         watch.close_watch(&v.changes)
         v.changes = s.changes
         s.changes = watch.new_watch()
     }
-    watch.close_watch(&s.changes)
-    seq.close(&s.result)
-    return used
 }
