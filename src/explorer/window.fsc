@@ -33,7 +33,6 @@ import lopix.app.layouts as layouts
 import lopix.app.surface as surface
 import lopix.draw.canvas
 import lopix.draw.icons as icons
-import lopix.files.handlers as handlers
 import lopix.files.looks as looks
 import lopix.files.pictures as pictures
 import lopix.ui.collection
@@ -88,7 +87,8 @@ struct Model {
     jobs: tasks.Tasks, busy: drives.Result, ejecting: bool, eject_name: [128]u8, reopen: [4096]u8, reopen_kind: Id,
     sheet: sheets.Sheets, dragged: u64, drags: bool,
     // What the menu for "Open with" offers.
-    fits: [faces.MOST]apps.App, fit_count: i64, kind: handlers.Association, faces: *faces.Faces, faces_late: bool,
+    fits: [faces.MOST]apps.App, fit_count: i64, menu_gen: u64,
+    metadata: *bg.Lane, opening: *bg.Lane,
     // Looks what is in the trash, for the question.
     emptying: *emptying.Emptying,
     terminals: *bg.Lane, terminal: apps.App, has_terminal: bool, terminal_known: bool, title: [400]u8,
@@ -1081,6 +1081,8 @@ fn start(m: *Model, w: *kit.Window) {
     focus(m,w)
 }
 fn stop(m: *Model) {
+    bg.close(&m.metadata)
+    bg.close(&m.opening)
     bg.close(&m.probes)
     bg.close(&m.terminals)
     bg.close(&m.reviews)
@@ -1088,8 +1090,6 @@ fn stop(m: *Model) {
     sheets.close(m)
     if m.guesser != null { errand.leave(&m.guesser.e); m.guesser = null }
     commands.forget_emptying(m)
-    // The pictures are gone with the last window.
-    if m.faces != null { errand.leave(&m.faces.e); m.faces = null }
     let office = m.called
     m.called = null
     m.office = null
@@ -1125,6 +1125,8 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.ModeTold => { mode_told(m,w) }
         Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
         Id.Background => {
+            bg.drain(m.metadata,w,m as *void)
+            bg.drain(m.opening,w,m as *void)
             bg.drain(m.probes,w,m as *void)
             bg.drain(m.terminals,w,m as *void)
             bg.drain(m.reviews,w,m as *void)
@@ -1586,21 +1588,6 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         check(Id.Aside,icons.Icon.SidePanel,"Details","F11",settings.now.details),check(Id.Split,icons.Icon.Tile,"Split view","F3",t != null && t.two != null)]
     kit.submenu(w,Id.ViewMenu,1,looks_[..])
 }
-fn find_faces(m: *Model) {
-    if m.faces != null {
-        // One that still looks for the last menu goes on, and nobody waits for it.
-        if !errand.finish(&m.faces.e) { m.faces_late = true; return }
-        faces.drop(m.faces as *void)
-    }
-    m.faces_late = false
-    m.faces = faces.start(m.fits[..m.fit_count])
-}
-fn face_of(m: *Model, w: *kit.Window, i: i64) -> *void {
-    if m.faces_late { return null }
-    let l = faces.face(m.faces,i)
-    if l == null { return null }
-    return kit.row_picture(w,l)
-}
 fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     let e = pn.one(p)
     if e == null { return }
@@ -1613,30 +1600,34 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
         kit.menu(w,0,rows[..2])
         return
     }
+    m.menu_gen += 1u64
+    m.fit_count = 0
+    n = file_rows(m,p,e,rows[..],false)
+    kit.menu(w,0,rows[..n])
+    if !e.folder {
+        let choose = [item(Id.Choose,icons.Icon.Workspaces,"Choose an app…",null)]
+        kit.submenu(w,Id.OpenWith,1,choose[..])
+    }
+    faces.start(m,w,p,e.folder)
+}
+fn file_rows(m: *Model, p: *pn.Pane, e: *const listing.Entry, rows: []menus.MenuItem, helix: bool) -> i64 {
+    var n = 0
     let only = p.chosen == 1
     rows[n] = item(Id.Open,icons.Icon.Files,"Open",null)
     n += 1
-    m.fit_count = 0
     if e.folder {
         rows[n] = item(Id.OpenTab,icons.Icon.Plus,"Open in new tab",null)
         rows[n+1] = item(Id.OpenWindow,icons.Icon.Windows,"Open in new window",null)
         n += 2
     } else {
-        var path: names.Path
         rows[0].icon = icons.Icon.OpenFolder
-        if pn.path_of(p,long_next_selected(&p.rows,0),&path) {
-            m.kind = handlers.local(&path.text)
-            m.fit_count = apps.fitting(&m.kind,m.fits[..])
-            find_faces(m)
-            if m.fit_count > 0 { rows[0].picture = face_of(m,w,0) }
-        }
         rows[n] = item(Id.OpenWith,icons.Icon.OpenFolder,"Open with",null)
         rows[n].role = menus.MenuRole.Submenu
         n += 1
     }
     if p.show == pn.Show.Search { rows[n] = item(Id.Show,icons.Icon.Files,"Show in its folder",null); n += 1 }
     let offer = archives.offer(p,m.office != null || m.called != null)
-    if offer.create && archives.installed() {
+    if offer.create && helix {
         rows[n] = line(3); n += 1
         if offer.extract { rows[n] = item(Id.Extract,icons.Icon.Download,"Extract to…",null); n += 1 }
         rows[n] = item(Id.Compress,icons.Icon.Layers,"Compress…",null); n += 1
@@ -1654,16 +1645,16 @@ fn file_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     if !p.may_write && p.show == pn.Show.Folder {
         for i in [1,4,5] { rows[n+i].reason = "You may not change this folder" }
     }
-    kit.menu(w,0,rows[..n+8])
-    if e.folder { return }
-    var with: [10]menus.MenuItem
+    return n+8
+}
+fn with_rows(m: *Model, w: *kit.Window, looks_in: *const looks.Look, with: []menus.MenuItem) -> i64 {
     for i in 0..m.fit_count {
-        with[i] = menus.MenuItem { target:kit.key(Id.With,i+1),name:&m.fits[i].name,picture:face_of(m,w,i),icon:icons.Icon.Applications }
+        with[i] = menus.MenuItem { target:kit.key(Id.With,i+1),name:&m.fits[i].name,picture:kit.row_picture(w,&looks_in[i]),icon:icons.Icon.Applications }
     }
     var k = m.fit_count
     if k > 0 { with[k] = line(3); k += 1 }
     with[k] = item(Id.Choose,icons.Icon.Workspaces,"Choose an app…",null)
-    kit.submenu(w,Id.OpenWith,1,with[..k+1])
+    return k+1
 }
 fn show_keys(w: *kit.Window) {
     let body = "Alt+Left, Right, Up  Back, forward, the folder above\nCtrl+L  Type a path\nCtrl+F  Search\nCtrl+T, Ctrl+W, Ctrl+Tab  New tab, close it, next tab\nF3  Two folders side by side\n\nF2  Rename\nDelete  Move to the trash\nShift+Delete  Delete for good, after a question\nCtrl+Z  Undo the last step\nCtrl+Shift+N  New folder\n\nCtrl+1, Ctrl+2  Icons, list\nCtrl++, Ctrl+-  Larger and smaller icons\nF5  Read the folder again"

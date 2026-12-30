@@ -158,7 +158,8 @@ fn walking() {
     press(window.Id.Aside)
     beside()
     menu_of("Meeting 14 December.txt")
-    t.check(m.fit_count == 0 || (m.faces != null && m.faces.count == m.fit_count),"a thread looks for the pictures of the programs")
+    let menu_end = soon()
+    while bg.busy(m.metadata) { if late(menu_end,"menu metadata") { break }; turn() }
     picture("explorer-menu")
     trial.key(w,0xff1b,0)
     trial.click(w,window.Id.More,1)

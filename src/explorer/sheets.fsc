@@ -10,6 +10,7 @@ import explorer.drives as drives
 import explorer.icons as eicons
 import explorer.listing as listing
 import explorer.measure as measure
+import explorer.opening as opening
 import explorer.pane as pn
 import explorer.places as places
 import explorer.tasks as tasks
@@ -38,16 +39,19 @@ import lopix.ui.layout
 import lopix.ui.long_rows
 import lopix.ui.paint as style
 import lopix.ui.push_button as push
+import shared.background as bg
 import shared.bag
 import shared.disk as disk
 import shared.names as names
 import shared.text as txt
 
+struct Catalog { all: apps.Apps, looks: [apps.APPS]looks.Look, info: disk.Info, word: [128]u8 }
+struct Scan { path: names.Path, generation: u64, catalog: *Catalog }
 struct Chooser {
-    all: apps.Apps, looks: [apps.APPS]looks.Look, has: [apps.APPS]bool,
+    catalog: *Catalog,
     // Those whose name has what was typed.
     shown: [apps.APPS]i64, count: i64,
-    rows: LongState, find: fields.FieldState, paths: Bag, kind: handlers.Association, always: bool, word: [128]u8,
+    rows: LongState, find: fields.FieldState, paths: Bag, always: bool,
 }
 struct Sheets {
     // The job whose question was shown, and the question.
@@ -60,8 +64,8 @@ struct Sheets {
     can_edit_icon: bool, dir_writable: bool, has_dir_icon: bool, picking_icon: bool, pick_reopen: bool,
     pick_gen: u64, pick_active_gen: u64, pick_folder: [4096]u8,
     dir_icon: fields.FieldState, dir_icon_err: *const u8,
-    kind: handlers.Association, fits: [8]apps.App, fit_count: i64,
-    chooser: *Chooser,
+    kind: handlers.Association, fits: [8]apps.App, fit_looks: [8]looks.Look, fit_count: i64,
+    chooser: *Chooser, chooser_gen: u64,
 }
 fn close(m: *window.Model) {
     let s = &m.sheet
@@ -78,6 +82,7 @@ fn end_chooser(s: *Sheets) {
     if c == null { return }
     s.chooser = null
     long_close(&c.rows)
+    if c.catalog != null { heap_free(c.catalog as *u8) }
     bag_close(&c.paths)
     heap_free(c as *u8)
 }
@@ -433,7 +438,7 @@ fn open_for(m: *window.Model, w: *kit.Window, paths: []const *const u8) {
     if !s.one || s.info.kind == disk.Kind.Folder { s.sum = measure.start_measure(m.office,paths,window.measured,w as *void) }
     else if s.what != kinds.What.Link {
         s.kind = handlers.local(paths[0])
-        s.fit_count = apps.fitting(&s.kind,s.fits[..])
+        s.fit_count = apps.fitting_icons(&s.kind,s.fits[..],&s.fit_looks[0])
     }
     kit.open_panel(w,window.Id.Sheet,window.files_id(m),window.Id.SheetClose)
 }
@@ -674,8 +679,7 @@ fn properties(m: *window.Model, w: *kit.Window) {
         layouts.mark(w,Box { x:x,y:r.y+8,w:wide/2,h:row },layouts.Mark { name:"Opens with",style:TypeRole.Body })
         let items = kit.many[CollectionItem](w,s.fit_count+1)
         for i in 0..s.fit_count {
-            var look = kit.app_look(&s.fits[i].id)
-            items[i] = CollectionItem { name:&s.fits[i].name,checked:i == 0,picture:kit.row_picture(w,&look) }
+            items[i] = CollectionItem { name:&s.fits[i].name,checked:i == 0,picture:kit.row_picture(w,&s.fit_looks[i]) }
         }
         items[s.fit_count] = CollectionItem { name:"Choose an app…" }
         let drop = min_i64(210,wide/2+20)
@@ -735,21 +739,52 @@ fn choose_for(m: *window.Model, w: *kit.Window, paths: []const *const u8, always
     end_chooser(s)
     let c = new_chooser()
     if c == null { return }
-    for path in paths { let _ = bag_add(&c.paths,path[..str_len(path)]) }
-    c.kind = handlers.local(paths[0])
-    c.always = always
-    var name: [1024]u8
-    words.last_name(paths[0],name[..])
-    var t = txt.Text { at:&c.word,room:128 }
-    var info: disk.Info
-    let broken = disk.look(disk.HERE,paths[0],true,&info) != 0
-    let what = kinds.kind_of((&name)[..str_len(&name)],info.kind == disk.Kind.Folder,broken,info.mode)
-    txt.add(&t,kinds.word(what))
-    apps.read_all(&c.all)
     s.chooser = c
-    s.offset = 0
+    s.chooser_gen += 1u64
+    for path in paths { if !bag_add(&c.paths,path[..str_len(path)]) { break } }
+    c.always = always
+    let q = heap_alloc_zeroed(sizeof(Scan)) as *Scan
+    if q != null {
+        q.generation = s.chooser_gen
+        names.path_set(&q.path,paths[0][..str_len(paths[0])])
+        if q.path.cut || c.paths.count != paths.len { drop_scan(q as *void) }
+        else if bg.send(&m.metadata,w,window.Id.Background,bg.Item { data:q as *void,key:2,work:scan,apply:scanned,drop:drop_scan }) {
+            s.offset = 0
+            kit.open_panel(w,window.Id.Chooser,window.files_id(m),window.Id.ChooserFind)
+            return
+        }
+    }
+    end_chooser(s)
+    kit.notice(w,window.Id.Choose,"Could not read the applications",null)
+}
+fn drop_scan(data: *void) {
+    let q = data as *Scan
+    if q.catalog != null { heap_free(q.catalog as *u8) }
+    heap_free(q as *u8)
+}
+fn scan(data: *void, stop: *const bool) {
+    let q = data as *Scan
+    let c = heap_alloc_zeroed(sizeof(Catalog)) as *Catalog
+    if c == null { return }
+    q.catalog = c
+    var name: [1024]u8
+    words.last_name(&q.path.text,name[..])
+    var t = txt.Text { at:&c.word,room:128 }
+    let broken = disk.look(disk.HERE,&q.path.text,true,&c.info) != 0
+    let what = kinds.kind_of((&name)[..str_len(&name)],c.info.kind == disk.Kind.Folder,broken,c.info.mode)
+    txt.add(&t,kinds.word(what))
+    if !@atomic_load(stop,acquire) { apps.read_with_icons(&c.all,&c.looks[0]) }
+}
+fn scanned(owner: *void, w: *kit.Window, data: *void) {
+    let q = data as *Scan
+    let s = &(owner as *window.Model).sheet
+    let c = s.chooser
+    if c == null || s.chooser_gen != q.generation || !kit.panel_open(w,window.Id.Chooser) { return }
+    if q.catalog == null { kit.close_panel(w); kit.notice(w,window.Id.Choose,"Could not read the applications",null); return }
+    // Transfer the arrays once. Preserve the search field typed during discovery.
+    c.catalog = q.catalog
+    q.catalog = null
     sift(c)
-    kit.open_panel(w,window.Id.Chooser,window.files_id(m),window.Id.ChooserFind)
 }
 fn holds(name: *const u8, s: []const u8) -> bool {
     if s.len == 0 { return true }
@@ -766,25 +801,25 @@ fn sift(c: *Chooser) {
     let q = &c.find.edit.line.text
     let s = q.bytes[..q.len]
     c.count = 0
-    for i in 0..c.all.count { if holds(&c.all.list[i].name,s) { c.shown[c.count] = i; c.count += 1 } }
+    if c.catalog == null { return }
+    for i in 0..c.catalog.all.count { if holds(&c.catalog.all.list[i].name,s) { c.shown[c.count] = i; c.count += 1 } }
     let _ = long_reset(&c.rows,c.count)
     if c.count > 0 { long_go(&c.rows,0) }
 }
-fn app_name(data: *void, row: i64) -> *const u8 { let c = data as *Chooser; if row >= c.count { return "" }; return &c.all.list[c.shown[row]].name }
+fn app_name(data: *void, row: i64) -> *const u8 { let c = data as *Chooser; if row >= c.count { return "" }; return &c.catalog.all.list[c.shown[row]].name }
 fn app_row(data: *void, row: i64, r: *LongRow) {
     let m = data as *window.Model
     let c = m.sheet.chooser
     r.name = ""
     if c == null || row >= c.count { return }
     let i = c.shown[row]
-    r.name = &c.all.list[i].name
-    if !c.has[i] { c.looks[i] = kit.app_look(&c.all.list[i].id); c.has[i] = true }
-    r.picture = kit.row_picture(m.w,&c.looks[i])
+    r.name = &c.catalog.all.list[i].name
+    r.picture = kit.row_picture(m.w,&c.catalog.looks[i])
 }
 fn chosen_app(c: *Chooser) -> *const apps.App {
     let row = long_next_selected(&c.rows,0)
     if row < 0 || row >= c.count { return null }
-    return &c.all.list[c.shown[row]]
+    return &c.catalog.all.list[c.shown[row]]
 }
 const CHOOSER = 460
 fn chooser(m: *window.Model, w: *kit.Window) {
@@ -812,11 +847,13 @@ fn chooser(m: *window.Model, w: *kit.Window) {
     y += 28+12
     kit.field_as(w,Box { x:x,y:y,w:wide,h:line },fields.FieldSpec { key:kit.key(window.Id.ChooserFind,1),role:fields.FieldRole.Search,name:"Find an app",placeholder:"Find an app",compact:w.compact },&c.find)
     y += line+8
-    let spec = LongSpec { name:"Apps",count:c.count,ask:app_row,data:m as *void,single:true,empty:"No app has this name" }
+    var empty = "No app has this name"
+    if c.catalog == null { empty = "" }
+    let spec = LongSpec { name:"Apps",count:c.count,ask:app_row,data:m as *void,single:true,empty:empty }
     kit.long_list(w,window.Id.ChooserList,Box { x:x,y:y,w:wide,h:list },&spec,&c.rows)
     y += list+10
     out.len = 0
-    txt.add(&out,"Always use it for this type: "); txt.add(&out,&c.word)
+    txt.add(&out,"Always use it for this type: "); if c.catalog != null { txt.add(&out,&c.catalog.word) }
     kit.check(w,window.Id.Always,Box { x:x,y:y,w:wide,h:line },kit.text(w,b[..out.len]),c.always)
     to_buttons(w,&f)
     var why: *const u8
@@ -829,11 +866,9 @@ fn use_app(m: *window.Model, w: *kit.Window) {
     if c == null { return }
     let app = chosen_app(c)
     if app == null { return }
-    var ok = true
-    if c.always { ok = apps.always(&c.kind,&app.id) }
-    if !ok { kit.notice(w,window.Id.Choose,"It could not be made the usual app",null) }
-    if !apps.launch(&app.id,(c.paths.at as **const u8)[..c.paths.count]) { kit.notice(w,window.Id.Choose,"The program could not be started",null) }
-    kit.close_panel(w)
+    var action = opening.Action.With
+    if c.always { action = opening.Action.Remember }
+    if opening.send(m,w,(c.paths.at as **const u8)[..c.paths.count],&app.id,action) { kit.close_panel(w) }
 }
 
 // ---- What the window hands on ----
@@ -867,8 +902,8 @@ fn other(m: *window.Model, w: *kit.Window, a: *const kit.Action) -> bool {
                     kit.close_panel(w)
                     choose_for(m,w,own[..],true)
                 } else if a.value > 0 && a.value < s.fit_count {
-                    if apps.always(&s.kind,&s.fits[a.value].id) { s.fit_count = apps.fitting(&s.kind,s.fits[..]) }
-                    else { kit.notice(w,window.Id.Choose,"It could not be made the usual app",null) }
+                    let one = [s.items.at[0] as *const u8]
+                    let _ = opening.send(m,w,one[..],&s.fits[a.value].id,opening.Action.Always)
                 }
                 return true
             }
