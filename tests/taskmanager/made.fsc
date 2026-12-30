@@ -1,4 +1,4 @@
-// A made-up computer: the one of the reference layouts. Its numbers add up.
+// Keep synthetic process counters consistent with the system totals.
 import std.math
 import std.mem
 import lopix.system.drives as drives

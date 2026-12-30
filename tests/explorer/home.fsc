@@ -1,4 +1,4 @@
-// The folders of the reference layouts, with the same names, sizes and dates.
+// Reproducible filenames, sizes and dates for the file manager tests.
 import std.mem
 import std.os
 import shared.words as words
@@ -42,7 +42,7 @@ fn sized(folder: *const u8, name: *const u8, n: i64) -> names.Path {
     let _ = os_close(fd)
     return p
 }
-// A real picture that is as large as the approved one says.
+// Pad the image to the requested file size.
 fn photo(folder: *const u8, name: *const u8, from: *const u8, n: i64) -> names.Path {
     let p = inside(folder,name)
     let s = t.whole_file(from)

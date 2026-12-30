@@ -1,4 +1,4 @@
-// The lake from the approved window study, plus a narrow drawing.
+// Image fixtures include a landscape and a narrow drawing.
 import explorer.world as world
 
 const PICTURES = "/tmp/home/Pictures"

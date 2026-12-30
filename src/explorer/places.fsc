@@ -36,7 +36,7 @@ fn drive_of(path: *const u8) -> u64 {
     if disk.look(disk.HERE,path,true,&i) != 0 || i.kind != disk.Kind.Folder { return 0 }
     return i.dev
 }
-// Those that exist, in the order of the reference layout. The count.
+// Return the number of existing places in sidebar order, starting with Home.
 fn read_places(out: []Place) -> i64 {
     let what = [1,2,4,3,7]
     let other = ["Documents","Downloads","Pictures","Music","Videos"]

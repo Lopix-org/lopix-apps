@@ -32,7 +32,7 @@ fn many(t: *txt.Text, n: i64, one: *const u8, more: *const u8) {
     txt.add(t," ")
     if n == 1 { txt.add(t,one) } else { txt.add(t,more) }
 }
-// As in the reference layouts one KB is 1,024 bytes: 6.8 MB, 38 MB, 182 GB.
+// Display binary multiples with the familiar KB, MB and GB labels.
 fn size(t: *txt.Text, n: i64) {
     if n < 1024 { many(t,max_i64(0,n),"byte","bytes"); return }
     let units = ["KB","MB","GB","TB","PB"]

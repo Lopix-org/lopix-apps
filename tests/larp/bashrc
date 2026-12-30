@@ -1,4 +1,4 @@
-# For tests and pictures: the project of the reference layouts. Nothing here is real.
+# Use a synthetic project and fixed command output for terminal screenshots.
 PS1='\[\e[1;32m\]sam@lopix\[\e[0m\] \[\e[1;34m\]\w\[\e[0m\] $ '
 PATH=/tmp/home/bin:/usr/bin
 bind 'set enable-bracketed-paste on'

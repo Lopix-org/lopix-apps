@@ -61,7 +61,7 @@ fn programs() -> bool {
 fn menus(tag: *const u8) {
     let light = str_equal(tag,"light")
     project()
-    // The words of the reference layout.
+    // Select text before opening the context menu.
     desk.go(px+264,py+336); desk.button(1,true); desk.go(px+300,py+336); desk.go(px+457,py+336); desk.button(1,false)
     if light { desk.shot("larp-light") }
     desk.click(px+360,py+320,3)

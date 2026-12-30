@@ -123,7 +123,7 @@ fn use_it() -> bool {
     if !quiet_ones() { return false }
     desk.shot("taskmanager-real")
     let pid = proc_pid(p)
-    // The limit of the proposal is 1%. This server draws in software, as the program does.
+    // Measure the 1% CPU budget with software rendering.
     let list = cost(pid,"the list")
     var x: i64
     var y: i64
