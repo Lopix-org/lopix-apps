@@ -198,6 +198,13 @@ fn correct(s: *Sampler, all: []const owner.Word) {
 // ---- The thread ----
 
 struct Poll { fd: i32, events: i16, back: i16 }
+struct Wake { bell: bool, server: bool, lost: bool, due: bool }
+fn wait_next(bell: i64, server: i32, wait: i64) -> Wake {
+    var p = [Poll { fd:bell as i32,events:1 },Poll { fd:server,events:1 }]
+    let n = @syscall(7,&p,2,wait)
+    return Wake { bell:(p[0].back & 1) != 0,server:(p[1].back & 1) != 0,
+        lost:(p[1].back & 56) != 0,due:n == 0 }
+}
 fn work(s: *Sampler) {
     let life = s.life
     sample(s)
@@ -207,6 +214,7 @@ fn sample(s: *Sampler) {
     var last = 0
     var rounds = 0
     var slept = false
+    var sooner = false
     loop {
         mutex_lock(&s.lock)
         let want = s.want
@@ -219,24 +227,33 @@ fn sample(s: *Sampler) {
         else {
             if slept { slept = false; rounds = 0; ledger.rest(&s.book); computer.rest(&s.meter) }
             var every = max_i64(250,want.every_ms)
-            if rounds == 1 { every = min_i64(SOON_MS,every) }
+            if rounds == 1 || sooner { every = min_i64(SOON_MS,every) }
             let left = last+every*MS-os_clock_ns()
             wait = max_i64(0,(left+MS-1)/MS)
             if rounds == 0 { wait = 0 }
         }
         if wait != 0 {
-            var p = Poll { fd:s.bell as i32,events:1 }
-            if @syscall(7,&p,1,wait) > 0 {
+            var server = -1i32
+            if s.connected && s.pulse.on { server = x11.xcb_get_file_descriptor(s.display.conn) }
+            let wake = wait_next(s.bell,server,wait)
+            if wake.server { clients.hear(&s.display,&s.words,&s.pulse) }
+            if wake.lost || (wake.server && x11.xcb_connection_has_error(s.display.conn) != 0) {
+                // A dead descriptor stays readable forever.
+                x11.disconnect(&s.display)
+                s.connected = false
+                s.pulse = clients.Pulse { stamp:s.pulse.stamp }
+                s.windows = clients.Clients { active:1 }
+            }
+            if wake.bell {
                 var n: i64
                 @syscall(0,s.bell,&n,8)
-                // Something else is wanted. Too short a time makes no good rate, though.
-                if rounds > 0 && !slept && os_clock_ns()-last < SOON_MS*MS { os_sleep_ms(max_i64(1,SOON_MS-(os_clock_ns()-last)/MS)) }
-                mutex_lock(&s.lock)
-                let quiet = s.want.hidden || s.stop
-                mutex_unlock(&s.lock)
-                if quiet || slept { continue }
+                sooner = true
             }
+            // Recheck the original deadline even during a flood of events.
+            // A change of page can shorten it without sleeping through pings.
+            if !wake.due { continue }
         }
+        sooner = false
         last = os_clock_ns()
         mutex_lock(&s.lock)
         let now_wanted = s.want

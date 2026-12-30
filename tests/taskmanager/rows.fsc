@@ -148,7 +148,23 @@ fn words() {
     word(says.lasts,41,"41 s"); word(says.lasts,5040,"1 h 24 min"); word(says.lasts,90061,"1 d 1 h"); word(says.lasts,125,"2 min"); word(says.lasts,3600,"1 h")
     word(says.speed,5100000000,"5.1 GHz"); word(says.speed,800000000,"800 MHz"); word(says.line_speed,1000000000,"1 Gbit/s"); word(says.watts,65400000,"65 W")
 }
+// Ready descriptors, no display and no dependence on the speed of a sample.
+fn pulse() {
+    let bell = @syscall(290,0,0x80800)
+    let server = @syscall(290,1,0x80800)
+    check(bell >= 0 && server >= 0,"sampler descriptors")
+    defer { @syscall(3,bell); @syscall(3,server) }
+    let idle = sampler.wait_next(bell,-1,0)
+    check(idle.due && !idle.server && !idle.bell,"idle pulse ignores root traffic")
+    let echo = sampler.wait_next(bell,server as i32,0)
+    check(echo.server && !echo.bell && !echo.due,"ping wakes the reader without a new sample")
+    var one = 1
+    @syscall(1,bell,&one,8)
+    let both = sampler.wait_next(bell,server as i32,0)
+    check(both.bell && both.server && !both.due,"a change of page and ping are both heard")
+}
 fn main() -> i64 {
+    pulse()
     lines()
     before()
     words()
