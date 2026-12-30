@@ -30,7 +30,6 @@ import taskmanager.services as services
 import taskmanager.settings as settings
 import taskmanager.units as units
 
-const LOOK_MS = 700
 fn program() -> kit.Program {
     return kit.Program { id:about.ID,name:about.NAME,width:1060,height:760,least_width:340,least_height:260,view:view,act:act_on,closing:closing }
 }
@@ -177,6 +176,7 @@ fn tell(d: *void) {
 fn begin(m: *Model, w: *kit.Window) {
     m.w = w
     m.main = w
+    m.hidden = kit.out_of_sight(w)
     if m.trial || m.started { return }
     if !sampler.open(&m.s,tell,w.app as *void) { return }
     sampler.correct(&m.s,m.set.words[..m.set.word_count])
@@ -200,15 +200,14 @@ fn keep(m: *Model) {
     m.set.side = m.side.width
     let _ = settings.save(&m.set)
 }
-fn look(m: *Model, w: *kit.Window) {
+// One of the two windows came into sight or went out of it.
+fn look(m: *Model) {
     let sees = m.main != null && !m.hidden
     let small = m.tiny != null && !m.tiny_hidden
     if m.main != null { m.hidden = kit.out_of_sight(m.main) }
     if m.tiny != null { m.tiny_hidden = kit.out_of_sight(m.tiny) }
     let sees_ = m.main != null && !m.hidden
     let small_ = m.tiny != null && !m.tiny_hidden
-    // While nothing is read nobody else would ask again.
-    if !sees_ && !small_ { let _ = kit.after(w,Id.Look,LOOK_MS) }
     if sees != sees_ || small != small_ { wish(m) }
 }
 fn news(m: *Model, w: *kit.Window) {
@@ -222,7 +221,6 @@ fn arrived(m: *Model, w: *kit.Window, s: *const sampler.Snapshot) {
     let l = chosen_key(m)
     apps.relist(m,true)
     if l != 0 && m.set.details { extra(m,l,s.at) }
-    look(m,w)
     // Only the window that is seen is drawn again.
     kit.still(w)
     if m.main != null && !m.hidden { kit.refresh(m.main) }
@@ -264,10 +262,10 @@ fn small_view(d: *void, w: *kit.Window) { pages.small(d as *Model,w,w.area) }
 fn small_act(d: *void, w: *kit.Window, a: *const kit.Action) {
     let m = d as *Model
     match a.kind {
-        kit.ActionKind.Start => { m.tiny = w; wish(m) }
+        kit.ActionKind.Start => { m.tiny = w; m.tiny_hidden = kit.out_of_sight(w); wish(m) }
         kit.ActionKind.Stop => { m.tiny = null; if m.main == null { stop(m) } else { wish(m) } }
         kit.ActionKind.Message => { if a.id == Id.News { news(m,w) } }
-        kit.ActionKind.Timer => { if a.id == Id.Look { look(m,w); kit.still(w) } }
+        kit.ActionKind.Visibility => { look(m) }
         kit.ActionKind.Escape => { kit.close(w) }
         _ => {}
     }
@@ -284,9 +282,10 @@ fn act_on(d: *void, w: *kit.Window, a: *const kit.Action) {
     match a.kind {
         kit.ActionKind.Start => { begin(m,w); return }
         kit.ActionKind.Stop => { finish(m); return }
+        kit.ActionKind.Visibility => { look(m); return }
         kit.ActionKind.Message => { if a.id == Id.News { news(m,w) } else { pages.heard(m,w,a) }; return }
         kit.ActionKind.Timer => {
-            if a.id == Id.Look { look(m,w); kit.still(w) } else if a.id == Id.Late { commands.late(m,w); kit.still(w) } else { pages.timer(m,w,a) }
+            if a.id == Id.Late { commands.late(m,w); kit.still(w) } else { pages.timer(m,w,a) }
             return
         }
         kit.ActionKind.Answer => {

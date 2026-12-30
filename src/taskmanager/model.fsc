@@ -23,7 +23,7 @@ import taskmanager.settings as settings
 import taskmanager.units as units
 
 enum Id {
-    List = 1, Side, SideShow, Search, Mode, End, Details, More, Status, News, Look, Late, AsideId, AsideOne, AsideTwo, Find, Leave,
+    List = 1, Side, SideShow, Search, Mode, End, Details, More, Status, News, Late, AsideId, AsideOne, AsideTwo, Find, Leave,
     Force, Pause, Priority, Cores, CoresPanel, CoreTick, CoresUse, CoresAll, Show, File, Copy, Belongs, Columns, ShowColumn, Colored, Usual,
     AskDesktop, AskPart, Options, Span, Back, NewsOne, CardMenu, Page, Screen, Fact, Chart, Chart2, Chart3, Bar, Scroll, User, Core,
     Overview, Edit, EditDone, EditCancel, EditUsual, EditUndo, Small, Add, CardOne, CardPanel, CardLook, CardSpan, CardWide, CardHigh, CardGone,
