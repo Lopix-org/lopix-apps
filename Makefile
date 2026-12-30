@@ -25,6 +25,10 @@ all: $(APPS)
 $(APPS): %: $(BUILD)/src/%/main
 # Opens it on your desktop: make run-explorer
 run: run-larp
+# Only the interactive program inherits the invoking X11 session.
+$(APPS:%=run-%): private export DISPLAY := $(DISPLAY)
+$(APPS:%=run-%): private export XAUTHORITY := $(XAUTHORITY)
+$(APPS:%=run-%): private export DBUS_SESSION_BUS_ADDRESS := $(DBUS_SESSION_BUS_ADDRESS)
 $(APPS:%=run-%): run-%: %
 	$(BUILD)/src/$*/main
 install: $(APPS:%=install-%)
