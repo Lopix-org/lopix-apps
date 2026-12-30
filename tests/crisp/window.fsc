@@ -5,6 +5,8 @@ import std.mem
 import std.os
 import std.sync
 import crisp.controls as controls
+import crisp.frames as frames
+import crisp.others as others
 import crisp.fixtures as files
 import crisp.player as player
 import crisp.sequence as seq
@@ -28,6 +30,61 @@ var out: *const u8
 var style: kit.Style
 var scale: i64
 
+// Block a resolver, not the window, while the selection changes twice.
+var lock: Mutex
+var wake: CondVar
+var started: i64
+var finished: i64
+var notices: i64
+var released: i64
+var caller: u64
+var pending: others.State
+fn blocked(path:*const u8, result:*others.List) {
+    mutex_lock(&lock)
+    started += 1
+    caller = thread_id()
+    cond_notify_all(&wake)
+    while released < started { cond_wait(&wake,&lock) }
+    result.count = 1
+    mem_copy_bytes(&result.items[0].id,path,str_len(path)+1)
+    finished += 1
+    cond_notify_all(&wake)
+    mutex_unlock(&lock)
+}
+fn notice(data:*void) {
+    mutex_lock(&lock)
+    notices += 1
+    cond_notify_all(&wake)
+    mutex_unlock(&lock)
+}
+fn lookup() {
+    var q: others.Worker
+    if !others.start(&q,blocked,notice,null) { t.check(false,"start application lookup"); return }
+    others.ask(&q,"first")
+    mutex_lock(&lock)
+    while started == 0 { cond_wait(&wake,&lock) }
+    mutex_unlock(&lock)
+    others.ask(&q,"skipped")
+    others.ask(&q,"last")
+    var result: others.List
+    t.check(!others.take(&q,&result),"no old choices while a lookup is in progress")
+    mutex_lock(&lock)
+    released = 2; cond_notify_all(&wake)
+    while notices == 0 { cond_wait(&wake,&lock) }
+    t.check(started == 2 && finished == 2 && notices == 1 && caller != thread_id(),"coalesce and discard obsolete lookup")
+    mutex_unlock(&lock)
+    t.check(others.take(&q,&result) && str_equal(&result.items[0].id,"last"),"only latest application IDs")
+    others.ask(&q,"stuck")
+    mutex_lock(&lock)
+    while started < 3 { cond_wait(&wake,&lock) }
+    mutex_unlock(&lock)
+    others.close(&q)
+    mutex_lock(&lock)
+    released = 3; cond_notify_all(&wake)
+    while finished < 3 { cond_wait(&wake,&lock) }
+    t.check(q.state == null && notices == 1,"close without waiting for a mount")
+    mutex_unlock(&lock)
+}
 fn picture(name: *const u8) {
     if out == null { return }
     var path: [512]u8
@@ -66,7 +123,19 @@ fn files_and_controls() {
     t.check(question != null && str_equal(question,"North shore.svg"),"information")
     picture("crisp-information")
     trial.answer(w,0)
+    // The menu must use this selection's prepared list, without replacing
+    // it from the filesystem on the thread opening the menu.
+    others.close(&m.lookup)
+    pending = others.State { generation:4,ready:4 }
+    pending.result.count = 1
+    mem_copy_bytes(&pending.result.items[0].id,"fixture.desktop",16)
+    mem_copy_bytes(&pending.result.items[0].name,"Fixture",8)
+    m.choices.count = 0
+    m.lookup.state = &pending
     trial.click(w,window.Id.More,1)
+    m.lookup.state = null
+    t.check(m.offered && m.choices.count == 1 && str_equal(&m.choices.items[0].id,"fixture.desktop"),
+        "More uses the prepared application list even before its notice arrives")
     picture("crisp-menu")
     trial.key(w,ESCAPE,0)
     trial.click(w,window.Id.Larger,1)
@@ -75,6 +144,8 @@ fn files_and_controls() {
     trial.key(w,0xff53,0)
     t.check(opened(files.LAKE),"arrow pans when zoomed")
     trial.key(w,0xff56,0)
+    t.check(!m.offered && (m.choices.count == 0 || !str_equal(&m.choices.items[0].id,"fixture.desktop")),
+        "drop old menu targets when changing files")
     t.check(opened(files.SOUTH) && kit.image_info(&m.image).high == 1600,"Page Down still opens the next picture")
     trial.key(w,0xff51,0)
     t.check(opened(files.LAKE),"Left when fitted")
@@ -185,11 +256,60 @@ fn colors() -> bool {
         ((green >> 8) & 255) > 140 && (green & 255) < 100 &&
         (blue & 255) > 140 && ((blue >> 16) & 255) < 100
 }
+fn scheduling() {
+    // The kit publishes the new cached state before sending a window
+    // notification. Wake even a silent player with no timer pending.
+    m.video.active = true
+    w.native.hidden = true
+    kit.cancel(w,controls.Id.Poll)
+    let notice = kit.Action { kind:kit.ActionKind.Notified }
+    window.act(&m,w,&notice)
+    var heard = false
+    for timer in app.rounds.timers { if timer.window == w && timer.id == controls.Id.Poll { heard = true } }
+    t.check(heard,"a change of cached visibility wakes playback on the notification")
+    kit.cancel(w,controls.Id.Poll)
+    m.video.active = false
+    var v = controls.Video { active:true,watched:-1 }
+    let p = &v.player
+    p.frame = 1; p.playing = true; p.width = 2; p.height = 2; p.next = 42; p.duration = 2000
+    p.frame_w = 2; p.frame_h = 2
+    var src: [4]u32
+    var dst: [128]u32
+    p.pixels = &src
+    var b = frames.Slot { memory:&dst as *u8,width:64,height:2 }
+    t.check(!frames.paint(&b,p,4,2),"no UI scaling of a stale size")
+    src[2] = 0xff123456u32
+    t.check(frames.paint(&b,p,2,2) && dst[64] == src[2],"copy into padded rows")
+    w.native.hidden = true
+    w.quiet = false
+    controls.poll(&v,w,false)
+    t.check(w.quiet && p.hidden && !player.can_request(p),"hidden playback asks for no layout or video")
+    t.check(player.wait_ms(p,0) == p.duration,"silent hidden movie waits for the end")
+    v.screen.width = 2; v.screen.height = 2
+    frames.present(&v.screen,p)
+    t.check(v.screen.shown == 0 && v.screen.slots[0].memory == null,"no presentation while hidden")
+    v.screen.width = 0; v.screen.height = 0
+    w.quiet = false
+    w.native.hidden = false
+    kit.cancel(w,controls.Id.Poll)
+    let area = kit.AreaView { data:&v }
+    controls.restored(null,w,null,&area)
+    var armed = false
+    for timer in app.rounds.timers { if timer.window == w && timer.id == controls.Id.Poll { armed = true } }
+    t.check(armed,"a visible paint wakes silent playback")
+    controls.poll(&v,w,false)
+    t.check(!w.quiet && player.can_request(p),"restore refreshes the controls")
+    kit.cancel(w,controls.Id.Poll)
+}
 fn videos() {
+    scheduling()
     world.file(files.BROKEN,"not a movie")
     let bad = [files.BROKEN,files.LAKE]
     t.check(trial.drop(w,0,0,bad[..],""[..],kit.DropKind.Copy),"drop a damaged movie")
     let v = &m.video
+    var watched = false
+    for q in app.rounds.watches { if q.window == w && q.fd == v.player.session.socket { watched = true } }
+    t.check(watched,"watch worker replies while opening")
     let end = kit.now()+5000
     while controls.error(v) == null && kit.now() < end && trial.ring(w,controls.Id.Poll) { os_sleep_ms(2) }
     t.check(v.active && controls.error(v) != null && trial.spot(w,window.Id.Retry,1).w > 0,"playback issue with a way out")
@@ -295,6 +415,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     kit.picture_helper()
     mem_enable_mt()
     world.safe()
+    lookup()
     var light = false
     scale = 100
     if argc > 3 { out = argv[1]; let _ = values.decimal(argv[2][..str_len(argv[2])],100,200,&scale); light = argv[3][0] == 'l' }

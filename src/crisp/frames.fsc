@@ -1,12 +1,10 @@
 // A stage holds a displayed frame until a newer one replaces it. Its three
 // slots are independent of the decoder. Only write into a released slot.
-import std.math
 import std.mem
 import crisp.player as player
 import lopix.app.kit as kit
 import lopix.app.stage
 import lopix.draw.canvas
-import lopix.ui.picture_view as views
 
 const BUFFERS = 3
 struct Slot {
@@ -43,23 +41,17 @@ fn add(s: *Screen, i: i64) -> bool {
     return true
 }
 fn paint(b: *Slot, p: *const player.Player, w: i64, h: i64) -> bool {
-    if p.width < 1 || p.height < 1 || p.width > 32767 || p.height > 32767 { return false }
-    if p.width == w && p.height == h && b.width == w {
-        mem_copy_bytes(b.memory,p.pixels as *const u8,w*h*4)
-        return true
+    if w < 1 || h < 1 || w > b.width || h > b.height || p.pixels == null ||
+        p.frame_w != w || p.frame_h != h { return false }
+    if b.width == w { mem_copy_bytes(b.memory,p.pixels as *const u8,w*h*4) }
+    else {
+        for y in 0..h { mem_copy_bytes(b.memory+y*b.width*4,(p.pixels+y*w) as *const u8,w*4) }
     }
-    let surface = views.cairo_image_surface_create_for_data(b.memory,1,w as i32,h as i32,(b.width*4) as i32)
-    var c: Canvas
-    if !begin(surface,1.0,&c) { return false }
-    defer finish(&c)
-    // The stage fits the movie. Accounting for rounded device edges keeps
-    // the final row and column covered at fractional scales.
-    let scale = views.less(p.width as f64/w as f64,p.height as f64/h as f64)
-    views.lay(c.cr,Box { w:w,h:h },p.pixels,p.width,p.height,scale,0.0,0.0,false)
-    return flush(&c)
+    return true
 }
 fn present(s: *Screen, p: *const player.Player) {
-    if s.failed || s.width < 1 || s.height < 1 || s.shown == p.frame || p.pixels == null { return }
+    if p.hidden || s.failed || s.width < 1 || s.height < 1 || s.shown == p.frame || p.pixels == null { return }
+    if p.frame_w != s.width || p.frame_h != s.height { return }
     for i, &b in s.slots {
         if b.held || b.dropping { continue }
         if b.memory != null && (b.width < s.width || b.height < s.height) {
@@ -76,9 +68,12 @@ fn present(s: *Screen, p: *const player.Player) {
     }
     // Wait for Released. If another frame arrives before it, take the latest.
 }
-fn event(s: *Screen, p: *const player.Player, e: *const StageEvent) {
+fn event(s: *Screen, p: *player.Player, e: *const StageEvent) {
     match e.kind {
-        StageKind.Size => { s.width = e.width; s.height = e.height; s.shown = 0 }
+        StageKind.Size => {
+            s.width = e.width; s.height = e.height; s.shown = 0
+            player.resize(p,s.width,s.height)
+        }
         StageKind.Released => {
             if e.number < 0 || e.number >= BUFFERS { return }
             let b = &s.slots[e.number]

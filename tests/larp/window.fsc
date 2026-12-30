@@ -20,6 +20,7 @@ import lopix.app.trial as trial
 import lopix.theme.index
 import lopix.ui.cells as cl
 import lopix.ui.commands
+import shared.background as bg
 import shared.text as txt
 
 const PLACE = "/tmp/home/Projects/trail-map"
@@ -32,6 +33,7 @@ var out: *const u8
 // One round of the event loop.
 fn turn() {
     os_sleep_ms(2)
+    rounds.messages(&app)
     rounds.timers(&app)
     if app.count == 0 || w.done { return }
     parts.act(w,kit.Action { kind:kit.ActionKind.Ready,id:window.Id.Poll })
@@ -388,7 +390,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let end = os_clock_ns()+5000000000
     while !w.done && os_clock_ns() < end { turn() }
     t.check(w.done,"the last tab closes the window")
+    t.check(m.shows == 1 || m.shows == 2,"the window handled the folder app reply")
     trial.close(w)
     window.sweep()
+    // As in main, the runtime must outlive the last detached worker.
+    t.check(bg.wait_for_all(5000),"all Larp folder workers exited")
     return t.result()
 }
