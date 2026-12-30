@@ -26,7 +26,11 @@ struct Head {
 // A nonempty header also distinguishes an empty text from no request.
 // Only the writer materializes text, after removing this entry from the queue.
 struct Snap { head: Head, pieces: snapshot.Snapshot, text: codec.Bytes, revision: i64 }
-struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8 }
+struct Left { name: [32]u8, at: i64, path: [doc.PATH]u8, file: disk.Info }
+// The I/O worker owns these stores and locks until the window adopts them.
+// A rejected or late result leaves the files for the next start.
+struct Restored { at: i64, copy: Copy, d: doc.Document, store: TextStore }
+struct Batch { list: [16]Restored, count: i64 }
 
 // Tests stop here, or end the program. Called on the thread that writes, before each step.
 enum Step { Write, Settle, Rename, Done, Drop }
@@ -224,7 +228,7 @@ fn left(out: []Left) -> i64 {
         var h: Head
         let fd = disk.open_file(dir,name)
         if fd >= 0 {
-            if read_head(fd,&h) { q.at = h.at; q.path = h.path; out[n] = q; n += 1 }
+            if read_head(fd,&h,&q.file) { q.at = h.at; q.path = h.path; out[n] = q; n += 1 }
             disk.shut(fd)
         }
         disk.shut(lock)
@@ -232,12 +236,11 @@ fn left(out: []Left) -> i64 {
     disk.end_reading(&r)
     return n
 }
-fn read_head(fd: i64, h: *Head) -> bool {
-    var s: disk.Info
+fn read_head(fd: i64, h: *Head, s: *disk.Info) -> bool {
     if @syscall(17,fd,h,sizeof(Head),0) != sizeof(Head) || mem_cmp_bytes(&h.magic,"lopad 1\n",8) != 0 { return false }
     h.path[doc.PATH-1] = 0
     return h.size == sizeof(Head) && h.len >= 0 && h.len <= STORE_LIMIT && h.form.encoding as i64 >= 0 && h.form.encoding as i64 <= 3 &&
-        disk.look_at(fd,&s) == 0 && s.kind == disk.Kind.File && s.size == sizeof(Head)+h.len && (h.path[0] == 0 || h.path[0] == '/')
+        disk.look_at(fd,s) == 0 && s.kind == disk.Kind.File && s.size == sizeof(Head)+h.len && (h.path[0] == 0 || h.path[0] == '/')
 }
 // The text of such a copy, unsaved, and the document it belongs to. The copy
 // stays until drop. DAMAGED when it is not what was written.
@@ -245,9 +248,55 @@ fn bring_back(q: *const Left, c: *Copy, d: *doc.Document, t: *TextState) -> i64 
     let dir = folder()
     if dir < 0 { return -dir }
     defer { let _ = disk.shut(dir) }
+    var store: TextStore
+    let e = restore(dir,q,c,d,&store)
+    if e == 0 { adopt(t,&store) }
+    return e
+}
+// Generate the revision only on the editor thread. TextState and its undo
+// and view data stay at their original address.
+fn adopt(t: *TextState, store: *TextStore) {
+    let find = t.find
+    text_close(t)
+    t.store = *store
+    *store = TextStore {}
+    t.find = find
+    t.revision = text_stamp()
+    t.news_count = -1
+    t.saved = -1
+    let end = store_line_end(&t.store,0)
+    t.crlf = end > 0 && end < t.store.len && store_byte(&t.store,end-1) == 13
+}
+fn recover(stop: *const bool) -> *Batch {
+    var some: [16]Left
+    let n = left(some[..])
+    if n == 0 || @atomic_load(stop,acquire) { return null }
+    let dir = folder()
+    if dir < 0 { return null }
+    defer disk.shut(dir)
+    let batch = heap_alloc_zeroed(sizeof(Batch)) as *Batch
+    if batch == null { return null }
+    for &q in some[..n] {
+        if @atomic_load(stop,acquire) { break }
+        let b = &batch.list[batch.count]
+        if restore(dir,q,&b.copy,&b.d,&b.store) != 0 { continue }
+        b.at = q.at
+        batch.count += 1
+    }
+    return batch
+}
+fn release_batch(batch: *Batch) {
+    if batch == null { return }
+    for &b in batch.list[..batch.count] {
+        let_go(&b.copy)
+        store_close(&b.store)
+    }
+    heap_free(batch as *u8)
+}
+fn restore(dir: i64, q: *const Left, c: *Copy, d: *doc.Document, store: *TextStore) -> i64 {
     let lock = take_lock(dir,&q.name,true)
     if lock < 0 { return -lock }
-    let e = load(dir,q,d,t)
+    let e = load(dir,q,d,store)
     if e != 0 { disk.shut(lock); return e }
     c.lock = lock
     c.name = q.name
@@ -257,14 +306,16 @@ fn new_text(n: i64) -> *u8 {
     if n < 1 || n > STORE_LIMIT+1 { return null }
     return heap_alloc(n)
 }
-fn load(dir: i64, q: *const Left, d: *doc.Document, t: *TextState) -> i64 {
+fn load(dir: i64, q: *const Left, d: *doc.Document, store: *TextStore) -> i64 {
     var name: [48]u8
     file_name(&q.name,".copy",&name)
     let fd = disk.open_file(dir,&name)
     if fd < 0 { return -fd }
     defer { let _ = disk.shut(fd) }
     var h: Head
-    if !read_head(fd,&h) { return disk.DAMAGED }
+    var info: disk.Info
+    if !read_head(fd,&h,&info) || !disk.same_file(&info,&q.file) || info.changed != q.file.changed ||
+        info.touched != q.file.touched || info.size != q.file.size { return disk.DAMAGED }
     let at = new_text(h.len+1)
     if at == null { return disk.NO_MEMORY }
     defer heap_free(at)
@@ -275,9 +326,12 @@ fn load(dir: i64, q: *const Left, d: *doc.Document, t: *TextState) -> i64 {
         n += r
     }
     if n != h.len || codec.mark_of(at[..n]) != h.sum { return disk.DAMAGED }
-    if !text_load(t,at[..n]) { return disk.NO_MEMORY }
-    // It is not what the file has.
-    t.saved = -1
+    var list: PieceList
+    defer pieces_close(&list)
+    if !store_add(store,at[..n],&list) || !store_splice(store,0,0,&list) {
+        store_close(store)
+        return disk.NO_MEMORY
+    }
     *d = doc.Document { path:h.path,known:h.known,mark:h.mark,form:h.form,lines:codec.line_ends(at[..n]),wrong:-1 }
     // Recovery must work even if the original drive no longer answers.
     // Saving resolves links anew and checks the original identity and contents.

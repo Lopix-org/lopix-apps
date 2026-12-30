@@ -10,6 +10,9 @@ import lopad.document as doc
 import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopix.ui.text_edit
+import lopix.ui.text_store
+import lopad.snapshot as snapshot
+import lopad.codec as codec
 import shared.disk as disk
 
 extern "libc.so.6" fn fork() -> i32
@@ -90,6 +93,24 @@ fn finds(want: *const u8, what: *const u8) {
     t.check(rescue.left(all[..]) == 0,"and then there is none")
 }
 
+// A sweep normally reclaims a deleted tail for the next insertion.
+fn retained_tail() {
+    var text: TextState
+    defer text_close(&text)
+    t.check(text_load(&text,"first"[..]),"original")
+    var image: snapshot.Snapshot
+    t.check(snapshot.take(&text.store,&image),"retain the range")
+    defer snapshot.release(&image)
+    var empty: PieceList
+    t.check(store_splice(&text.store,0,5,&empty),"delete")
+    store_unmark(&text.store)
+    store_free(&text.store)
+    t.check(text_type(&text,"other"[..]),"reuse the block")
+    var bytes: codec.Bytes
+    t.check(snapshot.read(&image,&bytes),"read after the sweep")
+    t.same(bytes.at[..bytes.len],"first","the retained tail cannot be overwritten")
+    codec.free_bytes(&bytes)
+}
 fn typing() {
     fresh()
     close_drive(rescue.Step.Settle)
@@ -299,7 +320,7 @@ fn main() -> i64 {
     crash(rescue.Step.Rename as i64,false,"older","a crash before the name")
     crash(rescue.Step.Done as i64,false,"newer","a crash after it")
     crash(rescue.Step.Drop as i64,true,"older","a crash before dropping")
-    typing(); dropping(); waiting(); trouble(); known()
+    retained_tail(); typing(); dropping(); waiting(); trouble(); known()
     text_close(&s)
     return t.result()
 }

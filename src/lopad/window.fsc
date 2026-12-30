@@ -677,17 +677,27 @@ fn warn(m: *Model, w: *kit.Window) {
     m.told = true
     kit.notice(w,Id.KeepCopies,"Unsaved text cannot be kept for after a crash. Save soon.",null)
 }
-fn bring_back(m: *Model, w: *kit.Window) {
-    var some: [16]rescue.Left
-    let n = rescue.left(some[..])
-    for i in 0..n {
-        let t = new_tab(m,w)
-        if t == null { return }
-        if rescue.bring_back(&some[i],&t.copy.copy,&t.d,&t.text) != 0 { m.count -= 1; free_tab(m,t); continue }
-        t.since = some[i].at
+fn bring_back(m: *Model, w: *kit.Window, j: *io.Job) {
+    let batch = j.recovered
+    if batch == null || batch.count == 0 { return }
+    // Only the original untouched startup tab can be repurposed. Files
+    // opened or edits made during recovery keep their text and selection.
+    let first = current(m)
+    let blank = first != null && m.count == 1 && first.row == j.gen && first.op_gen == 0 &&
+        first.text.revision == 0 && untouched(first) && m.naming != first.row && !m.asking
+    for i, &b in batch.list[..batch.count] {
+        var t = first
+        if !blank || i != 0 { t = new_tab(m,w) }
+        if t == null { break }
+        t.d = b.d
+        t.copy.copy = b.copy
+        b.copy = rescue.Copy {}
+        rescue.adopt(&t.text,&b.store)
+        t.since = b.at
         t.ban = Ban.Back
         rename(t)
     }
+    if blank { select(m,w,m.count-1) }
 }
 fn discard(m: *Model, w: *kit.Window, t: *Tab) {
     keeper.drop(m.keep,t.copy)
@@ -775,6 +785,7 @@ fn on_io_done(m: *Model, w: *kit.Window) {
         if j == null { break }
         defer io.free_job(j)
         if m.over { continue }
+        if j.kind == io.Kind.Recover { bring_back(m,w,j); continue }
         if j.kind == io.Kind.Watch {
             if j.gen == m.watch_gen {
                 m.watch = j.watch
@@ -1197,10 +1208,11 @@ fn start(m: *Model, w: *kit.Window) {
     m.keep.tell = tell
     m.keep.with = w as *void
     m.io = io.new_io(io_tell,w as *void)
-    bring_back(m,w)
-    if m.count == 0 { let _ = new_tab(m,w) }
-    if m.count == 0 { kit.close_now(w); return }
-    select(m,w,m.count-1)
+    let first = new_tab(m,w)
+    if first == null { kit.close_now(w); return }
+    select(m,w,0)
+    let job = io.new_job(io.Kind.Recover,-1,first.row)
+    if !io.submit(m.io,job) { warn(m,w) }
 }
 fn stop(m: *Model, w: *kit.Window) {
     if m.io != null { io.leave(m.io); m.io = null }

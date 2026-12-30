@@ -364,7 +364,17 @@ fn crash() {
     close()
     t.check(world.has(TRAIL,NOTE),"the file is as it was")
     if !open() { return }
+    t.check(window.busy(m) && m.count == 1 && window.untouched(tab()),"startup returns before recovery is delivered")
+    drain()
     t.check(m.count == 2,"both are back")
+    close()
+    if !open() { return }
+    let started = tab().row
+    t.check(text_type(&tab().text,"new draft"[..]),"type before delivery")
+    drain()
+    t.check(m.count == 3 && tab().row == started,"late recovery preserves the active draft")
+    holds("new draft","recovery never replaces new typing")
+    window.drop_tab(m,w,started)
     for i in 0..m.count { if doc.has_file(&m.tabs[i].d) { window.select(m,w,i); again() } }
     ban(window.Ban.Back,"back"); t.check(window.changed(tab()),"and still not saved")
     text_go_to(&tab().text,8,32)
@@ -512,6 +522,7 @@ fn slow_drive() {
     let _ = thread_join(&other)
     rescue.before = null
     if !open() { return }
+    drain()
     t.check(m.count == 1,"it is back")
     holds(last.at,"with the last letter")
     heap_free(last.at)
@@ -549,6 +560,7 @@ fn hanging_close() {
     t.check(jobs.wait_for_all(5000),"old worker retires without using the closed window")
     doc.before_rename = null
     if !open() { return }
+    drain()
     holds("saved snapshot, latest!","the newest edit survived closing before the save returned")
     t.check(window.changed(tab()),"restored text has not been saved")
     trial.click(w,window.Id.Discard,1); drain()
