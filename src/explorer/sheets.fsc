@@ -348,7 +348,6 @@ fn begin_properties(m: *window.Model, w: *kit.Window, paths: []const *const u8, 
     s.has_dir_icon = false
     s.picking_icon = false
     s.pick_reopen = false
-    kit.cancel(w,window.Id.SheetReopen)
     s.pick_gen += 1u64
     s.pick_active_gen = 0u64
     s.pick_folder[0] = 0
@@ -608,13 +607,14 @@ fn pick_dir_icon(m: *window.Model, w: *kit.Window) {
 fn reopen_sheet(m: *window.Model, w: *kit.Window) {
     let s = &m.sheet
     if !s.can_edit_icon || s.items.count != 1 { s.pick_reopen = false; return }
-    if kit.panel_open(w,window.Id.Sheet) || w.panel.id != 0 { s.pick_reopen = false; return }
-    if (!w.native.mapped || !w.native.active) && kit.after(w,window.Id.SheetReopen,60) {
+    if w.panel.id != 0 || w.want.panel { s.pick_reopen = false; return }
+    if !w.native.mapped || !w.native.active {
         s.pick_reopen = true
         return
     }
     s.pick_reopen = false
     kit.open_panel(w,window.Id.Sheet,window.files_id(m),window.Id.SheetIcon)
+    kit.refresh(w)
 }
 const SHEET = 500
 const LABEL = 124
@@ -845,6 +845,7 @@ fn view(m: *window.Model, w: *kit.Window) {
 }
 // Without its panel nothing needs to be measured or kept.
 fn tidy(m: *window.Model, w: *kit.Window) {
+    if w.want.panel && w.want.id == window.Id.Sheet as i64 { return }
     if m.sheet.sum != null && !m.sheet.picking_icon && !m.sheet.pick_reopen && !kit.panel_open(w,window.Id.Sheet) { end_properties(&m.sheet) }
 }
 fn other(m: *window.Model, w: *kit.Window, a: *const kit.Action) -> bool {

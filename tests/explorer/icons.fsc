@@ -209,9 +209,26 @@ fn test_explorer_icons() {
     window.act(m as *void, w, &pick_act)
     trial.settle(w)
     t.check(m.sheet.picking_icon, "file picker marked active")
+    // The portal may return before either the focus or the window does.
+    kit.close_panel(w)
+    trial.settle(w)
+    w.native.active = false
+    w.native.mapped = false
+    var timers = 0
+    for timer in app.rounds.timers { if timer.window == w && !timer.inner { timers += 1 } }
     let picked: [1]*const u8 = ["/tmp/home/custom.svg"]
     t.check(trial.answer_file(w, kit.FileEnd.Picked, picked[..]), "portal file picker delivered")
+    for timer in app.rounds.timers { if timer.window == w && !timer.inner { timers -= 1 } }
+    t.check(timers == 0 && m.sheet.pick_reopen, "no polling while away")
+    w.native.active = true
+    let focus = kit.Action { kind:kit.ActionKind.Active,value:1 }
+    window.act(m as *void,w,&focus)
+    t.check(m.sheet.pick_reopen && !w.want.panel, "focus alone cannot open a hidden panel")
+    w.native.mapped = true
+    let shown = kit.Action { kind:kit.ActionKind.Visibility,value:1 }
+    window.act(m as *void,w,&shown)
     trial.settle(w)
+    t.check(!m.sheet.pick_reopen && kit.panel_open(w,window.Id.Sheet) && m.sheet.items.count == 1, "mapped and active restores the same panel")
     t.check(!m.sheet.picking_icon && m.sheet.dir_icon_err == null && m.sheet.has_dir_icon, "picked SVG applied cleanly")
     t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_purple), "Alpha row renders picked purple SVG")
 

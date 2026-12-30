@@ -61,7 +61,7 @@ enum Id {
     TypePath, CloseKey, UpKey, BackKey, Refresh, Larger, Smaller, Normal, AsTiles, AsList,
     // Panels and their parts.
     Conflict, ConflictHead, ConflictText, ConflictOld, ConflictOldText, ConflictNew, ConflictNewText, Newer, All, KeepBoth, Replace, Skip, StopAll, Merge, Retry, PanelRetry, PanelScroll,
-    Sheet, SheetHead, SheetFact, SheetWith, SheetWithName, SheetIcon, SheetIconApply, SheetIconPick, SheetIconReset, SheetIconErr, SheetReopen, SheetClose = 200,
+    Sheet, SheetHead, SheetFact, SheetWith, SheetWithName, SheetIcon, SheetIconApply, SheetIconPick, SheetIconReset, SheetIconErr, SheetClose = 200,
     Chooser = 220, ChooserHead, ChooserFind, ChooserList, Always, ChooserOpen, ChooserCancel,
     // Questions, timers, messages, descriptors.
     Sure, Emptying, Leaving, Troubles, KeysSheet, Slow, Changed, Typing, Tick, Job, Drives, Measured, Views, DirIcons, WatchOne, WatchTwo,
@@ -1035,6 +1035,10 @@ fn follow_half(m: *Model, w: *kit.Window, id: i64) {
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     let m = data as *Model
     if a.kind == kit.ActionKind.Stop { stop(m); return }
+    if a.kind == kit.ActionKind.Active || a.kind == kit.ActionKind.Visibility {
+        if m.sheet.pick_reopen { sheets.reopen_sheet(m,w) }
+        return
+    }
     if a.kind != kit.ActionKind.Message && a.kind != kit.ActionKind.Timer && a.kind != kit.ActionKind.Ready { follow_half(m,w,kit.focused(w)); follow_half(m,w,a.id) }
     match a.kind {
         kit.ActionKind.Start => { start(m,w) }
@@ -1209,7 +1213,6 @@ fn timer(m: *Model, w: *kit.Window, id: i64) {
         }
         Id.Typing => { search(m,w) }
         Id.Tick => { commands.look(m,w) }
-        Id.SheetReopen => { if m.sheet.pick_reopen { sheets.reopen_sheet(m,w) } }
         _ => {}
     }
 }
