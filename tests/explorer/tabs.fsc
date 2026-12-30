@@ -16,6 +16,7 @@ import lopix.app.rounds as rounds
 import lopix.app.trial as trial
 import lopix.theme.index
 import lopix.ui.long_rows
+import shared.background as bg
 import shared.bell as bell
 
 var app: kit.App
@@ -125,6 +126,28 @@ fn errands() {
     drop(two as *void)
     rounds.messages(&app)
 }
+// Hold a request until after its whole queue has been left. No window
+// callback may run and every request (even the refused one) is dropped once.
+var started: bool
+var resume: bool
+var freed: i64
+fn block(data: *void, stop: *const bool) {
+    @atomic_store(&started,true,release)
+    while !@atomic_load(&resume,acquire) { os_sleep_ms(1) }
+}
+fn late_answer(owner: *void, target: *kit.Window, data: *void) { t.check(false,"a closed window got an answer") }
+fn release_request(data: *void) { let _ = @atomic_fetch_add(&freed,1,acq_rel) }
+fn blocked() {
+    var lane: *bg.Lane
+    let item = bg.Item { work:block,apply:late_answer,drop:release_request }
+    for i in 0..bg.CAP { t.check(bg.send(&lane,w,window.Id.Measured,item),"work fits") }
+    let end = soon()
+    while !@atomic_load(&started,acquire) { if late(end,"the first request starts") { break }; os_sleep_ms(1) }
+    t.check(!bg.send(&lane,w,window.Id.Measured,item),"the running request counts too")
+    bg.close(&lane)
+    t.check(lane == null && @atomic_load(&freed,acquire) == 1,"the worker still owns its inputs")
+    @atomic_store(&resume,true,release)
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 2 && str_equal(argv[1],painter.OPTION) { return painter.serve() }
     var style = kit.Style {}
@@ -178,11 +201,13 @@ fn main(argc: i64, argv: **u8) -> i64 {
     quiet("and there")
     t.check(two.state == pn.State.Ready && two.l.count > 0,"it came with its message")
     errands()
+    blocked()
     var never: i32
     t.check(!bell.hear(&never,1),"a bell that does not ring")
     trial.close(w)
     window.sweep()
     drives.wait_for_all()
     t.check(errand.wait_for_all(5000),"no thread is left")
+    t.check(@atomic_load(&freed,acquire) == bg.CAP+1,"the last worker cleaned up")
     return t.result()
 }

@@ -72,6 +72,13 @@ fn add_entry(l: *Listing) -> *Entry {
     return e
 }
 fn fill(l: *Listing, e: *Entry, dir: i64, file: *const u8, name: []const u8, i: *const disk.Info) -> bool {
+    describe(e,dir,file,i)
+    e.name = bag_text(&l.keep,name)
+    e.shown = e.name
+    return e.name != null
+}
+// Resolve links before taking a search's publication lock.
+fn describe(e: *Entry, dir: i64, file: *const u8, i: *const disk.Info) {
     e.size = i.size
     e.changed = i.changed
     e.mode = i.mode
@@ -83,9 +90,6 @@ fn fill(l: *Listing, e: *Entry, dir: i64, file: *const u8, name: []const u8, i: 
         if disk.look(dir,file,true,&to) == 0 { e.folder = to.kind == disk.Kind.Folder; e.size = to.size; e.dev = to.dev }
         else { e.broken = true }
     }
-    e.name = bag_text(&l.keep,name)
-    e.shown = e.name
-    return e.name != null
 }
 // One that the helper of administrator mode found, name below the folder.
 fn add_far(l: *Listing, name: []const u8, last: []const u8, i: *const admin.Item) -> bool {

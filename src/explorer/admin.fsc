@@ -374,6 +374,11 @@ fn each(a: *Admin, path: *const u8, visit: Visit, data: *void, stop: *const bool
 }
 // One file, as disk.look gives it. Waits for the answer.
 fn look(a: *Admin, path: *const u8, follow: bool, out: *disk.Info) -> i64 {
+    return look_stop(a,path,follow,null,out)
+}
+fn look_stop(a: *Admin, path: *const u8, follow: bool, stop: *const bool, out: *disk.Info) -> i64 {
+    let deadline = os_clock_ns()+5000000000
+    if stop != null && @atomic_load(stop,acquire) { return -disk.ENDED }
     var o: wire.Out
     var yes = 0
     if follow { yes = 1 }
@@ -384,7 +389,7 @@ fn look(a: *Admin, path: *const u8, follow: bool, out: *disk.Info) -> i64 {
     let w = ask(a,&o)
     if w == null { return -disk.ENDED }
     var e = -disk.ENDED
-    loop {
+    while os_clock_ns() < deadline && (stop == null || !@atomic_load(stop,acquire)) {
         let f = next(a,w)
         if f == null { if w.over { break }; continue }
         e = -wire.take_number(f)

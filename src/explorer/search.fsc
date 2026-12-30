@@ -3,6 +3,7 @@
 import std.mem
 import std.os
 import std.sync
+import shared.background as bg
 import explorer.admin as admin
 import shared.disk as disk
 import explorer.listing as listing
@@ -15,6 +16,7 @@ extern "libglib-2.0.so.0" fn g_free(p: *void)
 const FOUND_LIMIT = 10000
 type Tell = fn(*void)
 struct Search {
+    life: bg.Life,
     tell: Tell, data: *void, keep: Bag, folder: *const u8, word: *u8, hidden: bool,
     lock: Mutex, thread: Thread, stop: bool, done: bool, looked: i64,
     // Take them with take_found. Name is the path below the folder.
@@ -26,6 +28,7 @@ struct Search {
 fn start_search(office: *admin.Admin, folder: *const u8, word: *const u8, hidden: bool, tell: Tell, data: *void) -> *Search {
     let s = heap_alloc_zeroed(sizeof(Search)) as *Search
     if s == null { return null }
+    bg.init(&s.life,s as *void,dispose)
     s.tell = tell
     s.data = data
     s.hidden = hidden
@@ -35,13 +38,20 @@ fn start_search(office: *admin.Admin, folder: *const u8, word: *const u8, hidden
     names.shown(word[..str_len(word)],b[..])
     let fold = g_utf8_casefold(&b,-1)
     if fold != null { s.word = bag_text(&s.keep,fold[..str_len(fold)]); g_free(fold as *void) }
-    if s.folder != null && s.word != null { s.thread = thread_spawn(search_through,s) }
+    if s.folder != null && s.word != null && bg.hold(&s.life) {
+        s.thread = thread_spawn(search_through,s)
+        if !thread_valid(s.thread) { bg.done(&s.life) }
+    }
     if !thread_valid(s.thread) { admin.release(s.office); bag_close(&s.keep); heap_free(s as *u8); return null }
     return s
 }
 fn close_search(s: *Search) {
     @atomic_store(&s.stop,true,relaxed)
-    let _ = thread_join(&s.thread)
+    let _ = thread_detach(&s.thread)
+    bg.leave(&s.life)
+}
+fn dispose(data: *void) {
+    let s = data as *Search
     listing.close_listing(&s.found)
     bag_close(&s.keep)
     admin.release(s.office)
@@ -130,6 +140,7 @@ fn meet(data: *void, i: *const admin.Item) -> bool {
     return ok && s.total < FOUND_LIMIT
 }
 fn search_through(s: *Search) {
+    defer bg.done(&s.life)
     // Folders that wait, as paths below the first one.
     var wait: Bag
     var root = -1
@@ -157,9 +168,16 @@ fn search_through(s: *Search) {
                     if p.cut { continue }
                     if i.kind == disk.Kind.Folder { let _ = bag_add(&wait,p.text[..p.len]) }
                     if !contains(n,s.word) { continue }
+                    var entry: listing.Entry
+                    listing.describe(&entry,dir,n,&i)
                     mutex_lock(&s.lock)
                     let e = listing.add_entry(&s.found)
-                    if e != null && !listing.fill(&s.found,e,dir,n,p.text[..p.len],&i) { s.found.count -= 1 }
+                    if e != null {
+                        *e = entry
+                        e.name = bag_text(&s.found.keep,p.text[..p.len])
+                        e.shown = e.name
+                        if e.name == null { s.found.count -= 1 }
+                    }
                     mutex_unlock(&s.lock)
                     total += 1
                     tell_now(s,false)
@@ -182,5 +200,5 @@ fn tell_now(s: *Search, last: bool) {
     let now = os_clock_ns()
     if s.data == null || (!last && now-s.told < 100000000) { return }
     s.told = now
-    s.tell(s.data)
+    bg.notify(&s.life,s.tell,s.data)
 }

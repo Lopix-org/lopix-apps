@@ -10,6 +10,7 @@
 // - LongRow & sidebar icons request full-color (flags = 0) so selected-row contrast stays clean.
 import std.mem
 import std.sync
+import shared.background as bg
 import explorer.drives as drives
 import explorer.listing as listing
 import explorer.pane as pn
@@ -66,6 +67,7 @@ struct MimeReq {
 }
 
 struct Icons {
+    life: bg.Life,
     mime_cache: inaming.MimeCache,
     mtx: Mutex,
     cv: CondVar,
@@ -122,6 +124,7 @@ fn new_icons() -> *Icons {
         heap_free(ic as *u8)
         return null
     }
+    bg.init(&ic.life,ic as *void,dispose)
     let _ = idirs.current_locale(ic.locale[..])
     return ic
 }
@@ -141,9 +144,11 @@ fn close_icons(ic: *Icons) {
     let started = ic.worker_started
     cond_notify_all(&ic.cv)
     mutex_unlock(&ic.mtx)
-    if started {
-        let _ = thread_join(&ic.worker)
-    }
+    if started { let _ = thread_detach(&ic.worker) }
+    bg.leave(&ic.life)
+}
+fn dispose(data: *void) {
+    let ic = data as *Icons
     while ic.q_count > 0 {
         let req = ic.q[ic.q_head]
         ic.q_head = (ic.q_head + 1) % QUEUE_CAP
@@ -168,8 +173,9 @@ fn close_icons(ic: *Icons) {
 fn ensure_worker_locked(ic: *Icons) -> bool {
     if ic.worker_started { return true }
     mem_enable_mt()
+    if !bg.hold(&ic.life) { return false }
     let t = thread_spawn(worker_main, ic)
-    if !thread_valid(t) { return false }
+    if !thread_valid(t) { bg.done(&ic.life); return false }
     ic.worker = t
     ic.worker_started = true
     return true
@@ -180,11 +186,11 @@ fn notify_window(ic: *Icons) {
     let w = ic.w
     let tell = !ic.told && !ic.stop && w != null
     if tell { ic.told = true }
-    mutex_unlock(&ic.mtx)
     if tell {
         let msg = kit.Message { id: window.Id.DirIcons }
-        let _ = kit.post_to(w, &msg)
+        if !kit.post_to(w, &msg) { ic.told = false }
     }
+    mutex_unlock(&ic.mtx)
 }
 
 fn found_trash_item(data: *void, file: *const u8, n: *const trash.Note, i: *const disk.Info, note: []const u8) -> bool {
@@ -199,6 +205,7 @@ fn check_any_trash_full() -> bool {
 }
 
 fn worker_main(ic: *Icons) {
+    defer bg.done(&ic.life)
     loop {
         mutex_lock(&ic.mtx)
         while !ic.stop && !ic.trash_check_pending && ic.mq_count == 0 && (ic.q_count == 0 || ic.done_count >= QUEUE_CAP) {

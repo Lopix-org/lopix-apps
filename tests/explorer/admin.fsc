@@ -63,6 +63,9 @@ fn reading() {
     s = count_in("/tmp/w/none",&f)
     t.check(f.error == disk.NOT_THERE,"a folder that is not there")
     var i: disk.Info
+    let previous = a.last_id
+    let cancelled = true
+    t.check(admin.look_stop(a,"/tmp/w/shut/hosts",false,&cancelled,&i) == -disk.ENDED && a.last_id == previous,"no request after leaving")
     t.check(admin.look(a,"/tmp/w/shut/hosts",false,&i) == 0 && i.size == 5,"one file")
     t.check(admin.look(a,"/tmp/w/shut/no",false,&i) == -disk.NOT_THERE,"no file")
     world.folder("/tmp/w/many")

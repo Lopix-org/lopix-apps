@@ -499,7 +499,7 @@ fn lost_drive(m: *const Model, path: *const u8, out: []u8) -> bool {
     var top: [4096]u8
     mem_copy_bytes(&top,path,at)
     top[at] = 0
-    if places.is_folder(&top) { for &d in all_drives(m) { if str_equal(&d.path,&top) { return false } } }
+    for &d in all_drives(m) { if str_equal(&d.path,&top) { return false } }
     names.shown(path[from..at],out)
     return true
 }
@@ -1084,7 +1084,7 @@ fn stop(m: *Model) {
     if m.guesser != null { errand.leave(&m.guesser.e); m.guesser = null }
     commands.forget_emptying(m)
     // The pictures are gone with the last window.
-    if m.faces != null { errand.end(&m.faces.e); m.faces = null }
+    if m.faces != null { errand.leave(&m.faces.e); m.faces = null }
     let office = m.called
     m.called = null
     m.office = null
@@ -1583,7 +1583,6 @@ fn find_faces(m: *Model) {
     }
     m.faces_late = false
     m.faces = faces.start(m.fits[..m.fit_count])
-    if m.faces != null { let _ = errand.wait(&m.faces.e,40) }
 }
 fn face_of(m: *Model, w: *kit.Window, i: i64) -> *void {
     if m.faces_late { return null }

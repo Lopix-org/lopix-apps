@@ -6,6 +6,7 @@ import std.mem
 import std.os
 import std.process
 import std.sync
+import shared.background as bg
 import explorer.painter as painter
 import explorer.window as window
 import lopix.app.kit as kit
@@ -32,6 +33,7 @@ struct Request { key: u64, px: i64, path: *u8 }
 struct Answer { key: u64, px: i64, dots: *u8, head: painter.Head }
 struct Helper { thread: Thread, runs: bool, pid: i64, m: *Pool }
 struct Pool {
+    life: bg.Life,
     lock: Mutex, turn: CondVar, stop: bool, w: *kit.Window, told: bool,
     ask: [WAITING]Request, count: i64, done: [WAITING]Answer, done_count: i64, helpers: [HELPERS]Helper, busy: i64,
     // Of the main thread.
@@ -41,7 +43,7 @@ var pool: *Pool
 
 fn new_pool(w: *kit.Window) -> *Pool {
     let p = heap_alloc_zeroed(sizeof(Pool)) as *Pool
-    if p != null { p.w = w }
+    if p != null { p.w = w; bg.init(&p.life,p as *void,dispose) }
     return p
 }
 fn key_of(path: *const u8, changed: i64, size: i64) -> u64 {
@@ -147,11 +149,12 @@ fn request(p: *Pool, key: u64, px: i64, path: *const u8) -> bool {
     if p.count > HELPERS-p.busy || p.busy == 0 { for i in 0..HELPERS { if !p.helpers[i].runs { more = i; break } } }
     cond_notify_all(&p.turn)
     mutex_unlock(&p.lock)
-    if more >= 0 {
+    if more >= 0 && bg.hold(&p.life) {
         let h = &p.helpers[more]
         h.m = p
         h.thread = thread_spawn(help,h)
         h.runs = thread_valid(h.thread)
+        if !h.runs { bg.done(&p.life) }
     }
     return true
 }
@@ -200,10 +203,14 @@ fn leave(w: *kit.Window) {
     for i in 0..HELPERS { if p.helpers[i].pid > 0 { @syscall(62,p.helpers[i].pid,9) } }
     cond_notify_all(&p.turn)
     mutex_unlock(&p.lock)
-    for i in 0..HELPERS { if p.helpers[i].runs { let _ = thread_join(&p.helpers[i].thread) } }
+    for i in 0..HELPERS { if p.helpers[i].runs { let _ = thread_detach(&p.helpers[i].thread) } }
+    for i in 0..VIEWS { drop_view(p,&p.views[i]) }
+    bg.leave(&p.life)
+}
+fn dispose(data: *void) {
+    let p = data as *Pool
     for i in 0..p.count { heap_free(p.ask[i].path) }
     for i in 0..p.done_count { if p.done[i].dots != null { heap_free(p.done[i].dots) } }
-    for i in 0..VIEWS { drop_view(p,&p.views[i]) }
     heap_free(p as *u8)
 }
 
@@ -211,6 +218,7 @@ fn leave(w: *kit.Window) {
 
 fn help(h: *Helper) {
     let p = h.m
+    defer bg.done(&p.life)
     // A helper that died is no reason to end: writing to it only fails.
     let pipe = 0x1000u64
     @syscall(14,0,&pipe,0,8)
@@ -236,10 +244,8 @@ fn help(h: *Helper) {
         let tell = !p.told && !p.stop
         p.told = true
         if tell {
-            mutex_unlock(&p.lock)
             let news = kit.Message { id:window.Id.Views }
-            let _ = kit.post_to(p.w,&news)
-            mutex_lock(&p.lock)
+            if !kit.post_to(p.w,&news) { p.told = false }
         }
     }
     mutex_unlock(&p.lock)

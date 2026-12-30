@@ -4,6 +4,7 @@ import std.mem
 import std.os
 import std.sync
 import lopix.app.kit as kit
+import shared.background as bg
 import shared.bell as bell
 
 type Step = fn(*void)
@@ -13,14 +14,7 @@ struct Errand {
     w: *kit.Window, id: i64, value: i64,
     lock: Mutex, thread: Thread, stop: bool, taken: bool, left: bool, done: bool, bell: i32,
 }
-// Those that are not freed yet, also the ones that were left.
-var living: i64
-// Before the program ends. False when one still waits for a drive after ms.
-fn wait_for_all(ms: i64) -> bool {
-    let end = os_clock_ns()+ms*1000000
-    while @atomic_load(&living,acquire) > 0 { if os_clock_ns() > end { return false }; os_sleep_ms(1) }
-    return true
-}
+fn wait_for_all(ms: i64) -> bool { return bg.wait_for_all(ms) }
 // The message has this id and value. Without a window there is none. False: nothing
 // runs, and data still belongs to the caller.
 fn start(e: *Errand, w: *kit.Window, id: i64, value: i64, work: Step, drop: Step, data: *void) -> bool {
@@ -30,10 +24,10 @@ fn start(e: *Errand, w: *kit.Window, id: i64, value: i64, work: Step, drop: Step
     e.w = w
     e.id = id
     e.value = value
-    let _ = @atomic_fetch_add(&living,1,relaxed)
+    if !bg.reserve() { return false }
     e.thread = thread_spawn(through,e)
     if thread_valid(e.thread) { return true }
-    let _ = @atomic_fetch_sub(&living,1,release)
+    bg.finished()
     return false
 }
 fn through(e: *Errand) {
@@ -44,9 +38,9 @@ fn through(e: *Errand) {
         let left = e.left
         var told = false
         // Taken: somebody waits for the thread, and needs no message.
-        if !left { e.done = true; told = e.w == null || @atomic_load(&e.taken,relaxed) || kit.post_to(e.w,&m) }
+        if !left { told = e.w == null || @atomic_load(&e.taken,relaxed) || kit.post_to(e.w,&m); e.done = told }
         mutex_unlock(&e.lock)
-        if left { e.drop(e.data); let _ = @atomic_fetch_sub(&living,1,release); return }
+        if left { e.drop(e.data); bg.finished(); return }
         bell.ring(&e.bell)
         if told { return }
         // Too many messages wait. The window may not miss this one.
@@ -79,4 +73,4 @@ fn leave(e: *Errand) {
 }
 // The same, but the thread has ended when this returns.
 fn end(e: *Errand) { stop(e); join(e); e.drop(e.data) }
-fn join(e: *Errand) { @atomic_store(&e.taken,true,relaxed); let _ = thread_join(&e.thread); let _ = @atomic_fetch_sub(&living,1,release) }
+fn join(e: *Errand) { @atomic_store(&e.taken,true,relaxed); let _ = thread_join(&e.thread); bg.finished() }

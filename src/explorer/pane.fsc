@@ -156,8 +156,8 @@ fn load(p: *Pane, path: *const u8, select: *const u8) {
     p.state = State.Reading
     p.slow = false
 }
-// Most folders are there at once. So nothing flickers. For one that is shown, once.
-fn wait_shortly(p: *Pane) { if p.reading != null && errand.wait(&p.reading.e,40) { take(p) } }
+// Take an already published result without waiting on the drive.
+fn wait_shortly(p: *Pane) { if p.reading != null && errand.is_done(&p.reading.e) { take(p) } }
 // The same folder again. What is shown stays until the new list is there.
 fn refresh(p: *Pane) {
     if p.show == Show.Search { return }

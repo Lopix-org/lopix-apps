@@ -119,6 +119,11 @@ fn plug() {
     places.keep(d.name[..],"BACKUP"); places.keep(d.path[..],"/other/BACKUP")
     m.drives[1] = d
     m.drive_count = 2
+    var drive_name: [300]u8
+    places.keep(m.drives[1].path[..],"/run/media/me/SLEEPING")
+    t.check(!window.lost_drive(m,"/run/media/me/SLEEPING/document",drive_name[..]),"a listed mount needs no stat in the error view")
+    m.drives[1] = d
+    t.check(window.lost_drive(m,"/run/media/me/SLEEPING/document",drive_name[..]),"a removed mount is gone")
     kit.refresh(w); trial.settle(w)
 }
 
