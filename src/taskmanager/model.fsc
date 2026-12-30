@@ -1,6 +1,7 @@
 // What the window knows, for all pages.
 import std.math
 import std.mem
+import shared.background as bg
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.draw.icons as icons
@@ -53,6 +54,7 @@ struct Serving {
     now: i64,
 }
 struct Model {
+    life: bg.Life,
     // Trial: a test gives the snapshots.
     s: sampler.Sampler, started: bool, trial: bool, w: *kit.Window, shot: *const sampler.Snapshot,
     set: settings.Settings, page: settings.Page, part: i64, span: i64,
@@ -181,7 +183,7 @@ fn wish(m: *Model) {
     if m.trial { return }
     // systemd is asked for nothing before somebody looks at its page.
     let serves = sees && m.page == settings.Page.Services
-    if serves && !m.v.u.started && m.v.all != null { let _ = units.open(&m.v.u,tell_services,m.main.app as *void) }
+    if serves && !m.v.u.started && m.v.all != null { m.v.u.life = &m.life; let _ = units.open(&m.v.u,tell_services,m.main.app as *void) }
     units.watch(&m.v.u,serves,!m.v.yours,m.set.every)
 }
 

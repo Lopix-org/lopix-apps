@@ -1,6 +1,7 @@
 // The window: the toolbar, the places at the side, and which page is there.
 import std.math
 import std.mem
+import shared.background as bg
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.draw.canvas
@@ -36,6 +37,8 @@ fn program() -> kit.Program {
 fn new_model() -> *Model {
     let m = heap_alloc_zeroed(sizeof(Model)) as *Model
     if m == null { return null }
+    bg.init(&m.life,m as *void,dispose)
+    m.s.life = &m.life
     settings.load(&m.set)
     m.page = m.set.first as settings.Page
     if m.set.hidden[m.set.first] { m.page = settings.Page.Apps }
@@ -50,6 +53,14 @@ fn new_model() -> *Model {
 }
 fn forget(m: *Model) {
     if m == null { return }
+    bg.leave(&m.life)
+}
+// The sampler owns the three snapshots and Units owns the service lists.
+// A late reader retains the model until it stops using those buffers.
+fn dispose(data: *void) {
+    let m = data as *Model
+    if m.v.u.started { units.dispose(&m.v.u) }
+    if m.s.started { sampler.dispose(&m.s) }
     rows.close(&m.lines)
     long_close(&m.list)
     long_close(&m.v.list)

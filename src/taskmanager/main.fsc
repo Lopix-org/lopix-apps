@@ -1,5 +1,6 @@
 import std.io
 import std.mem
+import shared.background as bg
 import lopix.app.kit as kit
 import lopix.icons.cache as icache
 import taskmanager.about as about
@@ -19,5 +20,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let p = window.program()
     let code = kit.run(&p,m as *void,(argv as **const u8)[1..1])
     window.forget(m)
+    if !bg.wait_for_all(2000) { @syscall(231,code) }
     return code
 }

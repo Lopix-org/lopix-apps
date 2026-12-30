@@ -3,6 +3,7 @@
 // desktop, and that can take minutes. Meanwhile the list goes on.
 import std.math
 import std.mem
+import shared.background as bg
 import std.os
 import std.process
 import std.sync
@@ -23,6 +24,7 @@ struct Service { unit: systemd.Unit, cpu: i64 }
 // Off: there is no systemd here, or it does not answer.
 enum Health { Reading, Fine, Off }
 struct Units {
+    life: *bg.Life, log_gen: i64,
     lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64, tell: fn(*void), receiver: *void,
     // What the window wants.
     seen: bool, system: bool, every_ms: i64, ask: systemd.Do, name: [systemd.NAME]u8, asked: bool, ask_system: bool, log_name: [systemd.NAME]u8, log_asked: bool,
@@ -56,9 +58,10 @@ fn open(u: *Units, tell: fn(*void), receiver: *void) -> bool {
     u.bell = @syscall(290,0,0x80800)
     if u.shown == null || u.log == null || u.list.units == null || u.old.units == null || u.files.list == null || u.bell < 0 { close(u); return false }
     mem_enable_mt()
+    if u.life != null && !bg.hold(u.life) { close(u); return false }
     u.thread = thread_spawn(work,u)
     u.started = thread_valid(u.thread)
-    if !u.started { close(u) }
+    if !u.started { if u.life != null { bg.done(u.life) }; close(u) }
     return u.started
 }
 fn close(u: *Units) {
@@ -68,8 +71,13 @@ fn close(u: *Units) {
         u.tell = null
         mutex_unlock(&u.lock)
         ring(u)
+        if u.life != null { let _ = thread_detach(&u.thread); return }
+        // Standalone callers may reuse their own stack storage after close.
         let _ = thread_join(&u.thread)
     }
+    dispose(u)
+}
+fn dispose(u: *Units) {
     heap_free(u.shown as *u8)
     heap_free(u.log)
     heap_free(u.list.units as *u8)
@@ -86,6 +94,7 @@ fn watch(u: *Units, seen: bool, system: bool, every_ms: i64) {
     if !u.started { return }
     mutex_lock(&u.lock)
     let other = u.seen != seen || u.system != system || u.every_ms != every_ms
+    if u.system != system || !seen { u.log_gen += 1 }
     u.seen = seen
     u.system = system
     u.every_ms = every_ms
@@ -108,6 +117,7 @@ fn ask_log(u: *Units, name: *const u8) {
     if !u.started || str_len(name) >= systemd.NAME { return }
     mutex_lock(&u.lock)
     mem_copy_bytes(&u.log_name,name,str_len(name)+1)
+    u.log_gen += 1
     u.log_asked = true
     mutex_unlock(&u.lock)
     ring(u)
@@ -119,10 +129,15 @@ fn say(u: *Units) {
     mutex_lock(&u.lock)
     let tell = u.tell
     let to = u.receiver
-    mutex_unlock(&u.lock)
     if tell != null { tell(to) }
+    mutex_unlock(&u.lock)
 }
 fn work(u: *Units) {
+    let life = u.life
+    serve(u)
+    if life != null { bg.done(life) }
+}
+fn serve(u: *Units) {
     loop {
         mutex_lock(&u.lock)
         let seen = u.seen
@@ -132,6 +147,7 @@ fn work(u: *Units) {
         if turned { system = u.ask_system }
         let every = max_i64(1000,u.every_ms)*MS
         let log = u.log_asked
+        let gen = u.log_gen
         u.log_asked = false
         mutex_unlock(&u.lock)
         if stop { break }
@@ -143,7 +159,13 @@ fn work(u: *Units) {
             if u.bus == null && turned { mutex_lock(&u.lock); u.asked = false; mutex_unlock(&u.lock); free_again(u,"systemd did not take it"); u.tried = 0; continue }
         }
         if u.bus != null {
-            if log { read_log(u) }
+            if log {
+                read_log(u,gen)
+                mutex_lock(&u.lock)
+                let ending = u.stop
+                mutex_unlock(&u.lock)
+                if ending { break }
+            }
             ask_it(u)
             if seen && (u.listed == 0 || now-u.listed >= LIST_NS) { list(u,now) }
             else if seen && now-u.at >= every { needs(u,now) }
@@ -297,9 +319,20 @@ fn free_again(u: *Units, why: *const u8) {
 
 // Reads to the end and keeps the last whole lines, fewer bytes than LOG. The room is two times LOG.
 fn last_of(fd: i64, into: *u8) -> []const u8 {
+    return read_tail(fd,into,-1,os_clock_ns()+10000*MS)
+}
+// Both a silent child and a continuous stream obey the same deadline. The
+// bell is left readable for the service loop to consume after killing the child.
+fn read_tail(fd: i64, into: *u8, bell: i64, until: i64) -> []const u8 {
     var n = 0
     var lost = false
     loop {
+        let left = until-os_clock_ns()
+        if left <= 0 { break }
+        var pair = [Poll { fd:fd as i32,events:1 },Poll { fd:bell as i32,events:1 }]
+        let ready = @syscall(7,&pair,2,(left+MS-1)/MS)
+        if ready == -4 { continue }
+        if ready <= 0 || pair[1].back != 0 { break }
         // The older half goes.
         if n == 2*LOG { mem_copy_bytes(into,into+LOG,LOG); n = LOG; lost = true }
         let got = os_read(fd,into+n,2*LOG-n)
@@ -317,9 +350,10 @@ fn last_of(fd: i64, into: *u8) -> []const u8 {
     return into[from..n]
 }
 // journalctl is a part of systemd. It says only what this person may read.
-fn read_log(u: *Units) {
+fn read_log(u: *Units, gen: i64) {
     var name: [systemd.NAME+8]u8
     mutex_lock(&u.lock)
+    if u.stop || u.log_gen != gen { mutex_unlock(&u.lock); return }
     mem_copy_bytes(&name,"--unit=",7)
     mem_copy_bytes(&name[7],&u.log_name,systemd.NAME)
     mutex_unlock(&u.lock)
@@ -332,19 +366,22 @@ fn read_log(u: *Units) {
     if p != null {
         let into = heap_alloc(2*LOG)
         var kept = (null as *const u8)[..0]
-        if into != null { kept = last_of(p.stdout_fd,into) }
+        if into != null { kept = read_tail(p.stdout_fd,into,u.bell,os_clock_ns()+10000*MS) }
         n = kept.len
         let _ = proc_kill(p)
         let _ = proc_wait(p,null)
         if into != null {
             mutex_lock(&u.lock)
-            mem_copy_bytes(u.log,kept.ptr,n)
-            u.log_length = n
+            if !u.stop && gen == u.log_gen {
+                mem_copy_bytes(u.log,kept.ptr,n)
+                u.log_length = n
+            }
             mutex_unlock(&u.lock)
         }
         heap_free(into)
     }
     mutex_lock(&u.lock)
+    if u.stop || gen != u.log_gen { mutex_unlock(&u.lock); return }
     if n == 0 { u.log_length = 0 }
     u.log_number += 1
     mutex_unlock(&u.lock)

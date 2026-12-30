@@ -129,6 +129,19 @@ fn long_log() {
     let more = heap_alloc(2*units.LOG)
     if more == null { check(false,"memory"); return }
     defer heap_free(more)
+    // A live pipe with data and no EOF. Neither cancellation nor expiry
+    // may drain even one byte before returning.
+    var pair: [2]i32
+    if @syscall(293,&pair,0x80000) == 0 {
+        let bell_fd = @syscall(290,1,0x80800)
+        let _ = os_write(pair[1] as i64,"X",1)
+        check(units.read_tail(pair[0] as i64,more,bell_fd,os_clock_ns()+1000000000).len == 0,"stop wins over log bytes")
+        check(units.read_tail(pair[0] as i64,more,-1,0).len == 0,"journal deadline")
+        let _ = os_close(pair[1] as i64)
+        check(units.last_of(pair[0] as i64,more).len == 1,"neither check consumed the byte")
+        let _ = os_close(pair[0] as i64)
+        let _ = os_close(bell_fd)
+    } else { check(false,"journal pipe") }
     let from = os_open(path,OS_O_RDONLY,0)
     let s = units.last_of(from,more)
     let _ = os_close(from)

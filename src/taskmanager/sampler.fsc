@@ -7,6 +7,7 @@ import std.env
 import std.fs
 import std.math
 import std.mem
+import shared.background as bg
 import std.os
 import std.sync
 import lopix.system.graphics as graphics
@@ -60,6 +61,7 @@ struct Snapshot {
 }
 struct Game { number: [16]u8, name: [96]u8 }
 struct Sampler {
+    life: *bg.Life,
     lock: Mutex, thread: Thread, started: bool, stop: bool, bell: i64,
     want: Want,
     // Which of the three the window has, and which one waits for it.
@@ -107,8 +109,10 @@ fn more_files() -> i64 {
 fn start(s: *Sampler) -> bool {
     if s.started { return true }
     mem_enable_mt()
+    if s.life != null && !bg.hold(s.life) { return false }
     s.thread = thread_spawn(work,s)
     s.started = thread_valid(s.thread)
+    if !s.started && s.life != null { bg.done(s.life) }
     return s.started
 }
 fn close(s: *Sampler) {
@@ -118,9 +122,14 @@ fn close(s: *Sampler) {
         s.tell = null
         mutex_unlock(&s.lock)
         ring(s)
+        if s.life != null { let _ = thread_detach(&s.thread); return }
+        // Direct, stack-owned callers have no window or retained lifetime.
         let _ = thread_join(&s.thread)
         s.started = false
     }
+    dispose(s)
+}
+fn dispose(s: *Sampler) {
     if s.connected { x11.disconnect(&s.display); s.connected = false }
     ledger.close(&s.book)
     owner.close(&s.owners)
@@ -167,6 +176,11 @@ fn correct(s: *Sampler, all: []const owner.Word) {
 
 struct Poll { fd: i32, events: i16, back: i16 }
 fn work(s: *Sampler) {
+    let life = s.life
+    sample(s)
+    if life != null { bg.done(life) }
+}
+fn sample(s: *Sampler) {
     var last = 0
     var rounds = 0
     var slept = false
@@ -212,8 +226,8 @@ fn work(s: *Sampler) {
         s.waiting = free
         let tell = s.tell
         let receiver = s.receiver
-        mutex_unlock(&s.lock)
         if tell != null { tell(receiver) }
+        mutex_unlock(&s.lock)
     }
 }
 fn cards(s: *Sampler) {
