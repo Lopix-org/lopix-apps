@@ -50,7 +50,7 @@ fn paint(b: *Slot, p: *const player.Player, w: i64, h: i64) -> bool {
     return true
 }
 fn present(s: *Screen, p: *const player.Player) {
-    if s.failed || s.width < 1 || s.height < 1 || s.shown == p.frame || p.pixels == null { return }
+    if p.hidden || s.failed || s.width < 1 || s.height < 1 || s.shown == p.frame || p.pixels == null { return }
     if p.frame_w != s.width || p.frame_h != s.height { return }
     for i, &b in s.slots {
         if b.held || b.dropping { continue }

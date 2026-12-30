@@ -198,6 +198,26 @@ fn scheduling() {
     t.check(!frames.paint(&b,p,4,2),"no UI scaling of a stale size")
     src[2] = 0xff123456u32
     t.check(frames.paint(&b,p,2,2) && dst[64] == src[2],"copy into padded rows")
+    w.native.hidden = true
+    w.quiet = false
+    controls.poll(&v,w,false)
+    t.check(w.quiet && p.hidden && !player.can_request(p),"hidden playback asks for no layout or video")
+    t.check(player.wait_ms(p,0) == p.duration,"silent hidden movie waits for the end")
+    v.screen.width = 2; v.screen.height = 2
+    frames.present(&v.screen,p)
+    t.check(v.screen.shown == 0 && v.screen.slots[0].memory == null,"no presentation while hidden")
+    v.screen.width = 0; v.screen.height = 0
+    w.quiet = false
+    w.native.hidden = false
+    kit.cancel(w,controls.Id.Poll)
+    let area = kit.AreaView { data:&v }
+    controls.restored(null,w,null,&area)
+    var armed = false
+    for timer in app.rounds.timers { if timer.window == w && timer.id == controls.Id.Poll { armed = true } }
+    t.check(armed,"a visible paint wakes silent playback")
+    controls.poll(&v,w,false)
+    t.check(!w.quiet && player.can_request(p),"restore refreshes the controls")
+    kit.cancel(w,controls.Id.Poll)
 }
 fn videos() {
     scheduling()

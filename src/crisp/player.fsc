@@ -13,7 +13,7 @@ struct Player {
     error:*const u8, warning:*const u8, pixels:*const u32,
     session:ch.Session, sink:sound.Output, slot:i64, generation:i64,
     wall:i64, next:i64, sound_start:i64, sound_end:bool, draining:bool, progress:i64,
-    seek_picture:bool, seek_sound:bool,
+    seek_picture:bool, seek_sound:bool, hidden:bool, catch_up:bool,
     staged:bool, target_w:i64, target_h:i64, frame_w:i64, frame_h:i64,
 }
 fn helper() { worker.helper() }
@@ -36,14 +36,23 @@ fn open(p:*Player, path:*const u8) {
     p.playing = ch.open(&p.session,path)
     if !p.playing { p.error = "Crisp couldn't open this file. Check the file and its permissions." }
 }
+fn seeking(p:*Player) {
+    p.seeking = p.seek_sound || (p.seek_picture && !p.hidden)
+}
+fn visibility(p:*Player, hidden:bool) {
+    if p.hidden == hidden { return }
+    p.hidden = hidden
+    if hidden { p.catch_up = true }
+    seeking(p)
+}
 fn seek(p:*Player, ms:i64) {
     if p.duration == 0 || p.error != null { return }
     p.generation += 1
     p.position = max_i64(0,min_i64(ms,p.duration))
     p.ended = false
-    p.seeking = true
     p.seek_picture = !music(p)
     p.seek_sound = p.audio
+    seeking(p)
     p.sound_start = p.position
     p.sound_end = false
     p.draining = false
@@ -122,7 +131,7 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
             if !sound.put(&p.sink,pcm[..r.count*2]) { return false }
         }
     }
-    p.seeking = p.seek_picture || p.seek_sound
+    seeking(p)
     return true
 }
 // The number of stereo frames actually consumed by PipeWire determines
@@ -130,7 +139,9 @@ fn accept(p:*Player, r:*const ch.Reply) -> bool {
 fn clock(p:*Player, now:i64) -> i64 {
     var level = p.volume
     if p.muted { level = 0 }
-    let running = p.playing && (!p.seeking || (p.audio && !p.seek_sound)) && p.frame > 0
+    // A seek while hidden can leave a picture outstanding for a long time.
+    // Read the elapsed clock before picking its target on the first remap.
+    let running = p.playing && p.frame > 0 && !p.seek_sound && (!p.seeking || p.audio || p.catch_up)
     if !running || p.wall == 0 { p.wall = now-p.position }
     let output = running && p.audio && !p.draining && now-p.wall >= p.sound_start
     let state = sound.state(&p.sink,output,level,false)
@@ -162,12 +173,13 @@ fn resize(p:*Player, w:i64, h:i64) {
     p.target_h = h
 }
 fn can_request(p:*const Player) -> bool {
-    return p.width > 0 && !p.session.picture.busy && (!p.staged || (p.target_w > 0 && p.target_h > 0))
+    return !p.hidden && p.width > 0 && !p.session.picture.busy &&
+        (!p.staged || (p.target_w > 0 && p.target_h > 0))
 }
 fn picture_due(p:*const Player) -> bool {
     return p.seek_picture || p.pixels == null ||
         (p.target_w > 0 && (p.frame_w != p.target_w || p.frame_h != p.target_h)) ||
-        (p.playing && p.position >= p.next)
+        (p.playing && p.position >= p.next) || (p.catch_up && p.position >= p.next && p.next < p.duration)
 }
 fn ask_picture(p:*Player, now:i64) {
     var slot = 1-p.slot
@@ -175,8 +187,12 @@ fn ask_picture(p:*Player, now:i64) {
     // picture spans both slots. Never read a slot while it is being filled.
     if p.target_w*p.target_h > ch.PIXELS { slot = 0; p.pixels = null }
     if p.frame_w*p.frame_h > ch.PIXELS { p.pixels = null }
+    // After a long absence start from a keyframe near the current clock.
+    // A shorter gap can use the pictures already in the decoder.
+    let jump = p.seek_picture || (p.catch_up && p.position-p.next > 2000)
+    p.catch_up = false
     let o = ch.Order { generation:p.generation,position:p.position*1000,slot:slot,video:true,
-        width:p.target_w,height:p.target_h,seek:p.seek_picture }
+        width:p.target_w,height:p.target_h,seek:jump }
     if !ch.ask(&p.session,o,now) { fail(p,ch.NO_WORKER) }
 }
 fn turn(p:*Player, now:i64) {
