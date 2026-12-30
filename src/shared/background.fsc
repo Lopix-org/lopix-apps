@@ -5,6 +5,7 @@
 import std.mem
 import std.os
 import std.sync
+import lopix.app.kit as kit
 
 const LIMIT = 64
 var living: i64
@@ -51,4 +52,120 @@ fn wait_for_all(ms: i64) -> bool {
         os_sleep_ms(1)
     }
     return true
+}
+
+// Short operations are serialized on a reusable worker per lane. Use a
+// separate lane for ordered side effects (opening files, writing defaults).
+// Only apply sees the window, on its event thread. Drop must be safe on
+// either thread. Capacity includes queued, active and unclaimed results.
+const CAP = 16
+struct Item {
+    data: *void, work: fn(*void,*const bool), apply: fn(*void,*kit.Window,*void), drop: fn(*void),
+    // A newer read with the same nonzero key may replace a waiting one.
+    key: i64,
+}
+struct Lane {
+    life: Life, lock: Mutex, changed: CondVar, thread: Thread, stop: bool,
+    w: *kit.Window, id: i64, count: i64,
+    jobs: [CAP]Item, waiting: i64, results: [CAP]Item, ready: i64,
+}
+
+fn dispose(data: *void) {
+    let q = data as *Lane
+    for &item in q.jobs[..q.waiting] { item.drop(item.data) }
+    for &item in q.results[..q.ready] { item.drop(item.data) }
+    heap_free(q as *u8)
+}
+fn lane(w: *kit.Window, id: i64) -> *Lane {
+    let q = heap_alloc_zeroed(sizeof(Lane)) as *Lane
+    if q == null { return null }
+    init(&q.life,q as *void,dispose)
+    q.w = w
+    q.id = id
+    if !hold(&q.life) { release(&q.life); return null }
+    q.thread = thread_spawn(serve,q)
+    if !thread_valid(q.thread) { done(&q.life); release(&q.life); return null }
+    return q
+}
+// Always consumes item.data, even if the queue cannot take it.
+fn send(to: **Lane, w: *kit.Window, id: i64, item: Item) -> bool {
+    if *to == null { *to = lane(w,id) }
+    let q = *to
+    if q == null { item.drop(item.data); return false }
+    mutex_lock(&q.lock)
+    if item.key != 0 {
+        for i in 0..q.waiting {
+            let old = q.jobs[i]
+            if old.key != item.key { continue }
+            q.jobs[i] = item
+            mutex_unlock(&q.lock)
+            old.drop(old.data)
+            return true
+        }
+    }
+    if q.count == CAP { mutex_unlock(&q.lock); item.drop(item.data); return false }
+    q.jobs[q.waiting] = item
+    q.waiting += 1
+    q.count += 1
+    cond_notify_one(&q.changed)
+    mutex_unlock(&q.lock)
+    return true
+}
+fn serve(q: *Lane) {
+    loop {
+        mutex_lock(&q.lock)
+        while q.waiting == 0 && !@atomic_load(&q.stop,acquire) { cond_wait(&q.changed,&q.lock) }
+        if @atomic_load(&q.stop,acquire) { mutex_unlock(&q.lock); break }
+        let item = q.jobs[0]
+        q.waiting -= 1
+        for i in 0..q.waiting { q.jobs[i] = q.jobs[i+1] }
+        mutex_unlock(&q.lock)
+        item.work(item.data,&q.stop)
+        mutex_lock(&q.lock)
+        q.results[q.ready] = item
+        q.ready += 1
+        let message = kit.Message { id:q.id }
+        // Closing clears w under this same lock. A full kit queue must never
+        // lose the last notification or hold the lock during a retry.
+        while q.ready > 0 && q.w != null && !kit.post_to(q.w,&message) {
+            mutex_unlock(&q.lock)
+            os_sleep_ms(20)
+            mutex_lock(&q.lock)
+        }
+        mutex_unlock(&q.lock)
+    }
+    done(&q.life)
+}
+fn drain(q: *Lane, w: *kit.Window, owner: *void) {
+    if q == null { return }
+    loop {
+        mutex_lock(&q.lock)
+        if q.ready == 0 { mutex_unlock(&q.lock); return }
+        let item = q.results[0]
+        q.ready -= 1
+        q.count -= 1
+        for i in 0..q.ready { q.results[i] = q.results[i+1] }
+        mutex_unlock(&q.lock)
+        item.apply(owner,w,item.data)
+        item.drop(item.data)
+    }
+}
+fn busy(q: *Lane) -> bool {
+    if q == null { return false }
+    mutex_lock(&q.lock)
+    let any = q.count > 0
+    mutex_unlock(&q.lock)
+    return any
+}
+fn close(to: **Lane) {
+    let q = *to
+    if q == null { return }
+    *to = null
+    mutex_lock(&q.lock)
+    q.w = null
+    @atomic_store(&q.stop,true,release)
+    cond_notify_all(&q.changed)
+    mutex_unlock(&q.lock)
+    let _ = thread_detach(&q.thread)
+    leave(&q.life)
 }

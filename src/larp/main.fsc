@@ -1,6 +1,7 @@
 // lopix-larp [FOLDER]                 a terminal in this folder
 // lopix-larp -e PROGRAM [WORDS...]    with a program in place of the shell
 import std.io
+import shared.background as bg
 import std.mem
 import larp.about as about
 import larp.window as window
@@ -38,5 +39,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let p = window.program()
     let code = kit.run(&p,m,(null as **const u8)[..0])
     window.sweep()
+    if !bg.wait_for_all(2000) { @syscall(231,code) }
     return code
 }

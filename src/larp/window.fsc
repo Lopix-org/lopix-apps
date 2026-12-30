@@ -24,6 +24,8 @@ import lopix.ui.layout
 import lopix.ui.menu as menus
 import lopix.ui.push_button as push
 import lopix.ui.state
+import shared.apps as apps
+import shared.background as bg
 import shared.text as txt
 
 enum Id {
@@ -35,7 +37,7 @@ enum Id {
     // The panel for a name.
     Naming, Name, NameHead, NameDone, NameCancel,
     // Questions, timers, descriptors.
-    Closing, Pasting, Poll, Begin, Hold, Look,
+    Closing, Pasting, Poll, Begin, Hold, Look, Folders,
 }
 enum What { Tab, Rest, Window }
 const TABS = 64
@@ -51,7 +53,8 @@ struct Model {
     name: fields.FieldState, naming: i64,
     closing: What, row: i64, paste: *u8, paste_len: i64,
     looking: bool, title: [256]u8,
-    // Which program shows folders: 0 not asked yet, 1 none, 2 one.
+    folders: *bg.Lane,
+    // 0 not asked yet, 1 none, 2 ready, 3 discovery in progress.
     shows: i64, shower: [256]u8, shower_name: [128]u8,
 }
 
@@ -416,6 +419,7 @@ fn show_item(m: *Model, w: *kit.Window) -> menus.MenuItem {
     return i
 }
 fn find_shower(m: *Model) {
+    if m.shows != 0 { return }
     let what = handlers.folder()
     var all = handlers.discover(&what)
     defer handlers.release(&all)
@@ -629,9 +633,52 @@ fn retitle(m: *Model, w: *kit.Window) {
     mem_copy_bytes(&m.title,&next,256)
     kit.title(w,&m.title)
 }
+// Resolve again when acting: the menu label is advisory. A change of
+// default between opening the menu and clicking must be honored.
+struct Folder { path: [4096]u8, app: apps.App, ok: bool }
+fn folder_work(data: *void, stop: *const bool) {
+    let f = data as *Folder
+    var kind = handlers.folder()
+    if f.path[0] != 0 {
+        kind = handlers.local(&f.path)
+        if !str_equal(&kind.key,"inode/directory") { return }
+    }
+    var list = handlers.discover(&kind)
+    defer handlers.release(&list)
+    if handlers.suitable(list.preferred,false) {
+        if !apps.take(&f.app,apps.g_app_info_get_id(list.preferred),apps.g_app_info_get_display_name(list.preferred)) { return }
+    } else {
+        // Preserve the existing Explorer preference when no default exists.
+        // Discovery uses only the three shower fields of this private model.
+        var scratch: Model
+        find_shower(&scratch)
+        if scratch.shows != 2 || !apps.take(&f.app,&scratch.shower,&scratch.shower_name) { return }
+    }
+    if f.app.id[0] == 0 || @atomic_load(stop,acquire) { return }
+    let one = [&f.path as *const u8]
+    f.ok = f.path[0] == 0 || apps.launch(&f.app.id,one[..])
+}
+fn folder_done(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *Model
+    let f = data as *Folder
+    if f.app.id[0] != 0 {
+        m.shows = 2
+        mem_copy_bytes(&m.shower,&f.app.id,200)
+        m.shower_name = f.app.name
+    } else if f.path[0] == 0 { m.shows = 1 }
+    if !f.ok && f.path[0] != 0 { kit.notice(w,Id.Show,"This folder could not be opened",null) }
+}
+fn folder_drop(data: *void) { heap_free(data as *u8) }
+fn folder_request(m: *Model, w: *kit.Window, path: *const u8) -> bool {
+    let f = heap_alloc_zeroed(sizeof(Folder)) as *Folder
+    if f == null { return false }
+    if path != null { shell.keep_path(&f.path,path) }
+    return bg.send(&m.folders,w,Id.Folders,bg.Item { data:f as *void,work:folder_work,apply:folder_done,drop:folder_drop })
+}
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     let m = data as *Model
     if a.kind == kit.ActionKind.Stop { stop(m); return }
+    if a.kind == kit.ActionKind.Message && a.id == Id.Folders { bg.drain(m.folders,w,data); return }
     if a.kind == kit.ActionKind.Ready {
         if !heard(m,w) { kit.still(w) }
     } else if a.kind == kit.ActionKind.Timer { timer(m,w,a.id) }
@@ -647,6 +694,8 @@ fn timer(m: *Model, w: *kit.Window, id: i64) {
     }
 }
 fn start(m: *Model, w: *kit.Window) {
+    m.shows = 3
+    if !folder_request(m,w,null) { m.shows = 1 }
     m.poll = tb.new_poll()
     if m.poll < 0 || !kit.watch(w,Id.Poll,m.poll) { kit.close_now(w); return }
     if m.guest != null {
@@ -661,6 +710,7 @@ fn start(m: *Model, w: *kit.Window) {
     if m.count == 0 { kit.close_now(w) }
 }
 fn stop(m: *Model) {
+    bg.close(&m.folders)
     // The guest goes back to the window it came from, see detach.
     for t in m.tabs[..m.count] { if t != m.guest { tb.free_tab(t) } }
     m.count = 0
@@ -750,7 +800,7 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Keys => { show_keys(w) }
         Id.Show => {
             let folder = here(m)
-            if folder != null && handlers.open_local(folder,&m.shower) != handlers.Result.Ok { kit.notice(w,Id.Show,"This folder could not be opened",null) }
+            if folder != null && !folder_request(m,w,folder) { kit.notice(w,Id.Show,"This folder could not be opened",null) }
         }
         _ => { if t != null { for_tab(m,w,t,a.id) } }
     }
