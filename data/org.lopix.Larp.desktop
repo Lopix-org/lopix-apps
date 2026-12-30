@@ -10,3 +10,4 @@ Categories=System;TerminalEmulator;
 Keywords=shell;prompt;command;console;
 StartupWMClass=org.lopix.Larp
 X-TerminalArgExec=-e
+X-TerminalArgDir=--folder

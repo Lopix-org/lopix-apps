@@ -409,7 +409,8 @@ fn item(id: Id, icon: icons.Icon, name: *const u8, keys_: *const u8) -> menus.Me
 fn line(n: i64) -> menus.MenuItem { return menus.MenuItem { target:kit.key(900+n,1),role:menus.MenuRole.Separator } }
 // "Show this folder in Explorer", or in the program that this desktop uses.
 fn show_item(m: *Model, w: *kit.Window) -> menus.MenuItem {
-    if m.shows == 0 { find_shower(m) }
+    // The name for the next time. A press resolves it again.
+    if m.shows != 3 { let _ = folder_request(m,w,null) }
     var name: [200]u8
     var out = txt.Text { at:&name,room:200 }
     txt.add(&out,"Show this folder in ")
@@ -419,24 +420,27 @@ fn show_item(m: *Model, w: *kit.Window) -> menus.MenuItem {
     return i
 }
 fn find_shower(m: *Model) {
-    if m.shows != 0 { return }
     let what = handlers.folder()
     var all = handlers.discover(&what)
     defer handlers.release(&all)
     m.shows = 1
+    var have_ours = false
     var c: handlers.Candidate
     while handlers.next_candidate(&all,&c) {
         let ours = str_equal(c.id,about.EXPLORER)
-        if m.shows == 1 || c.current || ours {
+        if c.current || (ours && !have_ours) || m.shows == 1 {
             var id = txt.Text { at:&m.shower,room:256 }
             var name = txt.Text { at:&m.shower_name,room:128 }
             m.shower[0] = 0
             m.shower_name[0] = 0
             txt.add(&id,c.id)
             names.add_clean(&name,c.name[..str_len(c.name)])
-            if !id.cut { m.shows = 2 }
+            if !id.cut {
+                m.shows = 2
+                if c.current { return }
+                if ours { have_ours = true }
+            }
         }
-        if ours { return }
     }
 }
 fn terminal_menu(m: *Model, w: *kit.Window, t: *tb.Tab, anchor: i64) {

@@ -14,6 +14,7 @@ explorer/tabs
 explorer/default_app
 explorer/window
 explorer/archives
+explorer/defaults
 larp/window
 lopad/codec
 lopad/document

@@ -16,6 +16,7 @@ import explorer.places as places
 import explorer.probes as probes
 import explorer.sheets as sheets
 import explorer.tasks as tasks
+import explorer.terminal as terminal
 import explorer.window as window
 import shared.words as words
 import explorer.work as work
@@ -90,20 +91,6 @@ fn start_app(w: *kit.Window, id: *const u8, paths: []const *const u8) {
     if too_many(w,paths) { return }
     if apps.launch(id,paths) { return }
     kit.notice(w,window.Id.Open,"The program could not be started",null)
-}
-fn has_larp(m: *window.Model) -> bool {
-    if m.larp == 0 {
-        let kind = handlers.mime("application/octet-stream")
-        m.larp = 1
-        if desktop_file(about.LARP) { m.larp = 2 }
-    }
-    return m.larp == 2
-}
-fn desktop_file(id: *const u8) -> bool {
-    let app = handlers.g_desktop_app_info_new(id)
-    if app == null { return false }
-    handlers.g_object_unref(app)
-    return true
 }
 
 // ---- Jobs ----
@@ -516,7 +503,7 @@ fn press(m: *window.Model, w: *kit.Window, p: *pn.Pane, a: *const kit.Action) {
         window.Id.Undo => { undo(m,w,0) }
         window.Id.Properties => { sheets.open_properties(m,w,p) }
         window.Id.Larp => {
-            if !apps.launch_in(about.LARP,&p.path) { kit.notice(w,window.Id.Open,"Larp could not be started",null) }
+            if !terminal.ask(m,w,&p.path) { kit.notice(w,window.Id.Open,"The terminal could not be started",null) }
         }
         window.Id.Pause => { if front != null { var s: work.Seen; work.look_at(front.job,&s); tasks.pause(front,!s.paused) } }
         window.Id.Cancel => { if front != null { front.stopping = true; work.stop(front.job) } }

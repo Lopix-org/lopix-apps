@@ -1,0 +1,37 @@
+// The user's terminal, for "Open … here". Looking it up reads several files,
+// so a worker does it. The name in the menu is advisory: a press resolves it
+// again, so a default changed in between is still honoured.
+import std.mem
+import explorer.about as about
+import explorer.window as window
+import lopix.app.kit as kit
+import shared.apps as apps
+import shared.background as bg
+import shared.names as names
+import shared.terminals as terminals
+
+struct Ask { path: names.Path, app: apps.App, found: bool, ok: bool }
+
+// Without a folder it only refreshes the name.
+fn ask(m: *window.Model, w: *kit.Window, folder: *const u8) -> bool {
+    let q = heap_alloc_zeroed(sizeof(Ask)) as *Ask
+    if q == null { return false }
+    var key = 1
+    if folder != null { names.path_set(&q.path,folder[..str_len(folder)]); key = 0 }
+    return bg.send(&m.terminals,w,window.Id.Background,bg.Item { data:q as *void,key:key,work:resolve,apply:answered,drop:forget })
+}
+fn forget(data: *void) { heap_free(data as *u8) }
+fn resolve(data: *void, stop: *const bool) {
+    let q = data as *Ask
+    q.found = terminals.find_default(about.LARP,&q.app)
+    if !q.found || q.path.len == 0 || @atomic_load(stop,acquire) { return }
+    q.ok = !q.path.cut && terminals.open_in(&q.app.id,&q.path.text)
+}
+fn answered(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *window.Model
+    let q = data as *Ask
+    m.terminal = q.app
+    m.has_terminal = q.found
+    m.terminal_known = true
+    if q.path.len != 0 && !q.ok { kit.notice(w,window.Id.Open,"The terminal could not be started",null) }
+}

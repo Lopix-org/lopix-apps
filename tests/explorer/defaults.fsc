@@ -1,0 +1,128 @@
+// Verifies default terminal resolution (xdg-terminals.list) and Larp's
+// default folder-opener selection without opening a window.
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import help.check as t
+import larp.about as larp_about
+import larp.window as larp_window
+import shared.apps as apps
+import shared.terminals as terminals
+
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
+
+fn put(path: *const u8, body: *const u8) {
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    let n = str_len(body)
+    t.check(fd >= 0 && os_write(fd, body, n) == n, path)
+    let _ = os_close(fd)
+}
+
+fn put_exec(path: *const u8, body: *const u8) {
+    put(path, body)
+    t.check(chmod(path, 493) == 0, path)
+}
+
+fn read_text(path: *const u8, out: []u8) -> bool {
+    for _ in 0..200 {
+        let fd = os_open(path, OS_O_RDONLY, 0)
+        if fd >= 0 {
+            let n = os_read(fd, out.ptr, out.len - 1)
+            let _ = os_close(fd)
+            if n > 0 {
+                out[n] = 0
+                return true
+            }
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn update_db(dir: *const u8) {
+    let args = ["/usr/bin/update-desktop-database", dir]
+    var st = ProcStatus {}
+    t.check(proc_run(args[..], null, &st) == 0 && st.exited && st.exit_code == 0, "update-desktop-database")
+}
+
+fn main() -> i64 {
+    let cfg = "/tmp/def-cfg"
+    let data = "/tmp/def-data"
+    let app_dir = "/tmp/def-data/applications"
+    let work = "/tmp/def-work"
+    t.check(fs_mkdir_p(app_dir, 448) == 0 && fs_mkdir_p(cfg, 448) == 0 && fs_mkdir_p(work, 448) == 0, "dirs")
+    t.check(env_set("XDG_CONFIG_HOME", cfg) == 0, "XDG_CONFIG_HOME")
+    t.check(env_set("XDG_CONFIG_DIRS", "/tmp/def-no-etc") == 0, "XDG_CONFIG_DIRS")
+    t.check(env_set("XDG_DATA_HOME", data) == 0, "XDG_DATA_HOME")
+    t.check(env_set("XDG_DATA_DIRS", "/tmp/def-no-share") == 0, "XDG_DATA_DIRS")
+    t.check(env_set("XDG_CURRENT_DESKTOP", "LOPIX") == 0, "XDG_CURRENT_DESKTOP")
+
+    put_exec("/tmp/def-larp.sh", "#!/bin/sh\nprintf '%s|%s|%s' \"$PWD\" \"$1\" \"$2\" > /tmp/def-larp.out\n")
+    put_exec("/tmp/def-kitty.sh", "#!/bin/sh\nprintf '%s|%s' \"$PWD\" \"$1\" > /tmp/def-kitty.out\n")
+    put_exec("/tmp/def-plain.sh", "#!/bin/sh\nprintf '%s' \"$PWD\" > /tmp/def-plain.out\n")
+
+    put("/tmp/def-data/applications/org.lopix.Larp.desktop",
+        "[Desktop Entry]\nType=Application\nName=Larp\nExec=/tmp/def-larp.sh\nCategories=System;TerminalEmulator;\nX-TerminalArgExec=-e\nX-TerminalArgDir=--folder\n")
+    put("/tmp/def-data/applications/kitty.desktop",
+        "[Desktop Entry]\nType=Application\nName=Kitty\nExec=/tmp/def-kitty.sh\nCategories=System;TerminalEmulator;\nX-TerminalArgDir=--directory=\n")
+    put("/tmp/def-data/applications/plainterm.desktop",
+        "[Desktop Entry]\nType=Application\nName=PlainTerm\nExec=/tmp/def-plain.sh\nCategories=System;TerminalEmulator;\n")
+    put("/tmp/def-data/applications/org.lopix.Explorer.desktop",
+        "[Desktop Entry]\nType=Application\nName=Explorer\nExec=/usr/bin/true %U\nMimeType=inode/directory;\n")
+    put("/tmp/def-data/applications/alt-fm.desktop",
+        "[Desktop Entry]\nType=Application\nName=AltFiles\nExec=/usr/bin/true %U\nMimeType=inode/directory;\n")
+    update_db(app_dir)
+
+    // Without xdg-terminals.list, fallback prefers Larp.
+    var picked: apps.App
+    t.check(terminals.find_default("org.lopix.Larp.desktop", &picked), "fallback finds Larp")
+    t.same(picked.id[..str_len(&picked.id[0])], "org.lopix.Larp.desktop", "fallback id is Larp")
+
+    // User xdg-terminals.list overrides fallback, skipping comments and missing apps.
+    put("/tmp/def-cfg/xdg-terminals.list", "# comment\nmissing.desktop\nkitty.desktop:new-window\n")
+    t.check(terminals.find_default("org.lopix.Larp.desktop", &picked), "xdg-terminals.list finds Kitty")
+    t.same(picked.id[..str_len(&picked.id[0])], "kitty.desktop", "user list picks Kitty")
+    t.same(picked.name[..str_len(&picked.name[0])], "Kitty", "user list name is Kitty")
+
+    // Desktop-prefixed lopix-xdg-terminals.list takes priority over generic xdg-terminals.list.
+    put("/tmp/def-cfg/lopix-xdg-terminals.list", "plainterm.desktop\n")
+    t.check(terminals.find_default("org.lopix.Larp.desktop", &picked), "desktop list finds PlainTerm")
+    t.same(picked.id[..str_len(&picked.id[0])], "plainterm.desktop", "desktop list wins")
+
+    // open_in passes X-TerminalArgDir (both separate and '=' styles) and always sets Path=folder.
+    var out: [512]u8
+    t.check(terminals.open_in("org.lopix.Larp.desktop", work), "launch Larp in folder")
+    t.check(read_text("/tmp/def-larp.out", out[..]), "read Larp output")
+    t.same(out[..str_len(&out[0])], "/tmp/def-work|--folder|/tmp/def-work", "Larp got --folder and cwd")
+
+    t.check(terminals.open_in("kitty.desktop", work), "launch Kitty in folder")
+    t.check(read_text("/tmp/def-kitty.out", out[..]), "read Kitty output")
+    t.same(out[..str_len(&out[0])], "/tmp/def-work|--directory=/tmp/def-work", "Kitty got --directory= and cwd")
+
+    t.check(terminals.open_in("plainterm.desktop", work), "launch PlainTerm in folder")
+    t.check(read_text("/tmp/def-plain.out", out[..]), "read PlainTerm output")
+    t.same(out[..str_len(&out[0])], "/tmp/def-work", "PlainTerm got cwd")
+
+    // Larp's find_shower respects the desktop's default inode/directory handler over hardcoded Explorer.
+    put("/tmp/def-cfg/mimeapps.list", "[Default Applications]\ninode/directory=alt-fm.desktop;\n")
+    let m = heap_alloc_zeroed(sizeof(larp_window.Model)) as *larp_window.Model
+    if m == null { t.check(false, "alloc larp model"); return 1 }
+    defer heap_free(m as *u8)
+    larp_window.find_shower(m)
+    t.check(m.shows == 2, "shower found")
+    t.same(m.shower[..str_len(&m.shower[0])], "alt-fm.desktop", "Larp respects default file manager")
+    t.same(m.shower_name[..str_len(&m.shower_name[0])], "AltFiles", "Larp shows default file manager name")
+
+    // Switching default back to Explorer (atomic replace like lopix-session) updates once GLib's file monitor refreshes.
+    put("/tmp/def-cfg/mimeapps.list.new", "[Default Applications]\ninode/directory=org.lopix.Explorer.desktop;\n")
+    t.check(fs_rename("/tmp/def-cfg/mimeapps.list.new", "/tmp/def-cfg/mimeapps.list") == 0, "replace mimeapps.list")
+    for _ in 0..100 {
+        larp_window.find_shower(m)
+        if str_equal(&m.shower[0], larp_about.EXPLORER) { break }
+        os_sleep_ms(10)
+    }
+    t.same(m.shower[..str_len(&m.shower[0])], larp_about.EXPLORER, "Larp switches back to Explorer")
+    return t.result()
+}

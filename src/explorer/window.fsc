@@ -19,6 +19,7 @@ import explorer.measure as measure
 import explorer.pane as pn
 import explorer.places as places
 import explorer.probes as probes
+import explorer.terminal as terminal
 import shared.background as bg
 import explorer.settings as settings
 import explorer.sheets as sheets
@@ -90,7 +91,7 @@ struct Model {
     fits: [faces.MOST]apps.App, fit_count: i64, kind: handlers.Association, faces: *faces.Faces, faces_late: bool,
     // Looks what is in the trash, for the question.
     emptying: *emptying.Emptying,
-    larp: i64, title: [400]u8,
+    terminals: *bg.Lane, terminal: apps.App, has_terminal: bool, terminal_known: bool, title: [400]u8,
     // Of the command line, or a tab that moved here.
     starts: [16]*u8, start_count: i64, guest: *Tab,
     // Administrator mode: called is the helper, office the same once it answers.
@@ -1050,6 +1051,7 @@ fn drives_told(data: *void) { let w = data as *kit.Window; let q = kit.Message {
 fn measured(data: *void) { let w = data as *kit.Window; let q = kit.Message { id:Id.Measured }; let _ = kit.post_to(w,&q) }
 fn start(m: *Model, w: *kit.Window) {
     m.w = w
+    let _ = terminal.ask(m,w,null)
     eicons.attach(m.icons,w)
     eicons.refresh_trash(m.icons)
     m.now = 0
@@ -1076,6 +1078,7 @@ fn start(m: *Model, w: *kit.Window) {
 }
 fn stop(m: *Model) {
     bg.close(&m.probes)
+    bg.close(&m.terminals)
     bg.close(&m.reviews)
     tasks.close_all(&m.jobs)
     sheets.close(m)
@@ -1119,6 +1122,7 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
         Id.Background => {
             bg.drain(m.probes,w,m as *void)
+            bg.drain(m.terminals,w,m as *void)
             bg.drain(m.reviews,w,m as *void)
         }
         Id.Measured => {}
@@ -1554,8 +1558,16 @@ fn folder_menu(m: *Model, w: *kit.Window, p: *pn.Pane) {
     var paste = item(Id.Paste,icons.Icon.Paste,"Paste","Ctrl+V")
     paste.reason = no_new(p)
     if !kit.can_paste(w) && !kit.can_paste_picture(w) { paste.reason = "There are no files or pictures to paste" }
-    var larp = item(Id.Larp,icons.Icon.Terminal,"Open Larp here",null)
-    if !commands.has_larp(m) { larp.reason = "Larp is not installed" }
+    var term_label: [200]u8
+    var tout = txt.Text { at:&term_label[0],room:200 }
+    term_label[0] = 0
+    txt.add(&tout,"Open ")
+    let _ = terminal.ask(m,w,null)
+    if m.has_terminal { txt.add(&tout,&m.terminal.name[0]) }
+    else { txt.add(&tout,"terminal") }
+    txt.add(&tout," here")
+    var larp = item(Id.Larp,icons.Icon.Terminal,kit.text(w,term_label[..tout.len]),null)
+    if m.terminal_known && !m.has_terminal { larp.reason = "No terminal app is installed" }
     var view_ = item(Id.ViewMenu,icons.Icon.Eye,"View",null)
     view_.role = menus.MenuRole.Submenu
     let rows = [new_folder(p),file,paste,line(1),view_,sort_menu(p),check(Id.Hidden,icons.Icon.Eye,"Show hidden files","Ctrl+H",p.hidden),line(2),larp,
