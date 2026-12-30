@@ -19,6 +19,8 @@ struct Seat {
     next: *Seat, queued: bool, running: bool, drop: bool, snap: rescue.Snap,
     // The tab is closed. Whoever does the last of it frees the seat.
     gone: bool,
+    // External worker references (under k.lock).
+    refs: i64,
     // How the last text went, whoever wrote it.
     result: i64,
 }
@@ -28,11 +30,39 @@ struct Keeper {
     runs: bool, thread: Thread,
     // Shared by both threads, under the lock.
     lock: Mutex, wake: CondVar, idle: CondVar, first: *Seat, last: *Seat, ending: bool, bad: i64,
+    // Reference count for heap-allocated Keeper shared with IO workers.
+    refs: i64, heap: bool,
 }
 // Tests switch this on, for a computer that gives no more threads.
 var no_thread: bool
 
 // ---- The window's side ----
+
+fn new_keeper() -> *Keeper {
+    let k = heap_alloc_zeroed(sizeof(Keeper)) as *Keeper
+    if k != null { k.heap = true; k.refs = 1 }
+    return k
+}
+fn hold_keeper(k: *Keeper) {
+    if k == null { return }
+    let _ = @atomic_fetch_add(&k.refs,1,relaxed)
+}
+fn release_keeper(k: *Keeper) {
+    if k == null { return }
+    if @atomic_fetch_sub(&k.refs,1,acq_rel) == 1 && k.heap { heap_free(k as *u8) }
+}
+fn hold_seat(k: *Keeper, p: *Seat) {
+    mutex_lock(&k.lock)
+    p.refs += 1
+    mutex_unlock(&k.lock)
+}
+fn release_seat(k: *Keeper, p: *Seat) {
+    mutex_lock(&k.lock)
+    p.refs -= 1
+    let free = p.gone && !p.running && !p.queued && p.refs == 0
+    mutex_unlock(&k.lock)
+    if free { free_seat(p) }
+}
 
 fn new_seat(to: **Seat) -> bool { *to = heap_alloc_zeroed(sizeof(Seat)) as *Seat; return *to != null }
 // Keeps the text as it is now. With now it is on the drive, or failed, when this returns.
@@ -98,9 +128,62 @@ fn settle(k: *Keeper, p: *Seat) -> i64 {
 fn retire(k: *Keeper, p: *Seat) {
     mutex_lock(&k.lock)
     p.gone = true
-    let free = !p.running && !p.queued
+    let free = !p.running && !p.queued && p.refs == 0
     mutex_unlock(&k.lock)
     if free { free_seat(p) }
+}
+// Ensures a rescue copy at least as new as (d, revision, text) is settled on disk.
+// Called on an IO worker thread before overwriting an existing file.
+fn ensure(k: *Keeper, p: *Seat, d: *const doc.Document, text: []const u8, revision: i64) -> i64 {
+    mutex_lock(&k.lock)
+    while p.running { cond_wait(&k.idle,&k.lock) }
+    let waits = p.queued
+    var away = false
+    var queued = rescue.Snap {}
+    if waits {
+        unlink(k,p)
+        away = p.drop
+        queued = p.snap
+        p.drop = false
+        p.snap = rescue.Snap {}
+    }
+    p.running = true
+    mutex_unlock(&k.lock)
+    var e = 0
+    if away { rescue.drop(&p.copy) }
+    if queued.text.at != null && queued.revision > revision {
+        e = rescue.put(&p.copy,&queued)
+    } else if !away && rescue.holds_snap(&p.copy,d,revision,text.len) {
+        e = 0
+    } else if !away && p.copy.revision > revision && rescue.file_intact(&p.copy) {
+        e = 0
+    } else {
+        var h = rescue.make_head(d,text.len)
+        e = rescue.put_bytes(&p.copy,&h,text,revision)
+    }
+    codec.free_bytes(&queued.text)
+    mutex_lock(&k.lock)
+    p.running = false
+    if p.drop { e = 0 }
+    p.result = e
+    let free = p.gone && !p.queued && p.refs == 0
+    cond_notify_all(&k.idle)
+    cond_notify_all(&k.wake)
+    mutex_unlock(&k.lock)
+    if free { free_seat(p) }
+    return e
+}
+// Only the UI thread requests a close. It can inspect the result without
+// ever waiting for a drive or racing a writer. A failed copy vetoes the close.
+fn checkpoint(k: *Keeper, p: *Seat, rev: i64) -> i64 {
+    mutex_lock(&k.lock)
+    var result = -1
+    if !p.running && !p.queued {
+        result = p.result
+        if result == 0 && (p.copy.lock == 0 || p.copy.revision != rev) { result = disk.CHANGED }
+    }
+    mutex_unlock(&k.lock)
+    return result
 }
 // The error of a text that the thread could not write, once.
 fn failed(k: *Keeper) -> i64 {
@@ -172,7 +255,10 @@ fn work(k: *Keeper) {
 // when it should end. One that is running never waits here for the window: settle takes it out.
 fn next(k: *Keeper, thread: bool) -> *Seat {
     mutex_lock(&k.lock)
-    while thread && k.first == null && !k.ending { cond_wait(&k.wake,&k.lock) }
+    // A save may be ensuring the same seat while a later edit queues a copy.
+    // The copy and its lock file always have exactly one writer.
+    while !k.ending && thread && (k.first == null || k.first.running) { cond_wait(&k.wake,&k.lock) }
+    while !thread && k.first != null && k.first.running { cond_wait(&k.idle,&k.lock) }
     var p = k.first
     if thread && k.ending { p = null }
     if p != null { unlink(k,p); p.running = true }
@@ -196,8 +282,9 @@ fn run(k: *Keeper, p: *Seat) -> i64 {
     // Nobody wants that text any more.
     if p.drop { e = 0 }
     p.result = e
-    let free = p.gone && !p.queued
+    let free = p.gone && !p.queued && p.refs == 0
     cond_notify_all(&k.idle)
+    cond_notify_all(&k.wake)
     mutex_unlock(&k.lock)
     if free { free_seat(p) }
     return e

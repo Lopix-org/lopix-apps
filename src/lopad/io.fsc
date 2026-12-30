@@ -1,0 +1,414 @@
+// Bounded off-thread file I/O pool for Lopad. No window, no TextState access.
+// Operations for the same tab row are serialized; different tabs run concurrently
+// across up to WORKERS threads so a hung mount on one tab never stalls another.
+// Calling leave() detaches live workers without blocking and returns immediately.
+import std.mem
+import std.os
+import std.sync
+import lopad.about as about
+import lopad.codec as codec
+import lopad.document as doc
+import lopad.keeper as keeper
+import lopad.settings as settings
+import lopix.files.handlers as handlers
+import shared.background as bg
+import shared.apps as apps
+import shared.watch as watch
+import shared.disk as disk
+
+const WORKERS = 2
+const QUEUE = 64
+
+enum Kind { Open, Save, SaveAs, Hear, Reload, Accept, Settings, Launch, Watch }
+
+struct Goal { path: [doc.PATH]u8, replace: bool, form: codec.Form }
+
+struct Job {
+    kind: Kind,
+    row: i64,
+    gen: i64,
+    // Inputs / outputs (all owned by Job, never aliases to Model/Tab/TextState)
+    path: [doc.PATH]u8,
+    real: [doc.PATH]u8,
+    d: doc.Document,
+    orig_mark: u64,
+    orig_path: [doc.PATH]u8,
+    text: codec.Bytes,
+    saved_rev: i64,
+    over: bool,
+    goal: Goal,
+    // Ref-counted keeper handles for Save/SaveAs; released before returning to UI.
+    keep: *keeper.Keeper,
+    seat: *keeper.Seat,
+    // Outputs
+    err: i64,
+    watch: watch.Watch,
+    news: doc.News,
+    has_text: bool,
+    fallback: apps.App,
+    launch_ok: bool,
+    // Cooperative cancellation for reads/probes
+    stop: bool,
+    next: *Job,
+}
+
+struct WorkerArg { io: *Io, slot: i64 }
+
+struct Io {
+    lock: Mutex,
+    life: bg.Life,
+    wake: CondVar,
+    tell: fn(*void) -> bool,
+    with: *void,
+    head: *Job,
+    tail: *Job,
+    queued: i64,
+    done_head: *Job,
+    done_tail: *Job,
+    active: [WORKERS]*Job,
+    threads: [WORKERS]Thread,
+    started: [WORKERS]bool,
+    args: [WORKERS]WorkerArg,
+    alive: i64,
+    in_flight: i64,
+    left: bool,
+}
+
+fn wait_for_all(ms: i64) -> bool { return bg.wait_for_all(ms) }
+fn dispose(x: *void) { heap_free(x as *u8) }
+
+fn new_io(tell: fn(*void) -> bool, with: *void) -> *Io {
+    let io = heap_alloc_zeroed(sizeof(Io)) as *Io
+    if io == null { return null }
+    bg.init(&io.life,io as *void,dispose)
+    io.tell = tell
+    io.with = with
+    for i in 0..WORKERS { io.args[i] = WorkerArg { io:io,slot:i } }
+    return io
+}
+
+fn new_job(kind: Kind, row: i64, gen: i64) -> *Job {
+    let j = heap_alloc_zeroed(sizeof(Job)) as *Job
+    if j == null { return null }
+    j.kind = kind
+    j.row = row
+    j.gen = gen
+    j.d.wrong = -1
+    j.watch = watch.new_watch()
+    return j
+}
+
+fn release_keeper_refs(j: *Job) {
+    if j.seat != null && j.keep != null { keeper.release_seat(j.keep,j.seat); j.seat = null }
+    if j.keep != null { keeper.release_keeper(j.keep); j.keep = null }
+}
+
+fn free_job(j: *Job) {
+    if j == null { return }
+    codec.free_bytes(&j.text)
+    release_keeper_refs(j)
+    watch.close_watch(&j.watch)
+    heap_free(j as *u8)
+}
+
+fn free_list(mut_head: *Job) {
+    var q = mut_head
+    while q != null {
+        let next = q.next
+        q.next = null
+        free_job(q)
+        q = next
+    }
+}
+
+// Takes ownership even if the queue is full.
+fn submit(io: *Io, @consume j: *Job) -> bool {
+    if j == null { return false }
+    if io == null { free_job(j); return false }
+    var old_bytes = codec.Bytes {}
+    mutex_lock(&io.lock)
+    if io.left { mutex_unlock(&io.lock); free_job(j); return false }
+    // Coalesce pending Settings writes so rapid toggles/recent updates never fill the queue.
+    if j.kind == Kind.Settings {
+        var q = io.head
+        while q != null {
+            if q.kind == Kind.Settings {
+                old_bytes = q.text
+                q.text = j.text
+                j.text = codec.Bytes {}
+                mutex_unlock(&io.lock)
+                codec.free_bytes(&old_bytes)
+                free_job(j)
+                return true
+            }
+            q = q.next
+        }
+    }
+    if io.in_flight >= QUEUE { mutex_unlock(&io.lock); free_job(j); return false }
+    j.next = null
+    if io.tail != null { io.tail.next = j } else { io.head = j }
+    io.tail = j
+    io.queued += 1
+    io.in_flight += 1
+    // Count queued jobs too. The first worker may not have started yet.
+    if io.alive < WORKERS && io.in_flight > io.alive && bg.hold(&io.life) {
+        let k = io.alive
+        io.threads[k] = thread_spawn(worker,&io.args[k])
+        if thread_valid(io.threads[k]) { io.started[k] = true; io.alive += 1 }
+        else { bg.done(&io.life) }
+    }
+    let has_worker = io.alive > 0
+    if !has_worker {
+        io.head = null
+        io.tail = null
+        io.queued = 0
+        io.in_flight = 0
+    }
+    cond_notify_one(&io.wake)
+    mutex_unlock(&io.lock)
+    if !has_worker { free_job(j) }
+    return has_worker
+}
+
+// Marks any active non-write job for this tab row as cancelled and drops queued non-write jobs.
+fn cancel_reads(io: *Io, row: i64) {
+    if io == null || row == 0 { return }
+    var dropped: *Job
+    mutex_lock(&io.lock)
+    for k in 0..WORKERS {
+        let a = io.active[k]
+        if a != null && a.row == row && a.kind != Kind.Save && a.kind != Kind.SaveAs {
+            @atomic_store(&a.stop,true,release)
+        }
+    }
+    var prev: *Job
+    var cur = io.head
+    while cur != null {
+        let next = cur.next
+        if cur.row == row && cur.kind != Kind.Save && cur.kind != Kind.SaveAs {
+            if prev != null { prev.next = next } else { io.head = next }
+            if io.tail == cur { io.tail = prev }
+            io.queued -= 1
+            io.in_flight -= 1
+            cur.next = dropped
+            dropped = cur
+        } else {
+            prev = cur
+        }
+        cur = next
+    }
+    mutex_unlock(&io.lock)
+    free_list(dropped)
+}
+
+// Pops the next completed job for the UI thread, or null when empty.
+fn take_done(io: *Io) -> *Job {
+    if io == null { return null }
+    mutex_lock(&io.lock)
+    let j = io.done_head
+    if j != null {
+        io.done_head = j.next
+        if io.done_head == null { io.done_tail = null }
+        j.next = null
+        io.in_flight -= 1
+    }
+    mutex_unlock(&io.lock)
+    return j
+}
+
+// True while any job is queued, executing, or waiting in the done list.
+fn pending(io: *Io) -> bool {
+    if io == null { return false }
+    mutex_lock(&io.lock)
+    let any = io.in_flight > 0
+    mutex_unlock(&io.lock)
+    return any
+}
+
+// Detaches all live workers without blocking; safe to destroy window immediately after.
+fn leave(io: *Io) {
+    if io == null { return }
+    bg.silence(&io.life)
+
+    mutex_lock(&io.lock)
+    io.left = true
+    for k in 0..WORKERS {
+        let a = io.active[k]
+        if a != null { @atomic_store(&a.stop,true,release) }
+    }
+    let pend = io.head
+    io.head = null
+    io.tail = null
+    io.queued = 0
+    let done = io.done_head
+    io.done_head = null
+    io.done_tail = null
+    io.in_flight = 0
+    cond_notify_all(&io.wake)
+    for k in 0..WORKERS {
+        if io.started[k] {
+            let _ = thread_detach(&io.threads[k])
+            io.started[k] = false
+        }
+    }
+    mutex_unlock(&io.lock)
+
+    free_list(pend)
+    free_list(done)
+    bg.release(&io.life)
+}
+
+// ---- Worker side ----
+
+fn row_busy(io: *const Io, row: i64) -> bool {
+    for k in 0..WORKERS {
+        let a = io.active[k]
+        if a != null && a.row == row { return true }
+    }
+    return false
+}
+
+fn find_fallback(path: *const u8, out: *apps.App) {
+    out.id[0] = 0
+    let kind = handlers.local(path)
+    var some: [4]apps.App
+    let n = apps.fitting(&kind,some[..])
+    for &a in some[..n] {
+        if !str_equal(&a.id,about.DESKTOP) { *out = *a; return }
+    }
+}
+
+fn run_job(j: *Job) {
+    match j.kind {
+        Kind.Open => {
+            if doc.behind(&j.path,&j.real) != 0 { j.real = j.path }
+            var s: disk.Info
+            if disk.look(disk.HERE,&j.path,true,&s) == 0 && s.kind == disk.Kind.Folder {
+                j.err = 21
+            } else {
+                var f: doc.Fetched
+                j.err = doc.fetch_stop(&j.path,&f,&j.stop)
+                if j.err == 0 {
+                    j.err = doc.text_of(&f,&j.text)
+                    if j.err == 0 { j.d = f.d; j.real = f.d.real }
+                }
+                codec.free_bytes(&f.raw)
+            }
+            if (j.err == disk.NOT_TEXT || j.err == disk.TOO_LARGE || j.err == 21) && !@atomic_load(&j.stop,acquire) {
+                find_fallback(&j.path,&j.fallback)
+            }
+        }
+        Kind.Watch => { let _ = watch.watch_folder(&j.watch,&j.path) }
+        Kind.Save,Kind.SaveAs => {
+            if j.keep != null && j.seat != null {
+                j.err = keeper.ensure(j.keep,j.seat,&j.d,j.text.at[..j.text.len],j.saved_rev)
+                release_keeper_refs(j)
+            }
+            if j.err == 0 {
+                if j.kind == Kind.Save { j.err = doc.save_bytes(&j.d,j.text.at[..j.text.len],j.over) }
+                else { j.err = doc.save_as_bytes(&j.d,j.text.at[..j.text.len],&j.goal.path,j.goal.replace) }
+            }
+            codec.free_bytes(&j.text)
+        }
+        Kind.Hear => {
+            var f: doc.Fetched
+            j.news = doc.news_with_stop(&j.d,&f,&j.stop)
+            if j.news == doc.News.Changed && !@atomic_load(&j.stop,acquire) {
+                if f.raw.at != null {
+                    if doc.text_of(&f,&j.text) == 0 { j.d = f.d; j.has_text = true }
+                } else {
+                    var f2: doc.Fetched
+                    if doc.fetch_stop(&j.d.path,&f2,&j.stop) == 0 && doc.text_of(&f2,&j.text) == 0 {
+                        j.d = f2.d
+                        j.has_text = true
+                    }
+                    codec.free_bytes(&f2.raw)
+                }
+            }
+            codec.free_bytes(&f.raw)
+        }
+        Kind.Reload => {
+            var f: doc.Fetched
+            j.err = doc.fetch_stop(&j.path,&f,&j.stop)
+            if j.err == 0 {
+                j.err = doc.text_of(&f,&j.text)
+                if j.err == 0 { j.d = f.d }
+            }
+            codec.free_bytes(&f.raw)
+        }
+        Kind.Accept => {
+            j.err = doc.accept_stop(&j.d,&j.stop)
+        }
+        Kind.Settings => {
+            settings.save_bytes(j.text.at[..j.text.len])
+            codec.free_bytes(&j.text)
+        }
+        Kind.Launch => {
+            let one = [&j.path as *const u8]
+            j.launch_ok = apps.launch(&j.fallback.id,one[..])
+        }
+    }
+}
+
+fn worker(arg: *WorkerArg) {
+    let io = arg.io
+    let slot = arg.slot
+    loop {
+        var picked: *Job
+        mutex_lock(&io.lock)
+        loop {
+            if io.left { break }
+            // Find the earliest queued job whose row is not currently active on another worker.
+            var prev: *Job
+            var cur = io.head
+            while cur != null {
+                if !row_busy(io,cur.row) {
+                    if prev != null { prev.next = cur.next } else { io.head = cur.next }
+                    if io.tail == cur { io.tail = prev }
+                    cur.next = null
+                    io.queued -= 1
+                    io.active[slot] = cur
+                    picked = cur
+                    break
+                }
+                prev = cur
+                cur = cur.next
+            }
+            if picked != null { break }
+            cond_wait(&io.wake,&io.lock)
+        }
+        let exiting = io.left
+        mutex_unlock(&io.lock)
+        if exiting || picked == null { break }
+
+        run_job(picked)
+
+        var drop_it = false
+        var notify = false
+        mutex_lock(&io.lock)
+        io.active[slot] = null
+        if io.left {
+            drop_it = true
+        } else if picked.kind == Kind.Settings {
+            // Settings writes need no UI callback.
+            io.in_flight -= 1
+            drop_it = true
+        } else {
+            picked.next = null
+            if io.done_tail != null { io.done_tail.next = picked } else { io.done_head = picked }
+            io.done_tail = picked
+            notify = true
+        }
+        cond_notify_all(&io.wake)
+        mutex_unlock(&io.lock)
+
+        if drop_it { free_job(picked) }
+        while notify {
+            mutex_lock(&io.life.gate)
+            notify = !io.life.left && io.tell != null && !io.tell(io.with)
+            mutex_unlock(&io.life.gate)
+            if notify { os_sleep_ms(20) }
+        }
+    }
+    bg.done(&io.life)
+}

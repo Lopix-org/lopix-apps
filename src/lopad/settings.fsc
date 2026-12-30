@@ -2,6 +2,7 @@
 // line each: a word, a blank, and a number or a whole path.
 import std.mem
 import lopad.about as about
+import lopad.codec as codec
 import lopix.app.kit as kit
 import lopix.config.file as file
 import shared.text as txt
@@ -13,6 +14,8 @@ struct Settings { long: bool, bare: bool, mono: bool, files: [RECENT][PATH]u8, c
 var now: Settings
 var known: bool
 var bytes: [RECENT*(PATH+8)+64]u8
+// Tests: called right before writing settings to disk.
+var write_hook: fn()
 
 fn starts(s: []const u8, with: *const u8) -> bool { return s.len >= str_len(with) && mem_cmp_bytes(s.ptr,with,str_len(with)) == 0 }
 fn read() {
@@ -36,28 +39,57 @@ fn read() {
         }
     }
 }
-fn write() {
-    var path: [PATH]u8
-    if !kit.settings_file(about.ID,"view",path[..]) { return }
-    var t = txt.Text { at:&bytes,room:RECENT*(PATH+8)+64 }
+fn format_into(out: *u8, room: i64) -> i64 {
+    var t = txt.Text { at:out,room:room }
     if now.long { txt.add(&t,"wrap 0\n") }
     if now.bare { txt.add(&t,"numbers 0\n") }
     if now.mono { txt.add(&t,"mono 1\n") }
     for i in 0..now.count { txt.add(&t,"file "); txt.add(&t,&now.files[i]); txt.add(&t,"\n") }
-    let _ = file.atomic_write(&path,bytes[..t.len])
+    return t.len
 }
-// The newest is the first. A name with a new line in it cannot be written here.
-fn opened(path: *const u8) {
+// Pure in-memory snapshot for async writing on an IO worker thread.
+fn snapshot(out: *codec.Bytes) -> bool {
+    *out = codec.Bytes {}
+    let n = format_into(&bytes,RECENT*(PATH+8)+64)
+    let at = codec.new_bytes(n+1)
+    if at == null { return false }
+    if n > 0 { mem_copy_bytes(at,&bytes,n) }
+    out.at = at
+    out.len = n
+    return true
+}
+// Runs on an IO worker thread.
+fn save_bytes(data: []const u8) {
+    if write_hook != null { write_hook() }
+    var path: [PATH]u8
+    if !kit.settings_file(about.ID,"view",path[..]) { return }
+    let _ = file.atomic_write(&path,data)
+}
+fn write() {
+    let n = format_into(&bytes,RECENT*(PATH+8)+64)
+    save_bytes(bytes[..n])
+}
+// Updates the in-memory recent list without touching disk. True when it changed.
+fn opened_mem(path: *const u8) -> bool {
     let n = str_len(path)
-    if n == 0 || n >= PATH { return }
-    for b in path[..n] { if b == '\n' { return } }
+    if n == 0 || n >= PATH { return false }
+    for b in path[..n] { if b == '\n' { return false } }
     var at = 0
     while at < now.count && !str_equal(&now.files[at],path) { at += 1 }
-    if at == 0 && now.count > 0 { return }
+    if at == 0 && now.count > 0 { return false }
     if at == RECENT { at -= 1 }
     if at == now.count { now.count += 1 }
     while at > 0 { mem_copy_bytes(&now.files[at],&now.files[at-1],PATH); at -= 1 }
     mem_copy_bytes(&now.files[0],path,n+1)
-    write()
+    return true
+}
+// The newest is the first. A name with a new line in it cannot be written here.
+fn opened(path: *const u8) {
+    if opened_mem(path) { write() }
+}
+fn forget_mem() -> bool {
+    if now.count == 0 { return false }
+    now.count = 0
+    return true
 }
 fn forget() { now.count = 0; write() }

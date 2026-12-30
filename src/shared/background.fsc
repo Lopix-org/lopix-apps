@@ -1,0 +1,54 @@
+// A window and its workers own one reference each. No borrowed window data
+// beyond a notification. Closing shuts the gate before releasing the window's
+// reference. The last worker frees the private state, even if it returns late.
+// A stuck worker keeps its slot, limiting abandoned work across all windows.
+import std.mem
+import std.os
+import std.sync
+
+const LIMIT = 64
+var living: i64
+struct Life { refs: i64, gate: Mutex, left: bool, data: *void, drop: fn(*void) }
+
+fn init(l: *Life, data: *void, drop: fn(*void)) {
+    l.refs = 1
+    l.data = data
+    l.drop = drop
+}
+fn reserve() -> bool {
+    if @atomic_fetch_add(&living,1,acq_rel) < LIMIT { return true }
+    finished()
+    return false
+}
+fn finished() { let _ = @atomic_fetch_sub(&living,1,release) }
+// Pair with done, also if thread creation failed.
+fn hold(l: *Life) -> bool {
+    if !reserve() { return false }
+    let _ = @atomic_fetch_add(&l.refs,1,relaxed)
+    return true
+}
+fn release(l: *Life) {
+    if @atomic_fetch_sub(&l.refs,1,acq_rel) == 1 { l.drop(l.data) }
+}
+fn done(l: *Life) { release(l); finished() }
+fn notify(l: *Life, tell: fn(*void), data: *void) {
+    mutex_lock(&l.gate)
+    if !l.left && tell != null { tell(data) }
+    mutex_unlock(&l.gate)
+}
+fn silence(l: *Life) {
+    mutex_lock(&l.gate)
+    l.left = true
+    mutex_unlock(&l.gate)
+}
+fn leave(l: *Life) { silence(l); release(l) }
+// Only after the event loop has stopped. Do not tear down the runtime under
+// detached threads. On expiry the caller can end the entire process.
+fn wait_for_all(ms: i64) -> bool {
+    let end = os_clock_ns()+ms*1000000
+    while @atomic_load(&living,acquire) > 0 {
+        if os_clock_ns() >= end { return false }
+        os_sleep_ms(1)
+    }
+    return true
+}

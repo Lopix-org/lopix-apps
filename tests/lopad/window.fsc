@@ -9,6 +9,7 @@ import explorer.world as world
 import help.check as t
 import lopad.codec as codec
 import lopad.document as doc
+import lopad.io as jobs
 import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopad.settings as settings
@@ -49,16 +50,26 @@ fn open() -> bool {
     return true
 }
 fn close() { trial.close(w); window.sweep() }
-fn show(path: *const u8) { window.open_path(m,w,path); window.retitle(m,w); again() }
+// Drains off-thread file I/O jobs until none remain in flight.
+fn drain() {
+    for i in 0..5000 {
+        rounds.messages(&app)
+        if !window.busy(m) { break }
+        os_sleep_ms(1)
+    }
+    rounds.messages(&app)
+    again()
+}
+fn show(path: *const u8) { window.open_path(m,w,path); drain(); window.retitle(m,w); again() }
 fn again() { kit.refresh(w); trial.settle(w) }
-fn press(id: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:1 }; window.act(m as *void,w,&a); again() }
+fn press(id: i64) { let a = kit.Action { kind:kit.ActionKind.Press,id:id,row:1 }; window.act(m as *void,w,&a); drain() }
 fn tab() -> *window.Tab { return window.current(m) }
 fn name(want: *const u8) { let s = &tab().name; t.same(s[..str_len(s)],want,"tab") }
 fn holds(want: *const u8, what: *const u8) { var a = doc.whole(&tab().text); t.same(a.at[..a.len],want,what); if a.at != null { heap_free(a.at) } }
 fn asks(want: *const u8) { let q = trial.question(w); if q == null { t.check(false,want); return }; t.same(q[..str_len(q)],want,"question") }
 fn ban(want: window.Ban, what: *const u8) { t.check(tab().ban == want,what) }
 // What the folder of the file says, without waiting for the kernel.
-fn elsewhere(path: *const u8, s: *const u8) { world.file(path,s); window.hear(m,w,tab()); again() }
+fn elsewhere(path: *const u8, s: *const u8) { world.file(path,s); window.hear(m,w,tab()); drain() }
 fn picture(what: *const u8) {
     if out == null { return }
     var path: [512]u8
@@ -68,10 +79,18 @@ fn picture(what: *const u8) {
     t.check(trial.picture(w,&path),"picture")
 }
 
+// An opening must never read the file on the event thread.
+var read_here: u64
+var inline_reads: i64
+fn count_read() { if thread_id() == read_here { inline_reads += 1 } }
 fn writing() {
+    read_here = thread_id()
+    doc.before_read = count_read
     name("Untitled")
     picture("lopad-empty")
     show(TRAIL); show(BUILD); show(TRAIL)
+    doc.before_read = null
+    t.check(inline_reads == 0,"the window never reads a file on opening")
     t.check(m.count == 2,"the empty text made room, and a file has one tab")
     t.same((&m.title)[..str_len(&m.title)],"Trail notes.txt – Lopad","title")
     text_go_to(&tab().text,8,31)
@@ -86,7 +105,7 @@ fn writing() {
     trial.key(w,'z',CTRL)
     t.check(!window.changed(tab()),"undone, so it is the file again")
     trial.type_text(w,", full"[..])
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(!window.changed(tab()),"saved")
     var i: disk.Info
     t.check(disk.look(disk.HERE,TRAIL,true,&i) == 0 && i.size == str_len(NOTE)+6,"in the file")
@@ -135,7 +154,7 @@ fn finding() {
     t.check(trial.undo(w),"undo of all"); note("2 of 4")
     trial.key(w,ESCAPE,0)
     t.check(!m.finding,"the bar is closed")
-    window.reload(m,tab()); again()
+    let _ = window.reload(m,tab()); drain()
 }
 // Two programs and one file: nothing is lost without a choice.
 fn others() {
@@ -147,28 +166,28 @@ fn others() {
     trial.type_text(w," and mine"[..])
     elsewhere(TRAIL,"from the other again")
     ban(window.Ban.Changed,"both changed")
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(world.has(TRAIL,"from the other again"),"saving does not write over it")
     holds("from the other and mine","and mine is here")
-    trial.click(w,window.Id.Keep,1)
+    trial.click(w,window.Id.Keep,1); drain()
     ban(window.Ban.None,"chosen")
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(world.has(TRAIL,"from the other and mine"),"mine, as I chose")
     trial.type_text(w,"!"[..])
     elsewhere(TRAIL,NOTE)
     text_go_to(&tab().text,8,31)
     picture("lopad-on-disk")
-    trial.click(w,window.Id.Load,1)
+    trial.click(w,window.Id.Load,1); drain()
     holds(NOTE,"theirs")
     trial.key(w,'z',CTRL)
     holds("from the other and mine!","and mine with Undo")
     trial.key(w,'z',CTRL | SHIFT)
     @syscall(87,TRAIL)
-    window.hear(m,w,tab()); again()
+    window.hear(m,w,tab()); drain()
     ban(window.Ban.Gone,"gone")
     t.check(window.must_ask(tab()),"this is the only place where the text is")
     picture("gone")
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(world.has(TRAIL,NOTE),"written again")
 }
 fn trouble() {
@@ -182,12 +201,12 @@ fn trouble() {
     let fd = os_open("/small/rest",OS_O_WRONLY_CREAT_TRUNC,0x1a4)
     if some != null { while os_write(fd,some,65536) > 0 {}; while os_write(fd,some,1) > 0 {}; heap_free(some) }
     let _ = os_close(fd)
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     ban(window.Ban.Failed,"the disk is full")
     t.check(world.has(small,NOTE) && window.changed(tab()),"the old file is whole, the text is here")
     picture("lopad-save-failed")
     @syscall(87,"/small/rest")
-    trial.click(w,window.Id.Again,1)
+    trial.click(w,window.Id.Again,1); drain()
     ban(window.Ban.None,"saved with more room")
     t.check(!world.has(small,NOTE),"the new text")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
@@ -196,10 +215,10 @@ fn trouble() {
     show("/tmp/home/Documents/old.txt")
     text_go_to(&tab().text,1,9)
     trial.type_text(w,"→"[..])
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     ban(window.Ban.Failed,"no arrow in Windows-1252")
     picture("letter")
-    trial.click(w,window.Id.AsUtf8,1)
+    trial.click(w,window.Id.AsUtf8,1); drain()
     t.check(world.has("/tmp/home/Documents/old.txt","café→"),"as UTF-8")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
     // Not a text, a folder, a file that is not there.
@@ -209,7 +228,7 @@ fn trouble() {
     show("/tmp/home/Documents/Demo mix.flac")
     t.check(tab().state == window.State.Failed && tab().error == disk.NOT_TEXT,"music")
     picture("lopad-cannot-open")
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(world.there("/tmp/home/Documents/Demo mix.flac"),"stays")
     trial.click(w,window.Id.CloseTab,1)
     show(DOCS)
@@ -217,7 +236,7 @@ fn trouble() {
     window.leave(m,w,window.Leave.Tab,tab().row); again()
     show("/tmp/home/Documents/New one.txt")
     name("New one.txt")
-    trial.type_text(w,"x"[..]); trial.key(w,'s',CTRL)
+    trial.type_text(w,"x"[..]); trial.key(w,'s',CTRL); drain()
     t.check(world.has("/tmp/home/Documents/New one.txt","x"),"made when it is saved")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
 }
@@ -234,26 +253,26 @@ fn failed_as() {
     trial.type_text(w,"!"[..])
     trial.key(w,'s',CTRL | SHIFT)
     let one = [other as *const u8]
-    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    trial.answer_file(w,kit.FileEnd.Picked,one[..]); drain()
     ban(window.Ban.Failed,"a folder that takes no files")
-    trial.click(w,window.Id.Again,1)
+    trial.click(w,window.Id.Again,1); drain()
     ban(window.Ban.Failed,"still not")
     t.check(world.has(old,"caf\xe9"),"Try again leaves the old file alone")
     // Now a letter that does not fit, and a folder that is still shut.
     trial.type_text(w,"→"[..])
-    trial.click(w,window.Id.Again,1)
+    trial.click(w,window.Id.Again,1); drain()
     t.check(tab().error == disk.UNFIT,"no arrow in Windows-1252")
-    trial.click(w,window.Id.AsUtf8,1)
+    trial.click(w,window.Id.AsUtf8,1); drain()
     t.check(tab().error == disk.DENIED && tab().d.form.encoding == codec.Encoding.Windows,"the encoding stays after an error")
     t.check(world.has(old,"caf\xe9"),"Save as UTF-8 leaves the old file alone")
     world.chmod(shut_,0x1ed)
-    trial.click(w,window.Id.Again,1)
+    trial.click(w,window.Id.Again,1); drain()
     ban(window.Ban.None,"saved")
     t.check(world.has(other,"café!→") && world.has(old,"caf\xe9"),"where it was meant to go")
     name("other.txt")
     // Its own file again: the banner of that is about itself.
     trial.type_text(w,"?"[..])
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     t.check(world.has(other,"café!→?"),"its own file from then on")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
 }
@@ -262,7 +281,7 @@ fn saving_as() {
     trial.type_text(w,"new"[..])
     trial.key(w,'s',CTRL)
     let one = [BUILD as *const u8]
-    t.check(trial.answer_file(w,kit.FileEnd.Picked,one[..]),"where to")
+    t.check(trial.answer_file(w,kit.FileEnd.Picked,one[..]),"where to"); drain()
     asks("Replace “Build notes.txt”?")
     trial.answer(w,0)
     t.check(!world.has(BUILD,"new") && window.changed(tab()),"not over another file")
@@ -273,7 +292,7 @@ fn saving_as() {
     picture("path")
     trial.write(w,window.Id.PanelField,"notes"[..]); trial.submit(w,false)
     t.check(m.wrong != null,"not a whole path")
-    trial.write(w,window.Id.PanelField,"~/Documents/second.txt"[..]); trial.submit(w,false)
+    trial.write(w,window.Id.PanelField,"~/Documents/second.txt"[..]); trial.submit(w,false); drain()
     t.check(world.has("/tmp/home/Documents/second.txt","new"),"saved there")
     name("second.txt")
     // Closing asks, and saving goes on with closing.
@@ -282,7 +301,7 @@ fn saving_as() {
     asks("Save your changes to “second.txt”?")
     trial.answer(w,0)
     t.check(window.changed(tab()),"kept open")
-    trial.key(w,'w',CTRL); trial.answer(w,2)
+    trial.key(w,'w',CTRL); trial.answer(w,2); drain()
     t.check(world.has("/tmp/home/Documents/second.txt","newer") && window.at(m,m.last_row) < 0,"saved and closed")
     t.check(settings.now.count > 2 && str_equal(&settings.now.files[0],"/tmp/home/Documents/second.txt"),"remembered")
 }
@@ -295,7 +314,7 @@ fn meanwhile() {
     trial.key(w,'s',CTRL)
     trial.key(w,'n',CTRL); trial.type_text(w,"text B"[..])
     trial.key(w,'s',CTRL)
-    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    trial.answer_file(w,kit.FileEnd.Picked,one[..]); drain()
     t.check(world.has(a,"text A"),"the name goes to the text it was asked for")
     t.check(window.changed(tab()) && !doc.has_file(&tab().d),"the other one has no name yet")
     // Given up, then written on: that is asked about again.
@@ -307,7 +326,7 @@ fn meanwhile() {
     window.select(m,w,window.at(m,row)); again()
     trial.type_text(w,"2"[..])
     let two = ["/tmp/home/Documents/b.txt" as *const u8]
-    trial.answer_file(w,kit.FileEnd.Picked,two[..])
+    trial.answer_file(w,kit.FileEnd.Picked,two[..]); drain()
     t.check(world.has("/tmp/home/Documents/b.txt","text B") && !m.over,"saved, and the window stays")
     asks("Save your changes to “a.txt”?"); trial.answer(w,0)
     let i = window.at(m,row)
@@ -329,7 +348,7 @@ fn escaped() {
     t.check(!kit.panel_open(w,window.Id.Panel),"closed")
     t.check(window.must_ask(m.tabs[window.at(m,row)]),"nothing is given up any more")
     trial.key(w,'s',CTRL)
-    trial.answer_file(w,kit.FileEnd.Picked,one[..])
+    trial.answer_file(w,kit.FileEnd.Picked,one[..]); drain()
     t.check(world.has("/tmp/home/Documents/c.txt","text C") && !m.over && trial.question(w) == null,"saving does not close")
     window.leave(m,w,window.Leave.Tab,tab().row); again()
     window.leave(m,w,window.Leave.Tab,row); again(); trial.answer(w,1)
@@ -350,7 +369,7 @@ fn crash() {
     ban(window.Ban.Back,"back"); t.check(window.changed(tab()),"and still not saved")
     text_go_to(&tab().text,8,32)
     picture("lopad-restored")
-    trial.click(w,window.Id.Discard,1)
+    trial.click(w,window.Id.Discard,1); drain()
     holds(NOTE,"the file"); ban(window.Ban.None,"no message")
     trial.type_text(w,"s"[..])
     picture("lopad-changed-again")
@@ -371,7 +390,11 @@ var here: u64
 var shut: bool
 var held: bool
 var mine: i64
+var ui_disk_ops: i64
+var save_shut: bool
+var save_held: bool
 var safe: bool
+fn note_ui_io() { if thread_id() == here { let _ = @atomic_fetch_add(&ui_disk_ops,1,seq_cst) } }
 fn drive(s: rescue.Step) {
     // Else a window that writes itself would never end.
     if thread_id() == here { mine += 1; return }
@@ -380,13 +403,25 @@ fn drive(s: rescue.Step) {
     while @atomic_load(&shut,seq_cst) { os_sleep_ms(1) }
     @atomic_store(&held,false,seq_cst)
 }
+fn hold_save_rename() {
+    if thread_id() == here { let _ = @atomic_fetch_add(&ui_disk_ops,1,seq_cst); return }
+    if !@atomic_load(&save_shut,seq_cst) { return }
+    @atomic_store(&save_held,true,seq_cst)
+    while @atomic_load(&save_shut,seq_cst) { os_sleep_ms(1) }
+    @atomic_store(&save_held,false,seq_cst)
+}
 fn hangs() {
     for i in 0..5000 { if @atomic_load(&held,seq_cst) { return }; os_sleep_ms(1) }
     t.check(false,"the drive hangs")
 }
+fn save_hangs() {
+    for i in 0..5000 { if @atomic_load(&save_held,seq_cst) { return }; os_sleep_ms(1) }
+    t.check(false,"the save hangs")
+}
 fn let_go(x: *void) -> *void { os_sleep_ms(50); @atomic_store(&shut,false,seq_cst); return null }
 // Just before the old file goes: is the whole new text in a copy on the drive?
 fn before_file() {
+    if thread_id() == here { let _ = @atomic_fetch_add(&ui_disk_ops,1,seq_cst) }
     var path: [200]u8
     var p = txt.Text { at:&path,room:200 }
     txt.add(&p,"/tmp/home/.local/state/org.lopix.Lopad/unsaved/"); txt.add(&p,&tab().copy.copy.name); txt.add(&p,".copy")
@@ -399,7 +434,6 @@ fn slow_drive() {
     let path = "/tmp/home/Documents/slow.txt"
     world.file(path,"")
     show(path)
-    here = thread_id()
     rescue.before = drive
     // Typing goes on while a copy is written.
     mine = 0
@@ -413,24 +447,43 @@ fn slow_drive() {
     trial.type_text(w,"c"[..])
     holds("abc","typed while the drive hangs")
     t.check(mine == 0 && @atomic_load(&shut,seq_cst),"and nothing waited")
-    // Saving waits, then the old file goes.
+    // Saving starts off the UI thread, waits for the copy on the worker, then renames.
     doc.before_rename = before_file
-    var other = thread_spawn_raw(let_go,null)
     trial.key(w,'s',CTRL)
+    t.check(tab().saving && @atomic_load(&shut,seq_cst),"saving does not block the window thread")
+    var other = thread_spawn_raw(let_go,null)
+    drain()
     let _ = thread_join(&other)
     doc.before_rename = null
     t.check(safe,"the text was in a copy before the file was touched")
     t.check(world.has(path,"abc") && !window.changed(tab()),"saved")
+    // Further typing while a save is in flight is kept and marked as not saved.
+    @atomic_store(&save_shut,true,seq_cst)
+    doc.before_rename = hold_save_rename
+    trial.type_text(w,"1"[..])
+    trial.key(w,'s',CTRL)
+    save_hangs()
+    t.check(tab().saving,"save is in flight")
+    trial.type_text(w,"23"[..])
+    holds("abc123","typed while saving")
+    @atomic_store(&save_shut,false,seq_cst)
+    drain()
+    doc.before_rename = null
+    holds("abc123","edits made during save are kept")
+    t.check(window.changed(tab()) && window.must_ask(tab()),"edits made during save remain unsaved")
+    t.check(world.has(path,"abc1"),"the file has the snapshot saved before further typing")
+    trial.key(w,'s',CTRL); drain()
+    t.check(world.has(path,"abc123") && !window.changed(tab()),"saving again writes the later edits")
     // A copy that is there already is not written again.
-    t.check(keeper.settle(&m.keep,tab().copy) == 0,"calm")
-    world.file(path,"ab"); window.hear(m,w,tab()); again()
+    t.check(keeper.settle(m.keep,tab().copy) == 0,"calm")
+    world.file(path,"ab"); window.hear(m,w,tab()); drain()
     text_go_to(&tab().text,1,9)
     trial.type_text(w,"c"[..]); trial.ring(w,window.Id.KeepCopies)
-    t.check(keeper.settle(&m.keep,tab().copy) == 0,"the copy is there")
+    t.check(keeper.settle(m.keep,tab().copy) == 0,"the copy is there")
     mine = 0
     safe = false
     doc.before_rename = before_file
-    trial.key(w,'s',CTRL)
+    trial.key(w,'s',CTRL); drain()
     doc.before_rename = null
     t.check(safe && mine == 0 && world.has(path,"abc") && !window.changed(tab()),"saved with one copy")
     // Undone to what is saved, while a copy is written.
@@ -440,7 +493,7 @@ fn slow_drive() {
     t.check(!window.changed(tab()) && @atomic_load(&shut,seq_cst),"undone, and nothing waited")
     @atomic_store(&shut,false,seq_cst)
     // A copy that cannot be written. The thread says so.
-    t.check(keeper.settle(&m.keep,tab().copy) == 0 && !m.told,"no trouble until now")
+    t.check(keeper.settle(m.keep,tab().copy) == 0 && !m.told,"no trouble until now")
     let _ = env_set("XDG_STATE_HOME","/proc")
     trial.type_text(w,"e"[..]); trial.ring(w,window.Id.KeepCopies)
     for i in 0..5000 { if m.told { break }; rounds.messages(&app); os_sleep_ms(1) }
@@ -462,7 +515,79 @@ fn slow_drive() {
     t.check(m.count == 1,"it is back")
     holds(last.at,"with the last letter")
     heap_free(last.at)
-    trial.click(w,window.Id.Discard,1)
+    trial.click(w,window.Id.Discard,1); drain()
+}
+// The old destination is deliberately held just before the last identity check.
+fn hanging_close() {
+    let path = "/tmp/home/Documents/hanging.txt"
+    world.file(path,"")
+    show(path)
+    trial.type_text(w,"saved snapshot"[..])
+    doc.before_rename = hold_save_rename
+    @atomic_store(&save_shut,true,seq_cst)
+    trial.key(w,'s',CTRL)
+    save_hangs()
+    trial.type_text(w,", latest"[..])
+    rescue.before = drive
+    @atomic_store(&shut,true,seq_cst)
+    t.check(!window.closing(m as *void,w),"close is deferred until the local copy settles")
+    hangs()
+    t.check(!m.over && !w.done,"a stalled local copy vetoes closing")
+    trial.type_text(w,"!"[..])
+    @atomic_store(&shut,false,seq_cst)
+    for i in 0..5000 {
+        if m.over { break }
+        let _ = trial.ring(w,window.Id.CheckClose)
+        os_sleep_ms(1)
+    }
+    t.check(m.over && @atomic_load(&save_held,seq_cst),"close with a durable copy while the save is still blocked")
+    close()
+    rescue.before = null
+    var copies: [4]rescue.Left
+    t.check(rescue.left(copies[..]) == 1,"recovery file unlocked before the destination answers")
+    @atomic_store(&save_shut,false,seq_cst)
+    t.check(jobs.wait_for_all(5000),"old worker retires without using the closed window")
+    doc.before_rename = null
+    if !open() { return }
+    holds("saved snapshot, latest!","the newest edit survived closing before the save returned")
+    t.check(window.changed(tab()),"restored text has not been saved")
+    trial.click(w,window.Id.Discard,1); drain()
+}
+fn competing() {
+    let path = "/tmp/home/Documents/both.txt"
+    world.file(path,"")
+    show(path)
+    var app2: kit.App
+    let other = window.new_model()
+    if other == null { t.check(false,"second model"); return }
+    var p = window.program()
+    p.style = &style
+    let second = trial.open(&app2,&p,other,960,680)
+    if second == null { window.free_model(other); t.check(false,"second window"); return }
+    window.open_path(other,second,path)
+    for i in 0..5000 { rounds.messages(&app2); if !window.busy(other) { break }; os_sleep_ms(1) }
+    kit.refresh(second); trial.settle(second)
+    trial.type_text(second,"theirs"[..])
+    trial.type_text(w,"mine"[..])
+    doc.before_rename = hold_save_rename
+    @atomic_store(&save_shut,true,seq_cst)
+    trial.key(w,'s',CTRL)
+    save_hangs()
+    trial.type_text(w," too"[..])
+    trial.key(second,'s',CTRL)
+    for i in 0..5000 { rounds.messages(&app2); if !window.busy(other) { break }; os_sleep_ms(1) }
+    let b = window.current(other)
+    t.check(b != null && b.ban == window.Ban.Changed && window.changed(b),"second writer cannot overwrite a pending save")
+    world.file(path,"external")
+    @atomic_store(&save_shut,false,seq_cst)
+    drain()
+    doc.before_rename = null
+    t.check(tab().ban == window.Ban.Changed && window.changed(tab()) && world.has(path,"external"),"late failure preserves the other writer")
+    holds("mine too","late failure keeps all edits")
+    window.leave(other,second,window.Leave.Window,0)
+    trial.answer(second,1)
+    trial.close(second)
+    window.sweep()
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     var light = false
@@ -472,6 +597,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
     world.folder(DOCS)
     world.file(TRAIL,NOTE)
     world.file(BUILD,"make\nmake install\n")
+    here = thread_id()
+    doc.io_hook = note_ui_io
+    settings.write_hook = note_ui_io
     if !open() { return 1 }
     writing()
     finding()
@@ -483,6 +611,11 @@ fn main(argc: i64, argv: **u8) -> i64 {
     escaped()
     crash()
     slow_drive()
+    hanging_close()
+    competing()
+    t.check(@atomic_load(&ui_disk_ops,seq_cst) == 0,"zero disk or settings I/O on the window thread")
+    doc.io_hook = null
+    settings.write_hook = null
     close()
     return t.result()
 }

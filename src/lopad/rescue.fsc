@@ -71,6 +71,11 @@ fn take_lock(dir: i64, name: *const u8, make: bool) -> i64 {
     return fd
 }
 
+fn make_head(d: *const doc.Document, len: i64) -> Head {
+    var h = Head { size:sizeof(Head),len:len,at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
+    mem_copy_bytes(&h.magic,"lopad 1\n",8)
+    return h
+}
 // The text as it is now. Touches no file. For codec.free_bytes after put.
 fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
     *s = Snap {}
@@ -79,12 +84,12 @@ fn take(d: *const doc.Document, t: *const TextState, s: *Snap) -> i64 {
     s.text = doc.whole(t)
     s.revision = t.revision
     if s.text.at == null { return disk.NO_MEMORY }
-    s.head = Head { size:sizeof(Head),len:s.text.len,at:now(),known:d.known,mark:d.mark,form:d.form,path:d.path }
-    mem_copy_bytes(&s.head.magic,"lopad 1\n",8)
+    s.head = make_head(d,s.text.len)
     return 0
 }
 // Writes it, and waits for the drive. Replaces the copy of before only when it is complete.
-fn put(c: *Copy, s: *Snap) -> i64 {
+fn put(c: *Copy, s: *Snap) -> i64 { return put_bytes(c,&s.head,s.text.at[..s.text.len],s.revision) }
+fn put_bytes(c: *Copy, head: *Head, text: []const u8, revision: i64) -> i64 {
     at_step(Step.Write)
     c.revision = 0
     let dir = folder()
@@ -99,8 +104,7 @@ fn put(c: *Copy, s: *Snap) -> i64 {
         if fd < 0 { return -fd }
         c.lock = fd
     }
-    let text = s.text.at[..s.text.len]
-    s.head.sum = codec.mark_of(text)
+    head.sum = codec.mark_of(text)
     var part: [48]u8
     var name: [48]u8
     file_name(&c.name,".part",&part)
@@ -108,24 +112,23 @@ fn put(c: *Copy, s: *Snap) -> i64 {
     disk.remove(dir,&part,false)
     let fd = disk.new_file(dir,&part,0x180)
     if fd < 0 { return -fd }
-    var e = whole_write(fd,((&s.head) as *const u8)[..sizeof(Head)])
+    var e = whole_write(fd,(head as *const u8)[..sizeof(Head)])
     if e == 0 { e = whole_write(fd,text) }
     at_step(Step.Settle)
     if e == 0 { e = -disk.settle_file(fd) }
     at_step(Step.Rename)
     if e == 0 { e = -disk.rename_over(dir,&part,dir,&name) }
-    if e == 0 && disk.look_at(fd,&c.file) == 0 { c.revision = s.revision; c.head = s.head }
+    if e == 0 { e = -disk.settle_file(dir) }
+    if e == 0 { e = -disk.look_at(fd,&c.file) }
+    if e == 0 { c.revision = revision; c.head = *head }
     disk.shut(fd)
     if e != 0 { disk.remove(dir,&part,false) }
     at_step(Step.Done)
     return e
 }
-// Whether put wrote this text for this document, and nobody touched the file since.
-fn holds(c: *const Copy, d: *const doc.Document, t: *const TextState) -> bool {
-    let h = &c.head
-    if c.lock == 0 || c.revision == 0 || c.revision != t.revision || h.len != text_size(t) { return false }
-    if h.mark != d.mark || h.form.encoding != d.form.encoding || h.form.mark != d.form.mark || !str_equal(&h.path,&d.path) { return false }
-    if !disk.same_file(&h.known,&d.known) || h.known.size != d.known.size || h.known.changed != d.known.changed { return false }
+// Whether the .copy file on disk is still the one recorded in c.
+fn file_intact(c: *const Copy) -> bool {
+    if c.lock == 0 { return false }
     let dir = folder()
     if dir < 0 { return false }
     defer { let _ = disk.shut(dir) }
@@ -135,6 +138,18 @@ fn holds(c: *const Copy, d: *const doc.Document, t: *const TextState) -> bool {
     let f = &c.file
     return disk.look(dir,&name,false,&now) == 0 && now.kind == disk.Kind.File && disk.same_file(&now,f) &&
         now.size == f.size && now.changed == f.changed && now.touched == f.touched
+}
+// Whether put wrote this revision/length for this document, and nobody touched the file since.
+fn holds_snap(c: *const Copy, d: *const doc.Document, revision: i64, len: i64) -> bool {
+    let h = &c.head
+    if c.lock == 0 || c.revision == 0 || c.revision != revision || h.len != len { return false }
+    if h.mark != d.mark || h.form.encoding != d.form.encoding || h.form.mark != d.form.mark || !str_equal(&h.path,&d.path) { return false }
+    if !disk.same_file(&h.known,&d.known) || h.known.size != d.known.size || h.known.changed != d.known.changed { return false }
+    return file_intact(c)
+}
+// Whether put wrote this text for this document, and nobody touched the file since.
+fn holds(c: *const Copy, d: *const doc.Document, t: *const TextState) -> bool {
+    return holds_snap(c,d,t.revision,text_size(t))
 }
 // Both at once.
 fn keep(c: *Copy, d: *const doc.Document, t: *const TextState) -> i64 {
@@ -256,9 +271,8 @@ fn load(dir: i64, q: *const Left, d: *doc.Document, t: *TextState) -> i64 {
     // It is not what the file has.
     t.saved = -1
     *d = doc.Document { path:h.path,known:h.known,mark:h.mark,form:h.form,lines:codec.line_ends(at[..n]),wrong:-1 }
-    if d.path[0] != 0 {
-        if doc.behind(&d.path,&d.real) != 0 { d.real = d.path }
-        d.locked = @syscall(269,disk.HERE,&d.real,2) == -disk.DENIED
-    }
+    // Recovery must work even if the original drive no longer answers.
+    // Saving resolves links anew and checks the original identity and contents.
+    d.real = d.path
     return 0
 }

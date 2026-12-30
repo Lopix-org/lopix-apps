@@ -2,6 +2,8 @@
 import std.io
 import std.mem
 import lopad.about as about
+import lopad.document as doc
+import lopad.io as jobs
 import lopad.window as window
 import lopix.app.kit as kit
 
@@ -20,7 +22,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let p = window.program()
     let code = kit.run(&p,m,(argv as **const u8)[from..argc])
     // A second start only handed its files over.
-    if window.left != m { heap_free(m as *u8) }
+    if window.left != m { window.free_model(m) }
     window.sweep()
+    if !jobs.wait_for_all(2000) { doc.finish_writes(); @syscall(231,code) }
     return code
 }

@@ -2,10 +2,12 @@
 // lopad.document, copies of unsaved text lopad.keeper and lopad.rescue.
 import std.math
 import std.mem
+import std.os
 import std.env
 import lopad.about as about
 import lopad.codec as codec
 import lopad.document as doc
+import lopad.io as io
 import lopad.keeper as keeper
 import lopad.rescue as rescue
 import lopad.says as says
@@ -15,7 +17,6 @@ import lopix.app.layouts as layouts
 import lopix.app.rules as rules
 import lopix.draw.canvas
 import lopix.draw.icons as icons
-import lopix.files.handlers as handlers
 import lopix.ui.commands as strip
 import lopix.ui.edit
 import lopix.ui.fields as fields
@@ -42,14 +43,14 @@ enum Id {
     // The panel for a line or a path.
     Panel, PanelHead, PanelField, PanelDone, PanelCancel,
     // Questions, files, timers, descriptors.
-    Closing, Replacing, Opening, Saving, KeepCopies, Look, Folder,
+    Closing, Replacing, Opening, Saving, KeepCopies, CheckClose, IoDone, Look, Folder,
     NextKey, BackKey, CloseKey,
 }
 enum State { Text, Failed }
 // What the message above the text says.
 enum Ban { None, Changed, Gone, Failed, Back }
 // Where a text was meant to go under another name, whether over a file, and in which encoding.
-struct Goal { path: [doc.PATH]u8, replace: bool, form: codec.Form }
+type Goal = io.Goal
 struct Tab {
     row: i64, state: State, error: i64, ban: Ban,
     // The other name that Failed is about. Empty: its own file.
@@ -59,7 +60,13 @@ struct Tab {
     // Since when it has changes, in seconds, and whether the copy is older than they are.
     since: i64, fresh: bool,
     // The person said that the changes may go.
-    given_up: bool,
+    given_up: bool, close_rev: i64,
+    // Off-thread file I/O tracking for this tab.
+    op_gen: i64, save_gen: i64, hear_gen: i64,
+    loading: bool, saving: bool, save_rev: i64, save_again: bool, save_again_over: bool,
+    hearing: bool, hear_again: bool,
+    // First non-Lopad app for a failed file, discovered off the UI thread.
+    fallback: apps.App,
 }
 enum Leave { None, Tab, Rest, Window }
 enum Panel { Line, Open, Save }
@@ -76,9 +83,9 @@ struct Model {
     // The panel for a name is open.
     asking: bool,
     // Everything was saved or given up, so no copy is needed any more.
-    over: bool, told: bool, keep: keeper.Keeper,
-    watch: watch.Watch, watched: [doc.PATH]u8,
-    title: [1100]u8, app: apps.App, app_for: i64,
+    over: bool, told: bool, keep: *keeper.Keeper, io: *io.Io,
+    watch: watch.Watch, watch_gen: i64, watched: [doc.PATH]u8,
+    title: [1100]u8,
 }
 
 fn program() -> kit.Program {
@@ -86,19 +93,31 @@ fn program() -> kit.Program {
 }
 fn new_model() -> *Model {
     let m = heap_alloc_zeroed(sizeof(Model)) as *Model
-    if m != null { m.watch = watch.new_watch() }
+    if m == null { return null }
+    m.keep = keeper.new_keeper()
+    if m.keep == null { heap_free(m as *u8); return null }
+    m.watch = watch.new_watch()
     return m
+}
+fn free_model(m: *Model) {
+    if m == null { return }
+    if m.io != null { io.leave(m.io); m.io = null }
+    if m.keep != null { keeper.release_keeper(m.keep); m.keep = null }
+    watch.close_watch(&m.watch)
+    heap_free(m as *u8)
 }
 // The kit may look at a model until its window is gone.
 var left: *Model
-fn sweep() { if left != null { heap_free(left as *u8); left = null } }
+fn sweep() { if left != null { free_model(left); left = null } }
+// True while any off-thread file I/O job is still in flight or waiting to be applied.
+fn busy(m: *const Model) -> bool { return m != null && io.pending(m.io) }
 
 fn at(m: *const Model, row: i64) -> i64 { for i in 0..m.count { if m.tabs[i].row == row { return i } }; return -1 }
 fn current(m: *const Model) -> *Tab { if m.now < 0 || m.now >= m.count { return null }; return m.tabs[m.now] }
 fn changed(t: *const Tab) -> bool { return t.state == State.Text && text_unsaved(&t.text) }
 // Nothing would be lost: an empty text without a file does not count.
 fn must_ask(t: *const Tab) -> bool { return changed(t) && !t.given_up && (doc.has_file(&t.d) || text_size(&t.text) > 0) }
-fn untouched(t: *const Tab) -> bool { return t.state == State.Text && !doc.has_file(&t.d) && text_size(&t.text) == 0 && !text_can_undo(&t.text) }
+fn untouched(t: *const Tab) -> bool { return t.state == State.Text && !t.loading && !t.saving && !doc.has_file(&t.d) && text_size(&t.text) == 0 && !text_can_undo(&t.text) }
 fn seconds() -> i64 { return words.or_now(0)/1000000000 }
 
 // ---- What is in the window ----
@@ -131,7 +150,7 @@ fn view(data: *void, w: *kit.Window) {
     layouts.status(w,Id.Status,&room,kit.text(w,line[..out.len]),ends[from..])
     // A little air above the first line.
     layouts.ground(w,kit.cut_top(w,&room,8),layouts.Ground { tone:layouts.Tone.Deep })
-    let spec = TextSpec { name:"Text",wrap:!settings.now.long,numbers:!settings.now.bare,mono:settings.now.mono,bare:true }
+    let spec = TextSpec { name:"Text",wrap:!settings.now.long,numbers:!settings.now.bare,mono:settings.now.mono,read_only:t.loading,bare:true }
     kit.text_area(w,Id.Text,room,&spec,&t.text)
 }
 fn tab_row(m: *Model, w: *kit.Window, room: *Box) {
@@ -153,7 +172,7 @@ fn tab_row(m: *Model, w: *kit.Window, room: *Box) {
     let line = layouts.TabRow { id:Id.Tabs,name:"Tabs",tabs:tabs,selected:row,new_id:Id.NewTab,new_name:"New text",commands:bar[..] }
     layouts.tabs(w,room,&line)
 }
-fn may_save(t: *const Tab) -> bool { return t != null && t.state == State.Text && (text_unsaved(&t.text) || (!doc.has_file(&t.d) && text_size(&t.text) > 0)) }
+fn may_save(t: *const Tab) -> bool { return t != null && t.state == State.Text && !t.loading && (text_unsaved(&t.text) || (!doc.has_file(&t.d) && text_size(&t.text) > 0)) }
 fn find_bar(m: *Model, w: *kit.Window, t: *Tab) -> layouts.Find {
     var f = layouts.Find { id:Id.Find,text:&m.find,exact:m.exact }
     if m.replacing { f.with = &m.with }
@@ -243,21 +262,10 @@ fn nothing(m: *Model, w: *kit.Window, room: Box, t: *Tab) {
     var n = 2
     if t.error == disk.NOT_TEXT || t.error == disk.TOO_LARGE || t.error == 21 {
         n = 1
-        find_app(m,t)
-        if m.app.id[0] != 0 { buttons[1] = layouts.Button { id:Id.With,name:layouts.join(w,"Open with ",&m.app.name),primary:true }; n = 2 }
+        if t.fallback.id[0] != 0 { buttons[1] = layouts.Button { id:Id.With,name:layouts.join(w,"Open with ",&t.fallback.name),primary:true }; n = 2 }
     }
     s.buttons = buttons[..n]
     layouts.screen(w,room,&s)
-}
-// The first program for this file that is not Lopad.
-fn find_app(m: *Model, t: *const Tab) {
-    if m.app_for == t.row { return }
-    m.app_for = t.row
-    m.app.id[0] = 0
-    let kind = handlers.local(&t.d.path)
-    var some: [4]apps.App
-    let n = apps.fitting(&kind,some[..])
-    for &a in some[..n] { if !str_equal(&a.id,about.DESKTOP) { m.app = *a; return } }
 }
 fn keys(w: *kit.Window) {
     let ctrl = strip.COMMAND_CTRL
@@ -346,46 +354,75 @@ fn drop_tab(m: *Model, w: *kit.Window, row: i64) {
     let i = at(m,row)
     if i < 0 { return }
     let t = m.tabs[i]
-    keeper.drop(&m.keep,t.copy)
+    io.cancel_reads(m.io,row)
+    if !t.saving { keeper.drop(m.keep,t.copy) }
     for k in i..m.count-1 { m.tabs[k] = m.tabs[k+1] }
     m.count -= 1
     free_tab(m,t)
     if m.count == 0 { m.over = true; kit.close_now(w); return }
     if m.now > i || m.now == m.count { select(m,w,m.now-1) } else if m.now == i { select(m,w,i) }
 }
-fn free_tab(m: *Model, t: *Tab) { keeper.retire(&m.keep,t.copy); text_close(&t.text); heap_free(t as *u8) }
+fn free_tab(m: *Model, t: *Tab) { keeper.retire(m.keep,t.copy); text_close(&t.text); heap_free(t as *u8) }
 fn add_untitled(m: *Model, w: *kit.Window) { if new_tab(m,w) != null { select(m,w,m.count-1) } }
+
+// ---- Settings (off UI thread) ----
+
+fn write_settings(m: *Model) {
+    let j = io.new_job(io.Kind.Settings,0,0)
+    if j == null { return }
+    if !settings.snapshot(&j.text) { io.free_job(j); return }
+    let _ = io.submit(m.io,j)
+}
+fn record_opened(m: *Model, path: *const u8) {
+    if settings.opened_mem(path) { write_settings(m) }
+}
 
 // ---- Opening ----
 
 fn open_path(m: *Model, w: *kit.Window, path: *const u8) {
-    var real: [doc.PATH]u8
-    if doc.behind(path,&real) != 0 { real[0] = 0 }
     for i, t in m.tabs[..m.count] {
-        if str_equal(&t.d.path,path) || (real[0] != 0 && str_equal(&t.d.real,&real)) { select(m,w,i); return }
+        if str_equal(&t.d.path,path) || (t.d.real[0] != 0 && str_equal(&t.d.real,path)) { select(m,w,i); return }
     }
     var t = current(m)
     if t == null || !untouched(t) { t = new_tab(m,w) }
     if t == null { return }
-    load(t,path)
-    if t.state == State.Text && t.d.known.ino != 0 { settings.opened(&t.d.path) }
+    load_tab(m,t,path)
     select(m,w,at(m,t.row))
 }
-// The file into this tab. One that is not there is a new text with this name.
-fn load(t: *Tab, path: *const u8) {
-    var s: disk.Info
+// Starts reading the file into this tab on an IO worker thread.
+fn load_tab(m: *Model, t: *Tab, path: *const u8) {
+    io.cancel_reads(m.io,t.row)
+    t.hear_gen += 1
+    t.hearing = false
+    t.op_gen += 1
     t.ban = Ban.None
     t.error = 0
-    if disk.look(disk.HERE,path,true,&s) == 0 && s.kind == disk.Kind.Folder { t.error = 21 }
-    else { t.error = doc.open(&t.d,&t.text,path) }
     t.state = State.Text
-    if t.error != 0 {
-        t.d = doc.Document { wrong:-1 }
-        doc.set_path(&t.d.path,path)
-        if doc.behind(path,&t.d.real) != 0 { t.d.real = t.d.path }
-        if t.error == disk.NOT_THERE { t.error = 0 } else { t.state = State.Failed }
+    t.loading = true
+    t.fallback.id[0] = 0
+    t.d = doc.Document { wrong:-1 }
+    if !doc.set_path(&t.d.path,path) {
+        t.loading = false
+        t.state = State.Failed
+        t.error = disk.BAD_NAME
+        rename(t)
+        return
     }
+    t.d.real = t.d.path
     rename(t)
+    let j = io.new_job(io.Kind.Open,t.row,t.op_gen)
+    if j == null {
+        t.loading = false
+        t.state = State.Failed
+        t.error = disk.NO_MEMORY
+        return
+    }
+    j.path = t.d.path
+    if !io.submit(m.io,j) {
+        t.loading = false
+        t.state = State.Failed
+        t.error = disk.NO_MEMORY
+    }
 }
 fn ask_open(m: *Model, w: *kit.Window) {
     let t = current(m)
@@ -402,26 +439,83 @@ fn folder_of(t: *const Tab, out: *names.Path) -> *const u8 {
 
 // ---- Saving ----
 
-// False when it is not saved yet: an error, or a question that came up.
+// Starts an async save. Returns true when a save is in flight, false when it could not start
+// (or a Save As dialog was opened instead).
 fn save(m: *Model, w: *kit.Window, t: *Tab, over: bool) -> bool {
-    if t.state != State.Text { return false }
-    if !doc.has_file(&t.d) { ask_save_as(m,w,t); return false }
-    // For a power cut while the old file itself is written.
-    if !keeper.holds(&m.keep,t.copy,&t.d,&t.text) { let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true) }
-    return saved(m,w,t,doc.save(&t.d,&t.text,over))
+    return save_with_form(m,w,t,over,t.d.form)
 }
-fn saved(m: *Model, w: *kit.Window, t: *Tab, e: i64) -> bool {
-    t.goal.path[0] = 0
-    if e == disk.CHANGED { t.ban = Ban.Changed; return false }
-    if e != 0 { t.ban = Ban.Failed; t.error = e; return false }
-    t.ban = Ban.None
-    t.since = 0
-    t.fresh = false
-    keeper.drop(&m.keep,t.copy)
-    rename(t)
-    settings.opened(&t.d.path)
-    follow(m,w)
+fn save_with_form(m: *Model, w: *kit.Window, t: *Tab, over: bool, form: codec.Form) -> bool {
+    if t.state != State.Text || t.loading { return false }
+    if !t.saving && !doc.has_file(&t.d) { ask_save_as(m,w,t); return false }
+    if t.saving {
+        if t.text.revision != t.save_rev || over || form.encoding != t.d.form.encoding || form.mark != t.d.form.mark {
+            t.save_again = true
+            t.save_again_over = t.save_again_over || over
+        }
+        return true
+    }
+    // Seal the current undo step so further typing while saving cannot merge into it.
+    t.text.sealed = true
+    let rev = t.text.revision
+    var bytes = doc.whole(&t.text)
+    if bytes.at == null {
+        t.goal.path[0] = 0
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        stop_leaving(m)
+        return false
+    }
+    t.op_gen += 1
+    t.save_gen += 1
+    let j = io.new_job(io.Kind.Save,t.row,t.save_gen)
+    if j == null {
+        codec.free_bytes(&bytes)
+        t.goal.path[0] = 0
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        stop_leaving(m)
+        return false
+    }
+    j.d = t.d
+    j.d.form = form
+    j.text = bytes
+    j.saved_rev = rev
+    j.over = over
+    keeper.hold_keeper(m.keep)
+    keeper.hold_seat(m.keep,t.copy)
+    j.keep = m.keep
+    j.seat = t.copy
+    if !io.submit(m.io,j) {
+        t.goal.path[0] = 0
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        stop_leaving(m)
+        return false
+    }
+    t.saving = true
+    t.save_rev = rev
+    t.save_again = false
+    t.save_again_over = false
     return true
+}
+fn on_save_ok(m: *Model, w: *kit.Window, t: *Tab, next: *const doc.Document, saved_rev: i64) {
+    t.d = *next
+    t.goal.path[0] = 0
+    t.ban = Ban.None
+    if t.text.revision == saved_rev {
+        text_saved(&t.text)
+        t.since = 0
+        t.fresh = false
+        keeper.drop(m.keep,t.copy)
+    } else {
+        // User kept typing while the file was being saved: keep edits and mark as unsaved.
+        t.text.saved = -1
+        if t.since == 0 { t.since = seconds() }
+        if !t.fresh { t.fresh = true; kit.after(w,Id.KeepCopies,2000+text_size(&t.text)/20000) }
+    }
+    rename(t)
+    record_opened(m,&t.d.path)
+    if current(m) == t { follow(m,w) }
 }
 fn ask_save_as(m: *Model, w: *kit.Window, t: *Tab) {
     var folder: names.Path
@@ -440,36 +534,60 @@ fn last_part(path: *const u8) -> *const u8 {
 fn save_to(m: *Model, w: *kit.Window, path: *const u8) {
     let i = at(m,m.naming)
     if i < 0 { stop_leaving(m); return }
-    var goal = Goal { form:m.tabs[i].d.form }
+    var goal = io.Goal { form:m.tabs[i].d.form }
     doc.set_path(&goal.path,path)
     save_as(m,w,m.tabs[i],&goal)
 }
 fn save_as(m: *Model, w: *kit.Window, t: *Tab, goal: *const Goal) {
+    if t.state != State.Text || t.loading { stop_leaving(m); return }
     let path = &goal.path
     // Its own file is not another one.
-    if str_equal(&t.d.path,path) { if save(m,w,t,false) { go_on(m,w) } else { stop_leaving(m) }; return }
-    // A copy that waits is on the drive first, as in save.
-    if keeper.settle(&m.keep,t.copy) != 0 { warn(m,w) }
-    let old = t.d.form
-    t.d.form = goal.form
-    let e = doc.save_as(&t.d,&t.text,path,goal.replace)
-    if e != 0 { t.d.form = old }
-    if e == disk.THERE {
-        m.target_row = t.row
-        m.target = *goal
-        var name: [1024]u8
-        var a: [400]u8
-        var title = txt.Text { at:&a,room:400 }
-        words.last_name(path,name[..])
-        txt.add(&title,"Replace "); words.quoted(&title,&name); txt.add(&title,"?")
-        let answers = ["Cancel","Replace"]
-        let q = kit.Question { title:&a,body:"There is a file with this name already. Its text would be lost.",buttons:answers[..] }
-        kit.ask(w,Id.Replacing,&q)
+    if str_equal(&t.d.path,path) {
+        if !save_with_form(m,w,t,false,goal.form) { stop_leaving(m) }
         return
     }
-    if saved(m,w,t,e) { go_on(m,w); return }
-    t.goal = *goal
-    stop_leaving(m)
+    if t.saving { return }
+    t.text.sealed = true
+    let rev = t.text.revision
+    var bytes = doc.whole(&t.text)
+    if bytes.at == null {
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        t.goal = *goal
+        stop_leaving(m)
+        return
+    }
+    t.op_gen += 1
+    t.save_gen += 1
+    let j = io.new_job(io.Kind.SaveAs,t.row,t.save_gen)
+    if j == null {
+        codec.free_bytes(&bytes)
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        t.goal = *goal
+        stop_leaving(m)
+        return
+    }
+    j.d = t.d
+    j.d.form = goal.form
+    j.goal = *goal
+    j.text = bytes
+    j.saved_rev = rev
+    keeper.hold_keeper(m.keep)
+    keeper.hold_seat(m.keep,t.copy)
+    j.keep = m.keep
+    j.seat = t.copy
+    if !io.submit(m.io,j) {
+        t.ban = Ban.Failed
+        t.error = disk.NO_MEMORY
+        t.goal = *goal
+        stop_leaving(m)
+        return
+    }
+    t.saving = true
+    t.save_rev = rev
+    t.save_again = false
+    t.save_again_over = false
 }
 // Once more what Failed is about, never the old file in place of another name.
 fn once_more(m: *Model, w: *kit.Window, t: *Tab, utf8: bool) {
@@ -479,9 +597,9 @@ fn once_more(m: *Model, w: *kit.Window, t: *Tab, utf8: bool) {
         save_as(m,w,t,&goal)
         return
     }
-    let old = t.d.form
-    if utf8 { t.d.form = codec.Form {} }
-    if !(may_save(t) && save(m,w,t,false)) { t.d.form = old }
+    var form = t.d.form
+    if utf8 { form = codec.Form {} }
+    if may_save(t) || t.ban == Ban.Failed { let _ = save_with_form(m,w,t,false,form) }
 }
 fn ask_path(m: *Model, w: *kit.Window, what: Panel) {
     var b: [doc.PATH+32]u8
@@ -538,11 +656,11 @@ fn stirred(m: *Model, w: *kit.Window) {
     if t == null || t.state != State.Text { return }
     // That was said about the text before.
     t.given_up = false
-    if !text_unsaved(&t.text) {
+    if !text_unsaved(&t.text) && !t.saving {
         // Undone, so that it is the file again.
         t.since = 0
         t.fresh = false
-        if t.ban != Ban.Changed { keeper.drop(&m.keep,t.copy); if t.ban == Ban.Failed || t.ban == Ban.Back { t.ban = Ban.None } }
+        if t.ban != Ban.Changed { keeper.drop(m.keep,t.copy); if t.ban == Ban.Failed || t.ban == Ban.Back { t.ban = Ban.None } }
         return
     }
     if t.since == 0 { t.since = seconds() }
@@ -553,15 +671,20 @@ fn keep_copies(m: *Model, w: *kit.Window) {
         if !t.fresh { continue }
         t.fresh = false
         if !must_ask(t) { continue }
-        if keeper.keep(&m.keep,t.copy,&t.d,&t.text,false) != 0 { warn(m,w) }
+        if keeper.keep(m.keep,t.copy,&t.d,&t.text,false) != 0 { warn(m,w) }
     }
     // When the message of the thread did not get through.
-    if keeper.failed(&m.keep) != 0 { warn(m,w) }
+    if keeper.failed(m.keep) != 0 { warn(m,w) }
 }
-// On the thread that writes.
+// On the thread that writes rescue copies.
 fn tell(w: *void) {
     let a = kit.Message { id:Id.KeepCopies }
     let _ = kit.post_to(w as *kit.Window,&a)
+}
+// On an IO worker thread.
+fn io_tell(w: *void) -> bool {
+    let a = kit.Message { id:Id.IoDone }
+    return kit.post_to(w as *kit.Window,&a)
 }
 fn warn(m: *Model, w: *kit.Window) {
     if m.told { return }
@@ -581,11 +704,12 @@ fn bring_back(m: *Model, w: *kit.Window) {
     }
 }
 fn discard(m: *Model, w: *kit.Window, t: *Tab) {
-    keeper.drop(&m.keep,t.copy)
+    keeper.drop(m.keep,t.copy)
     t.since = 0
+    t.fresh = false
     if !doc.has_file(&t.d) { drop_tab(m,w,t.row); return }
     var path = t.d.path
-    load(t,&path)
+    load_tab(m,t,&path)
 }
 
 // ---- What other programs do ----
@@ -595,12 +719,15 @@ fn follow(m: *Model, w: *kit.Window) {
     let t = current(m)
     var folder: names.Path
     var name: [256]u8
-    if t == null || t.d.real[0] == 0 || !names.split((&t.d.real)[..str_len(&t.d.real)],&folder,&name) { folder.text[0] = 0 }
-    if m.watch.fd >= 0 && str_equal(&folder.text,&m.watched) { return }
+    if t == null || t.loading || t.d.real[0] == 0 || !names.split((&t.d.real)[..str_len(&t.d.real)],&folder,&name) { folder.text[0] = 0 }
+    if str_equal(&folder.text,&m.watched) { return }
     unfollow(m,w)
-    if folder.text[0] == 0 || !watch.watch_folder(&m.watch,&folder.text) { return }
-    mem_copy_bytes(&m.watched,&folder.text,str_len(&folder.text)+1)
-    kit.watch(w,Id.Folder,m.watch.fd)
+    m.watch_gen += 1
+    if folder.text[0] == 0 { return }
+    let j = io.new_job(io.Kind.Watch,0,m.watch_gen)
+    if j == null { return }
+    j.path = folder.text
+    if io.submit(m.io,j) { m.watched = folder.text }
 }
 fn unfollow(m: *Model, w: *kit.Window) {
     if m.watch.fd >= 0 { kit.unwatch(w,Id.Folder) }
@@ -608,37 +735,223 @@ fn unfollow(m: *Model, w: *kit.Window) {
     m.watched[0] = 0
 }
 fn hear(m: *Model, w: *kit.Window, t: *Tab) {
-    if t.state != State.Text || t.ban == Ban.Back { return }
-    var f: doc.Fetched
-    defer codec.free_bytes(&f.raw)
-    match doc.news_with(&t.d,&f) {
-        doc.News.Same => { if t.ban == Ban.Gone || t.ban == Ban.Changed { t.ban = Ban.None } }
-        doc.News.Gone => {
-            // Now this is the only place where the text is.
-            if t.ban != Ban.Gone { t.ban = Ban.Gone; t.text.saved = -1; stirred(m,w) }
-        }
-        doc.News.Changed => {
-            if text_unsaved(&t.text) { t.ban = Ban.Changed; return }
-            // What was just read is what is shown.
-            if (f.raw.at != null && renew(m,t,&f)) || (f.raw.at == null && reload(m,t)) { kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null) } else { t.ban = Ban.Changed }
-        }
-    }
+    if t.state != State.Text || t.ban == Ban.Back || t.loading || t.saving || !doc.has_file(&t.d) { return }
+    if t.hearing { t.hear_again = true; return }
+    t.hear_gen += 1
+    let j = io.new_job(io.Kind.Hear,t.row,t.hear_gen)
+    if j == null { return }
+    j.d = t.d
+    j.orig_mark = t.d.mark
+    j.orig_path = t.d.path
+    if !io.submit(m.io,j) { return }
+    t.hearing = true
+    t.hear_again = false
 }
 // What the file has now, as one step of Undo, so that nothing is lost by it.
 fn reload(m: *Model, t: *Tab) -> bool {
-    var f: doc.Fetched
-    let ok = doc.fetch(&t.d.path,&f) == 0 && renew(m,t,&f)
-    codec.free_bytes(&f.raw)
-    return ok
+    if t == null || !doc.has_file(&t.d) || t.loading || t.saving { return false }
+    io.cancel_reads(m.io,t.row)
+    t.hear_gen += 1
+    t.hearing = false
+    t.op_gen += 1
+    let j = io.new_job(io.Kind.Reload,t.row,t.op_gen)
+    if j == null { return false }
+    j.path = t.d.path
+    j.saved_rev = t.text.revision
+    if !io.submit(m.io,j) { return false }
+    return true
 }
-fn renew(m: *Model, t: *Tab, f: *doc.Fetched) -> bool {
+fn accept_file(m: *Model, w: *kit.Window, t: *Tab) {
+    if t == null || !doc.has_file(&t.d) || t.loading || t.saving { return }
+    io.cancel_reads(m.io,t.row)
+    t.hear_gen += 1
+    t.hearing = false
+    t.op_gen += 1
+    let j = io.new_job(io.Kind.Accept,t.row,t.op_gen)
+    if j == null { kit.notice(w,Id.Keep,"The file could not be read",null); return }
+    j.d = t.d
+    if !io.submit(m.io,j) { kit.notice(w,Id.Keep,"The file could not be read",null) }
+}
+fn renew_text(m: *Model, t: *Tab, next: *const doc.Document, text: []const u8) -> bool {
     let p = text_position(&t.text)
-    if doc.renew(&t.d,&t.text,f) != 0 { return false }
+    if doc.renew_text(&t.d,&t.text,next,text) != 0 { return false }
     text_go_to(&t.text,p.line,p.column)
     t.ban = Ban.None
     t.since = 0
-    keeper.drop(&m.keep,t.copy)
+    t.fresh = false
+    keeper.drop(m.keep,t.copy)
     return true
+}
+// Drains completed off-thread file I/O jobs on the UI thread.
+fn on_io_done(m: *Model, w: *kit.Window) {
+    loop {
+        let j = io.take_done(m.io)
+        if j == null { break }
+        defer io.free_job(j)
+        if m.over { continue }
+        if j.kind == io.Kind.Watch {
+            if j.gen == m.watch_gen {
+                m.watch = j.watch
+                j.watch = watch.new_watch()
+                if m.watch.fd >= 0 { kit.watch(w,Id.Folder,m.watch.fd) }
+                else { m.watched[0] = 0 }
+            }
+            continue
+        }
+        if j.kind == io.Kind.Launch {
+            if !j.launch_ok { kit.notice(w,Id.With,"The program could not be started",null) }
+            continue
+        }
+        let i = at(m,j.row)
+        if i < 0 { continue }
+        let t = m.tabs[i]
+        match j.kind {
+            io.Kind.Open => {
+                if t.op_gen != j.gen { continue }
+                t.loading = false
+                var dup = -1
+                if j.real[0] != 0 {
+                    for k in 0..m.count {
+                        if k != i && str_equal(&m.tabs[k].d.real,&j.real) { dup = k; break }
+                    }
+                }
+                if dup >= 0 && text_size(&t.text) == 0 && !text_can_undo(&t.text) {
+                    let target_row = m.tabs[dup].row
+                    drop_tab(m,w,t.row)
+                    let nk = at(m,target_row)
+                    if nk >= 0 { select(m,w,nk) }
+                    continue
+                }
+                if j.err == 0 {
+                    let slice = j.text.at[..j.text.len]
+                    if !text_load(&t.text,slice) {
+                        t.d = doc.Document { wrong:-1 }
+                        doc.set_path(&t.d.path,&j.path)
+                        t.d.real = j.real
+                        t.state = State.Failed
+                        t.error = disk.NO_MEMORY
+                    } else {
+                        t.d = j.d
+                        t.state = State.Text
+                        t.error = 0
+                        t.ban = Ban.None
+                    }
+                } else if j.err == disk.NOT_THERE {
+                    t.d = doc.Document { wrong:-1 }
+                    doc.set_path(&t.d.path,&j.path)
+                    t.d.real = j.real
+                    t.state = State.Text
+                    t.error = 0
+                } else {
+                    t.d = doc.Document { wrong:-1 }
+                    doc.set_path(&t.d.path,&j.path)
+                    t.d.real = j.real
+                    t.state = State.Failed
+                    t.error = j.err
+                    t.fallback = j.fallback
+                }
+                rename(t)
+                if t.state == State.Text && t.d.known.ino != 0 { record_opened(m,&t.d.path) }
+                if current(m) == t {
+                    if m.finding { search(m,false) }
+                    follow(m,w)
+                }
+            }
+            io.Kind.Save => {
+                if t.save_gen != j.gen { continue }
+                t.saving = false
+                if j.err == disk.CHANGED {
+                    t.goal.path[0] = 0
+                    t.ban = Ban.Changed
+                    t.save_again = false
+                    stop_leaving(m)
+                } else if j.err != 0 {
+                    t.goal.path[0] = 0
+                    t.d.wrong = j.d.wrong
+                    t.ban = Ban.Failed
+                    t.error = j.err
+                    t.save_again = false
+                    stop_leaving(m)
+                } else {
+                    on_save_ok(m,w,t,&j.d,j.saved_rev)
+                    if t.save_again {
+                        let over = t.save_again_over
+                        t.save_again = false
+                        t.save_again_over = false
+                        if may_save(t) { let _ = save(m,w,t,over) }
+                    } else {
+                        go_on(m,w)
+                    }
+                }
+            }
+            io.Kind.SaveAs => {
+                if t.save_gen != j.gen { continue }
+                t.saving = false
+                if j.err == disk.THERE {
+                    m.target_row = t.row
+                    m.target = j.goal
+                    var name: [1024]u8
+                    var a: [400]u8
+                    var title = txt.Text { at:&a,room:400 }
+                    words.last_name(&j.goal.path,name[..])
+                    txt.add(&title,"Replace "); words.quoted(&title,&name); txt.add(&title,"?")
+                    let answers = ["Cancel","Replace"]
+                    let q = kit.Question { title:&a,body:"There is a file with this name already. Its text would be lost.",buttons:answers[..] }
+                    kit.ask(w,Id.Replacing,&q)
+                } else if j.err != 0 {
+                    t.d.wrong = j.d.wrong
+                    t.ban = Ban.Failed
+                    t.error = j.err
+                    t.goal = j.goal
+                    stop_leaving(m)
+                } else {
+                    on_save_ok(m,w,t,&j.d,j.saved_rev)
+                    if t.save_again && may_save(t) { let _ = save(m,w,t,t.save_again_over) }
+                    else { go_on(m,w) }
+                }
+            }
+            io.Kind.Hear => {
+                if t.hear_gen != j.gen { continue }
+                t.hearing = false
+                if t.state == State.Text && t.ban != Ban.Back && !t.loading && !t.saving &&
+                   t.d.mark == j.orig_mark && str_equal(&t.d.path,&j.orig_path) {
+                    match j.news {
+                        doc.News.Same => {
+                            t.d.known = j.d.known
+                            if t.ban == Ban.Gone || t.ban == Ban.Changed { t.ban = Ban.None }
+                        }
+                        doc.News.Gone => {
+                            if t.ban != Ban.Gone { t.ban = Ban.Gone; t.text.saved = -1; stirred(m,w) }
+                        }
+                        doc.News.Changed => {
+                            if text_unsaved(&t.text) {
+                                t.ban = Ban.Changed
+                            } else if j.has_text && renew_text(m,t,&j.d,j.text.at[..j.text.len]) {
+                                kit.notice(w,Id.Look,"Another program changed this file. This is the new text.",null)
+                            } else {
+                                t.ban = Ban.Changed
+                            }
+                        }
+                    }
+                }
+                if t.hear_again { t.hear_again = false; hear(m,w,t) }
+            }
+            io.Kind.Reload => {
+                if t.op_gen != j.gen || t.text.revision != j.saved_rev { continue }
+                if j.err == 0 && renew_text(m,t,&j.d,j.text.at[..j.text.len]) {
+                    if current(m) == t { follow(m,w) }
+                } else {
+                    kit.notice(w,Id.Load,"The other version could not be read",null)
+                }
+            }
+            io.Kind.Accept => {
+                if t.op_gen != j.gen { continue }
+                if j.err != 0 { kit.notice(w,Id.Keep,"The file could not be read",null) }
+                else { t.d.mark = j.d.mark; t.d.known = j.d.known; t.d.real = j.d.real; t.ban = Ban.None; t.text.saved = -1 }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---- Closing ----
@@ -660,13 +973,25 @@ fn leave(m: *Model, w: *kit.Window, what: Leave, row: i64) {
 }
 fn stop_leaving(m: *Model) {
     m.leaving = Leave.None
-    for t in m.tabs[..m.count] { t.given_up = false }
+    for t in m.tabs[..m.count] { t.given_up = false; t.close_rev = 0 }
 }
 // The next text with changes, one question after the other. Then the tabs go.
 fn go_on(m: *Model, w: *kit.Window) {
     if m.leaving == Leave.None { return }
+    for t in m.tabs[..m.count] {
+        if !meant(m,t) || !t.saving { continue }
+        // A stalled destination must not keep the window alive. Only a
+        // durable local copy grants permission to close. Typing invalidates it.
+        if t.close_rev != t.text.revision {
+            t.close_rev = t.text.revision
+            if keeper.keep(m.keep,t.copy,&t.d,&t.text,false) != 0 { warn(m,w); stop_leaving(m); return }
+        }
+        let status = keeper.checkpoint(m.keep,t.copy,t.close_rev)
+        if status < 0 && kit.after(w,Id.CheckClose,40) { return }
+        if status != 0 { warn(m,w); stop_leaving(m); return }
+    }
     for i, t in m.tabs[..m.count] {
-        if !meant(m,t) || !must_ask(t) { continue }
+        if !meant(m,t) || t.saving || !must_ask(t) { continue }
         if m.now != i { select(m,w,i) }
         ask_close(m,w,t)
         return
@@ -695,7 +1020,7 @@ fn ask_close(m: *Model, w: *kit.Window, t: *Tab) {
 fn closing(data: *void, w: *kit.Window) -> bool {
     let m = data as *Model
     stop_leaving(m)
-    for t in m.tabs[..m.count] { if must_ask(t) { leave(m,w,Leave.Window,0); return false } }
+    for t in m.tabs[..m.count] { if t.saving || must_ask(t) { leave(m,w,Leave.Window,0); return false } }
     m.over = true
     return true
 }
@@ -710,7 +1035,7 @@ fn answer(m: *Model, w: *kit.Window, a: *const kit.Action) {
     if a.value == 0 || i < 0 { stop_leaving(m); return }
     let t = m.tabs[i]
     if a.value == 1 { t.given_up = true; go_on(m,w); return }
-    if save(m,w,t,false) { go_on(m,w); return }
+    if save(m,w,t,false) { return }
     // With a file window open it goes on after that.
     if t.ban != Ban.None { stop_leaving(m) }
 }
@@ -864,8 +1189,16 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
         kit.ActionKind.Drop => { for path in a.files { open_path(m,w,path) } }
         kit.ActionKind.File => { picked(m,w,a) }
         kit.ActionKind.Ready => { if a.id == Id.Folder && watch.changes(&m.watch) != watch.Change.None { kit.after(w,Id.Look,200) }; kit.still(w); return }
-        kit.ActionKind.Message => { if a.id == Id.KeepCopies && keeper.failed(&m.keep) != 0 { warn(m,w) }; kit.still(w); return }
+        kit.ActionKind.Message => {
+            if a.id == Id.IoDone { on_io_done(m,w) }
+            else {
+                if a.id == Id.KeepCopies && keeper.failed(m.keep) != 0 { warn(m,w) }
+                kit.still(w)
+                return
+            }
+        }
         kit.ActionKind.Timer => {
+            if a.id == Id.CheckClose { go_on(m,w) }
             if a.id == Id.KeepCopies { keep_copies(m,w); kit.still(w); return }
             if a.id == Id.Look { let t = current(m); if t != null { hear(m,w,t) }; follow(m,w) }
         }
@@ -877,19 +1210,27 @@ fn start(m: *Model, w: *kit.Window) {
     settings.read()
     m.keep.tell = tell
     m.keep.with = w as *void
+    m.io = io.new_io(io_tell,w as *void)
     bring_back(m,w)
     if m.count == 0 { let _ = new_tab(m,w) }
     if m.count == 0 { kit.close_now(w); return }
     select(m,w,m.count-1)
 }
 fn stop(m: *Model, w: *kit.Window) {
+    if m.io != null { io.leave(m.io); m.io = null }
     // When nobody was asked, as at the end of the session, the copies stay for the next time.
-    keeper.finish(&m.keep)
+    keeper.finish(m.keep)
     for t in m.tabs[..m.count] {
-        if m.over || !must_ask(t) { keeper.drop(&m.keep,t.copy) } else { let _ = keeper.keep(&m.keep,t.copy,&t.d,&t.text,true) }
+        if t.saving || (!m.over && must_ask(t)) {
+            // A forced Stop has no close veto. Keep the last in-memory copy
+            // alive until local storage works again, before process teardown.
+            if !m.over || t.close_rev != t.text.revision || keeper.checkpoint(m.keep,t.copy,t.text.revision) != 0 {
+                while keeper.keep(m.keep,t.copy,&t.d,&t.text,true) != 0 { os_sleep_ms(250) }
+            }
+        } else { keeper.drop(m.keep,t.copy) }
         free_tab(m,t)
     }
-    keeper.empty(&m.keep)
+    keeper.empty(m.keep)
     m.count = 0
     watch.close_watch(&m.watch)
     sweep()
@@ -932,10 +1273,10 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Find => { find_part(m,w,a.row) }
         Id.More => { window_menu(m,w) }
         Id.Recent => { if a.row >= 1 && a.row <= s.count { var path = s.files[a.row-1]; open_path(m,w,&path) } }
-        Id.Forget => { settings.forget() }
-        Id.Wrap => { s.long = !s.long; settings.write() }
-        Id.Numbers => { s.bare = !s.bare; settings.write() }
-        Id.Mono => { s.mono = !s.mono; settings.write() }
+        Id.Forget => { if settings.forget_mem() { write_settings(m) } }
+        Id.Wrap => { s.long = !s.long; write_settings(m) }
+        Id.Numbers => { s.bare = !s.bare; write_settings(m) }
+        Id.Mono => { s.mono = !s.mono; write_settings(m) }
         Id.CloseRow => { leave(m,w,Leave.Tab,a.row) }
         Id.CloseRest => { leave(m,w,Leave.Rest,a.row) }
         Id.CopyPath => { let i = at(m,a.row); if i >= 0 { let p = &m.tabs[i].d.path; kit.copy(w,p[..str_len(p)]) } }
@@ -954,18 +1295,19 @@ fn for_text(m: *Model, w: *kit.Window, t: *Tab, id: i64) {
         Id.NextKey => { if m.find.edit.line.text.len > 0 { if !m.finding { show_find(m,w,false) } else { text_find_next(&t.text,false) } } }
         Id.BackKey => { if m.finding { text_find_next(&t.text,true) } }
         Id.Load => { if !reload(m,t) { kit.notice(w,Id.Load,"The other version could not be read",null) }; kit.focus(w,Id.Text) }
-        Id.Keep => {
-            if doc.accept(&t.d) != 0 { kit.notice(w,Id.Keep,"The file could not be read",null) }
-            else { t.ban = Ban.None; t.text.saved = -1 }
-            kit.focus(w,Id.Text)
-        }
+        Id.Keep => { accept_file(m,w,t); kit.focus(w,Id.Text) }
         Id.AsUtf8 => { once_more(m,w,t,true); kit.focus(w,Id.Text) }
         Id.GoWrong => { if t.d.wrong >= 0 { text_select(&t.text,t.d.wrong,text_next(&t.text,t.d.wrong)) }; kit.focus(w,Id.Text) }
         Id.Discard => { discard(m,w,t); kit.focus(w,Id.Text) }
-        Id.Retry => { var path = t.d.path; load(t,&path); select(m,w,m.now) }
+        Id.Retry => { var path = t.d.path; load_tab(m,t,&path); select(m,w,m.now) }
         Id.With => {
-            let one = [&t.d.path as *const u8]
-            if !apps.launch(&m.app.id,one[..]) { kit.notice(w,Id.With,"The program could not be started",null) }
+            let j = io.new_job(io.Kind.Launch,0,0)
+            if j == null { kit.notice(w,Id.With,"The program could not be started",null) }
+            else {
+                j.path = t.d.path
+                j.fallback = t.fallback
+                if !io.submit(m.io,j) { kit.notice(w,Id.With,"The program could not be started",null) }
+            }
         }
         _ => {}
     }

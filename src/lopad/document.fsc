@@ -30,11 +30,23 @@ struct Document {
 // Tests: another program writes just before the new file goes to its place, and
 // a drive that breaks while the old file is written.
 var before_rename: fn()
+// Process shutdown must never interrupt the in-place fallback between
+// the first write and the final sync (including rollback).
+var ending: bool
+var replacing: i64
+fn finish_writes() {
+    @atomic_store(&ending,true,seq_cst)
+    while @atomic_load(&replacing,seq_cst) != 0 { os_sleep_ms(1) }
+}
 var break_after: i64 = -1
 // Tests: another program writes just before the contents are read.
 var before_read: fn()
 // Tests: how many files were read.
 var reads: i64
+// Tests: called before any disk operation in document.fsc.
+var io_hook: fn()
+
+fn note_io() { if io_hook != null { io_hook() } }
 
 fn has_file(d: *const Document) -> bool { return d.path[0] != 0 }
 fn set_path(out: *u8, path: *const u8) -> bool {
@@ -45,6 +57,7 @@ fn set_path(out: *u8, path: *const u8) -> bool {
 }
 // The file behind links. A link to a file that is not there yet counts, too.
 fn behind(path: *const u8, out: *u8) -> i64 {
+    note_io()
     var now: [PATH]u8
     if !set_path(&now,path) { return disk.BAD_NAME }
     for i in 0..40 {
@@ -72,12 +85,15 @@ fn new_file_room(n: i64) -> *u8 {
     return heap_alloc(n)
 }
 // All bytes of an open file, and what it was while it was read.
-fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
+fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 { return read_all_stop(fd,out,s,null) }
+fn read_all_stop(fd: i64, out: *codec.Bytes, s: *disk.Info, stop: *const bool) -> i64 {
+    note_io()
     *out = codec.Bytes {}
-    reads += 1
+    let _ = @atomic_fetch_add(&reads,1,relaxed)
     var least = 65536
     var round = 0
     loop {
+        if stop != null && @atomic_load(stop,acquire) { return disk.ENDED }
         let e = disk.look_at(fd,s)
         if e < 0 { return -e }
         if s.kind == disk.Kind.Folder { return 21 }
@@ -91,6 +107,7 @@ fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
         var n = 0
         var r = 0
         while n < room {
+            if stop != null && @atomic_load(stop,acquire) { heap_free(at); return disk.ENDED }
             r = @syscall(17,fd,at+n,room-n,n)
             if r == -4 { continue }
             if r <= 0 { break }
@@ -103,6 +120,7 @@ fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
         // Somebody writes it at this moment. Then once more.
         if round < 3 && disk.look_at(fd,&after) == 0 && (after.changed != s.changed || after.size != s.size || (s.size > 0 && n != s.size)) {
             heap_free(at)
+            if stop != null && @atomic_load(stop,acquire) { return disk.ENDED }
             round += 1
             os_sleep_ms(20)
             continue
@@ -117,7 +135,8 @@ fn read_all(fd: i64, out: *codec.Bytes, s: *disk.Info) -> i64 {
 // The bytes of a file, for codec.free_bytes, and what it was. For text_of. Without
 // them, raw.at is null.
 struct Fetched { d: Document, raw: codec.Bytes }
-fn fetch(path: *const u8, out: *Fetched) -> i64 {
+fn fetch(path: *const u8, out: *Fetched) -> i64 { return fetch_stop(path,out,null) }
+fn fetch_stop(path: *const u8, out: *Fetched, stop: *const bool) -> i64 {
     *out = Fetched { d:Document { wrong:-1 } }
     let d = &out.d
     if !set_path(&d.path,path) { return disk.BAD_NAME }
@@ -126,7 +145,7 @@ fn fetch(path: *const u8, out: *Fetched) -> i64 {
     // This does not follow links, so it is the file that we found.
     let fd = disk.open_file(disk.HERE,&d.real)
     if fd < 0 { return -fd }
-    e = read_all(fd,&out.raw,&d.known)
+    e = read_all_stop(fd,&out.raw,&d.known,stop)
     disk.shut(fd)
     if e != 0 { return e }
     d.mark = codec.mark_of(out.raw.at[..out.raw.len])
@@ -162,13 +181,17 @@ fn renew(d: *Document, t: *TextState, f: *Fetched) -> i64 {
     var text: codec.Bytes
     let e = text_of(f,&text)
     if e != 0 { return e }
-    let ok = change_to(t,text.at[..text.len])
+    let r = renew_text(d,t,&f.d,text.at[..text.len])
     codec.free_bytes(&text)
-    if !ok { return disk.NO_MEMORY }
+    return r
+}
+// Same as renew, when the UTF-8 text was decoded already (for instance on a worker thread).
+fn renew_text(d: *Document, t: *TextState, next: *const Document, text: []const u8) -> i64 {
+    if !change_to(t,text) { return disk.NO_MEMORY }
     let end = store_line_end(&t.store,0)
     t.crlf = end > 0 && end < text_size(t) && store_byte(&t.store,end-1) == 13
     text_saved(t)
-    *d = f.d
+    *d = *next
     return 0
 }
 // Replaces only what is different, so that Undo keeps no more than that.
@@ -211,7 +234,9 @@ fn news(d: *Document) -> News {
     return n
 }
 // When it changed and could be read, also what it has now, for renew and codec.free_bytes.
-fn news_with(d: *Document, f: *Fetched) -> News {
+fn news_with(d: *Document, f: *Fetched) -> News { return news_with_stop(d,f,null) }
+fn news_with_stop(d: *Document, f: *Fetched, stop: *const bool) -> News {
+    note_io()
     *f = Fetched {}
     if !has_file(d) { return News.Same }
     var s: disk.Info
@@ -221,14 +246,16 @@ fn news_with(d: *Document, f: *Fetched) -> News {
     if disk.same_file(&s,&d.known) && s.size == d.known.size && s.changed == d.known.changed { return News.Same }
     if s.kind != disk.Kind.File { return News.Changed }
     // Another time, or another file with the same contents, is no news.
-    if fetch(&d.path,f) != 0 || f.d.mark != d.mark { return News.Changed }
+    if fetch_stop(&d.path,f,stop) != 0 || f.d.mark != d.mark { return News.Changed }
     codec.free_bytes(&f.raw)
     d.known = f.d.known
     return News.Same
 }
 
 // The person keeps the own text: what is there now may be replaced by the next save.
-fn accept(d: *Document) -> i64 {
+fn accept(d: *Document) -> i64 { return accept_stop(d,null) }
+fn accept_stop(d: *Document, stop: *const bool) -> i64 {
+    note_io()
     var real: [PATH]u8
     var s: disk.Info
     var e = behind(&d.path,&real)
@@ -236,7 +263,7 @@ fn accept(d: *Document) -> i64 {
     let fd = disk.open_file(disk.HERE,&real)
     if fd < 0 { return -fd }
     var raw: codec.Bytes
-    e = read_all(fd,&raw,&s)
+    e = read_all_stop(fd,&raw,&s,stop)
     disk.shut(fd)
     if e != 0 { return e }
     d.mark = codec.mark_of(raw.at[..raw.len])
@@ -267,18 +294,24 @@ fn save(d: *Document, t: *TextState, over: bool) -> i64 {
 // that is there is THERE, unless the person chose to replace it. It keeps its rights.
 fn save_as(d: *Document, t: *TextState, path: *const u8, replace: bool) -> i64 { return write(d,t,path,replace,true) }
 
-fn write(d: *Document, t: *TextState, path: *const u8, replace: bool, over: bool) -> i64 {
+// Byte-slice variants for worker threads (touch no TextState).
+fn save_bytes(d: *Document, text: []const u8, over: bool) -> i64 {
+    if !has_file(d) { return disk.BAD_NAME }
+    if !over && news(d) == News.Changed { return disk.CHANGED }
+    return write_bytes(d,text,&d.path,true,over)
+}
+fn save_as_bytes(d: *Document, text: []const u8, path: *const u8, replace: bool) -> i64 {
+    return write_bytes(d,text,path,replace,true)
+}
+fn write_bytes(d: *Document, text: []const u8, path: *const u8, replace: bool, over: bool) -> i64 {
     var next = *d
     next.wrong = -1
     d.wrong = -1
     if !set_path(&next.path,path) { return disk.BAD_NAME }
     let e = behind(&next.path,&next.real)
     if e != 0 { return e }
-    var text = whole(t)
-    if text.at == null { return disk.NO_MEMORY }
-    next.lines = codec.line_ends(text.at[..text.len])
-    var raw = codec.encode(text.at[..text.len],d.form,&d.wrong)
-    codec.free_bytes(&text)
+    next.lines = codec.line_ends(text)
+    var raw = codec.encode(text,d.form,&d.wrong)
     if raw.at == null {
         if d.wrong >= 0 { return disk.UNFIT }
         return disk.NO_MEMORY
@@ -289,10 +322,18 @@ fn write(d: *Document, t: *TextState, path: *const u8, replace: bool, over: bool
     if r != 0 { return r }
     next.locked = false
     *d = next
-    text_saved(t)
     return 0
 }
+fn write(d: *Document, t: *TextState, path: *const u8, replace: bool, over: bool) -> i64 {
+    var text = whole(t)
+    if text.at == null { return disk.NO_MEMORY }
+    let r = write_bytes(d,text.at[..text.len],path,replace,over)
+    codec.free_bytes(&text)
+    if r == 0 { text_saved(t) }
+    return r
+}
 fn put(d: *Document, s: []const u8, replace: bool, over: bool) -> i64 {
+    note_io()
     var folder: names.Path
     var name: [256]u8
     if !names.split((&d.real)[..str_len(&d.real)],&folder,&name) { return disk.BAD_NAME }
@@ -313,6 +354,13 @@ fn put(d: *Document, s: []const u8, replace: bool, over: bool) -> i64 {
     defer { let _ = disk.shut(old) }
     var e = disk.look_at(old,&now)
     if e < 0 { return -e }
+    // Two writers can both have passed news(). Exclude simultaneous commits
+    // through the same inode and recheck the identity after acquiring it.
+    let lock = @syscall(73,old,6)
+    if lock == -11 { return disk.CHANGED }
+    if lock < 0 && lock != -95 && lock != -38 { return -lock }
+    if disk.look_at(old,&now) < 0 { return disk.CHANGED }
+    if !over && (!disk.same_file(&now,&d.known) || now.changed != d.known.changed || now.size != d.known.size) { return disk.CHANGED }
     let mine = now.uid as i64 == @syscall(107)
     if now.links == 1 && mine {
         e = put_beside(d,dir,&name,s,old,&now,over)
@@ -348,10 +396,10 @@ fn put_new(d: *Document, dir: i64, name: *const u8, s: []const u8) -> i64 {
     if e == 0 { e = -disk.settle_file(fd) }
     if e == 0 { e = -disk.rename_new(dir,&other,dir,name,false) }
     if e != 0 { disk.remove(dir,&other,false); disk.shut(fd); return e }
-    disk.settle_file(dir)
-    disk.look_at(fd,&d.known)
+    e = -disk.settle_file(dir)
+    if e == 0 { e = -disk.look_at(fd,&d.known) }
     disk.shut(fd)
-    return 0
+    return e
 }
 fn put_beside(d: *Document, dir: i64, name: *const u8, s: []const u8, old: i64, was: *const disk.Info, over: bool) -> i64 {
     var other: [32]u8
@@ -372,10 +420,10 @@ fn put_beside(d: *Document, dir: i64, name: *const u8, s: []const u8, old: i64, 
     }
     if e == 0 { e = -disk.rename_over(dir,&other,dir,name) }
     if e != 0 { disk.remove(dir,&other,false); disk.shut(fd); return e }
-    disk.settle_file(dir)
-    disk.look_at(fd,&d.known)
+    e = -disk.settle_file(dir)
+    if e == 0 { e = -disk.look_at(fd,&d.known) }
     disk.shut(fd)
-    return 0
+    return e
 }
 // Into the old file. It gets all the room it needs first. When the drive fails
 // in the middle, the old contents go back.
@@ -384,6 +432,9 @@ fn put_into(d: *Document, s: []const u8, fd: i64, was: *const disk.Info) -> i64 
     var s2: disk.Info
     var e = read_all(fd,&old,&s2)
     if e != 0 { return e }
+    let _ = @atomic_fetch_add(&replacing,1,seq_cst)
+    defer { let _ = @atomic_fetch_sub(&replacing,1,seq_cst) }
+    if @atomic_load(&ending,seq_cst) { codec.free_bytes(&old); return disk.ENDED }
     if s.len > was.size {
         // Room beyond the end, the size stays as it is.
         let r = @syscall(285,fd,1,was.size,s.len-was.size)

@@ -1,0 +1,105 @@
+// Off-thread file I/O pool for Lopad: per-tab serialization, cross-tab concurrency
+// when one tab blocks on a hung mount, settings coalescing, and non-blocking detach.
+import std.mem
+import std.os
+import std.sync
+import explorer.world as world
+import help.check as t
+import lopad.document as doc
+import lopad.io as io
+import lopad.settings as settings
+
+var ui_tid: u64
+var ui_ops: i64
+var notified: i64
+var block_first_read: bool
+var first_blocked: bool
+var block_reads_seen: i64
+
+fn note_ui() {
+    if thread_id() == ui_tid { let _ = @atomic_fetch_add(&ui_ops,1,seq_cst) }
+}
+fn on_notify(x: *void) -> bool {
+    let _ = @atomic_fetch_add(&notified,1,seq_cst)
+    return true
+}
+fn slow_first_read() {
+    if thread_id() == ui_tid { let _ = @atomic_fetch_add(&ui_ops,1,seq_cst); return }
+    let n = @atomic_fetch_add(&block_reads_seen,1,seq_cst)
+    if n == 0 && @atomic_load(&block_first_read,seq_cst) {
+        @atomic_store(&first_blocked,true,seq_cst)
+        while @atomic_load(&block_first_read,seq_cst) { os_sleep_ms(1) }
+        @atomic_store(&first_blocked,false,seq_cst)
+    }
+}
+
+fn wait_blocked() {
+    for i in 0..5000 { if @atomic_load(&first_blocked,seq_cst) { return }; os_sleep_ms(1) }
+    t.check(false,"first worker entered blocked read")
+}
+
+fn cross_tab_and_detach() {
+    world.fresh()
+    world.folder("/tmp/w/docs")
+    let f1 = "/tmp/w/docs/hung.txt"
+    let f2 = "/tmp/w/docs/fast.txt"
+    world.file(f1,"from hung mount")
+    world.file(f2,"from local drive")
+
+    @atomic_store(&ui_ops,0,seq_cst)
+    @atomic_store(&notified,0,seq_cst)
+    @atomic_store(&block_reads_seen,0,seq_cst)
+    @atomic_store(&first_blocked,false,seq_cst)
+    @atomic_store(&block_first_read,true,seq_cst)
+
+    doc.io_hook = note_ui
+    settings.write_hook = note_ui
+    doc.before_read = slow_first_read
+
+    let pool = io.new_io(on_notify,null)
+    t.check(pool != null,"new_io")
+
+    // Tab 1 starts opening f1 and blocks inside read.
+    let j1 = io.new_job(io.Kind.Open,1,1)
+    doc.set_path(&j1.path,f1)
+    t.check(io.submit(pool,j1),"submit tab 1")
+    wait_blocked()
+
+    // While Tab 1 is blocked, Tab 2 opens f2 and finishes on Worker 2 without waiting for Tab 1!
+    let j2 = io.new_job(io.Kind.Open,2,1)
+    doc.set_path(&j2.path,f2)
+    t.check(io.submit(pool,j2),"submit tab 2")
+
+    var got_tab2 = false
+    for i in 0..5000 {
+        let done = io.take_done(pool)
+        if done != null {
+            t.check(done.row == 2 && done.err == 0,"tab 2 finished while tab 1 stayed blocked")
+            t.same(done.text.at[..done.text.len],"from local drive","tab 2 contents")
+            io.free_job(done)
+            got_tab2 = true
+            break
+        }
+        os_sleep_ms(1)
+    }
+    t.check(got_tab2 && @atomic_load(&first_blocked,seq_cst),"tab 2 completed while tab 1 still blocked")
+
+    // Calling leave() returns immediately even while Worker 1 is still blocked on f1.
+    io.leave(pool)
+    t.check(@atomic_load(&first_blocked,seq_cst),"leave() returned without blocking on hung worker")
+
+    // Now unblock the hung worker and verify all detached threads exit cleanly.
+    @atomic_store(&block_first_read,false,seq_cst)
+    t.check(io.wait_for_all(5000),"detached worker exited cleanly")
+    t.check(@atomic_load(&ui_ops,seq_cst) == 0,"zero disk operations ran on the UI thread")
+
+    doc.before_read = null
+    doc.io_hook = null
+    settings.write_hook = null
+}
+
+fn main() -> i64 {
+    ui_tid = thread_id()
+    cross_tab_and_detach()
+    return t.result()
+}
