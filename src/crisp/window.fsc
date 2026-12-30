@@ -585,6 +585,9 @@ fn press(m: *Model, w: *kit.Window, a: *const kit.Action) {
 }
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     let m = data as *Model
+    // The kit updates its cached visibility before delivering an action.
+    // Coalesce changes and run the transport outside the notification.
+    if m.video.active && m.video.player.hidden != w.native.hidden { kit.after(w,controls.Id.Poll,0) }
     match a.kind {
         kit.ActionKind.Start => { viewer.init(&m.viewer) }
         kit.ActionKind.Stop => {
