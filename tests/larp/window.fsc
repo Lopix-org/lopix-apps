@@ -290,7 +290,7 @@ fn ends() {
     wait("again")
     let _ = env_set("SHELL","/usr/bin/fish-that-is-gone")
     trial.key(w,'t',BOTH)
-    turn(); turn()
+    begun()
     t.check(window.current(m).state == tb.State.Failed && kit.has(w,window.Id.Bash),"a shell that is not there")
     picture("failed")
     trial.click(w,window.Id.Bash,1)
@@ -374,11 +374,22 @@ fn main(argc: i64, argv: **u8) -> i64 {
     copy("/tests/larp/bashrc","/tmp/home/.bashrc",384)
     copy("/tests/larp/make","/tmp/home/bin/make",448)
     let _ = env_set("SHELL","/usr/bin/bash")
+    // A title is only a name. Even a disconnected HOME is still Home.
+    let absent = "/tmp/home/not-mounted"
+    let _ = env_set("HOME",absent)
+    let away = tb.new_tab(absent,(null as **const u8)[..0])
+    if away == null { return 1 }
+    t.check(str_equal(&away.name,"Home"),"naming a tab does not require accessible HOME")
+    tb.free_tab(away)
+    let _ = env_set("HOME","/tmp/home")
     m = window.new_model(PLACE,(null as **const u8)[..0])
     var p = window.program()
     p.style = &style
     w = trial.open(&app,&p,m,p.width*scale/100,p.height*scale/100)
     if w == null || m == null { t.check(false,"window"); return 1 }
+    window.timer(m,w,window.Id.Begin)
+    t.check(window.current(m).state == tb.State.New && !window.current(m).shell.open,
+        "the event thread does not start the shell or enter its directory")
     scenes()
     pasting()
     long_command()

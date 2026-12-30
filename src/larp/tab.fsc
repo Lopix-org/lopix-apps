@@ -21,7 +21,7 @@ struct Tab {
     // What to run in place of the shell. The words live as long as Larp.
     argv: [WORDS]*const u8, argc: i64,
     // A shell in place of the usual one, which did not start.
-    instead: *const u8,
+    bash: bool, pending: *Launch, detach: bool,
     folder: [4096]u8,
     // The name a person gave, the one to show, and whether a program runs.
     own: [names.NAME]u8, name: [names.NAME]u8, busy: bool, fresh: bool,
@@ -57,22 +57,58 @@ fn new_tab(folder: *const u8, argv: []const *const u8) -> *Tab {
     return t
 }
 fn free_tab(t: *Tab) {
+    if t.pending != null { @atomic_store(&t.pending.cancelled,true,release) }
     shell.close_shell(&t.shell)
     grid.close(&t.grid)
     heap_free(t as *u8)
 }
-fn begin(t: *Tab, poll: i64) {
-    let c = &t.grid.cells
-    var other = [t.instead]
-    var argv = t.argv[..t.argc]
-    if t.argc == 0 && t.instead != null { argv = other[..] }
-    var place = &t.folder as *const u8
-    if t.folder[0] == 0 { place = null }
-    t.error = shell.start_shell(&t.shell,argv,place,c.cols,c.rows)
-    if t.error != 0 { t.state = State.Failed; explain(t); return }
+// Owned by the window's launch lane until delivered or discarded. Only
+// process-lifetime argv strings are borrowed. A closed tab cancels its job.
+struct Launch {
+    row: i64, cols: i64, rows: i64, folder: [4096]u8, bash: bool,
+    argv: [WORDS]*const u8, argc: i64, cancelled: bool,
+    shell: shell.Shell, error: i64, why: [4400]u8,
+}
+fn prepare(t: *Tab) -> *Launch {
+    let q = heap_alloc_zeroed(sizeof(Launch)) as *Launch
+    if q == null { return null }
+    q.row = t.row
+    q.cols = t.grid.cells.cols
+    q.rows = t.grid.cells.rows
+    q.folder = t.folder
+    q.bash = t.bash
+    q.argc = t.argc
+    q.argv = t.argv
+    return q
+}
+fn begin(data: *void, stop: *const bool) {
+    let q = data as *Launch
+    if @atomic_load(stop,acquire) || @atomic_load(&q.cancelled,acquire) { return }
+    var other = ["/bin/sh"]
+    var argv = q.argv[..q.argc]
+    if q.argc == 0 && q.bash {
+        if shell.is_program("/usr/bin/bash") { other[0] = "/usr/bin/bash" }
+        argv = other[..]
+    }
+    q.error = shell.launch(&q.shell,argv,&q.folder,q.cols,q.rows,&q.cancelled)
+    if q.error != 0 && !@atomic_load(&q.cancelled,acquire) { explain(q) }
+}
+fn release(data: *void) {
+    let q = data as *Launch
+    if q.shell.open { shell.close_shell(&q.shell) }
+    heap_free(q as *u8)
+}
+fn accept(t: *Tab, q: *Launch, poll: i64) {
+    t.pending = null
+    t.error = q.error
+    if t.error != 0 { t.state = State.Failed; t.why = q.why; return }
+    t.shell = q.shell
+    q.shell = shell.new_shell()
     t.state = State.Running
-    t.fresh = true
+    let c = &t.grid.cells
+    shell.tell_size(&t.shell,c.cols,c.rows,c.cols*t.grid.pen.w,c.rows*t.grid.pen.h)
     watch(t,poll)
+    look(t)
 }
 // Also after it moved to another window.
 fn watch(t: *Tab, poll: i64) {
@@ -95,7 +131,7 @@ fn interest(t: *Tab, poll: i64) {
     t.asked = want
     control(poll,3,t.shell.fd,want,t.row*2)
 }
-fn explain(t: *Tab) {
+fn explain(t: *Launch) {
     var path: [shell.PATH_ROOM]u8
     var whose = "It is set as the shell of this session."
     if t.argc > 0 { shell.keep_path(&path,t.argv[0]); whose = "" }
@@ -214,8 +250,11 @@ fn words_of(t: *const Tab, i: i64) -> []const u8 {
 }
 fn place_name(t: *const Tab, out: *txt.Text) {
     var home: [4096]u8
-    shell.home_folder(&home)
-    if t.folder[0] == 0 { names.folder(&home,&home,out) } else { names.folder(&t.folder,&home,out) }
+    // A label needs only the spelling. The worker validates the directory.
+    let n = env_get("HOME",home[..])
+    if t.folder[0] == 0 { txt.add(out,"Home"); return }
+    if n <= 0 || n >= 4096 { home[0] = 0 }
+    names.folder(&t.folder,&home,out)
 }
 fn rename(t: *Tab, s: []const u8) {
     var out = txt.Text { at:&t.own,room:names.NAME }

@@ -37,7 +37,7 @@ enum Id {
     // The panel for a name.
     Naming, Name, NameHead, NameDone, NameCancel,
     // Questions, timers, descriptors.
-    Closing, Pasting, Poll, Begin, Hold, Look, Folders,
+    Closing, Pasting, Poll, Begin, Hold, Look, Folders, Started,
 }
 enum What { Tab, Rest, Window }
 const TABS = 64
@@ -53,7 +53,7 @@ struct Model {
     name: fields.FieldState, naming: i64,
     closing: What, row: i64, paste: *u8, paste_len: i64,
     looking: bool, title: [256]u8,
-    folders: *bg.Lane,
+    folders: *bg.Lane, launches: *bg.Lane,
     // 0 not asked yet, 1 none, 2 ready, 3 discovery in progress.
     shows: i64, shower: [256]u8, shower_name: [128]u8,
 }
@@ -117,7 +117,7 @@ fn view(data: *void, w: *kit.Window) {
     }
     t.term.colors = grid_colors(&w.theme)
     // Now the size is known.
-    if t.state == tb.State.New { kit.after(w,Id.Begin,0) }
+    if t.state == tb.State.New && t.pending == null { kit.after(w,Id.Begin,0) }
     let drops = kit.Drops { files:true,text:true }
     kit.takes(w,Id.Screen,&drops)
 }
@@ -389,6 +389,8 @@ fn open_window(m: *Model, w: *kit.Window, guest: *tb.Tab) -> bool {
 }
 fn detach(m: *Model, w: *kit.Window, row: i64) {
     if m.count < 2 { return }
+    let i = at(m,row)
+    if i >= 0 && m.tabs[i].pending != null { m.tabs[i].detach = true; return }
     let t = take_out(m,w,row)
     if t == null { return }
     tb.unwatch(t,m.poll)
@@ -679,11 +681,35 @@ fn folder_request(m: *Model, w: *kit.Window, path: *const u8) -> bool {
     if path != null { shell.keep_path(&f.path,path) }
     return bg.send(&m.folders,w,Id.Folders,bg.Item { data:f as *void,work:folder_work,apply:folder_done,drop:folder_drop })
 }
+// Folder menus and launches have independent bounded workers. A stuck
+// directory cannot prevent input to running shells or hold a window open.
+fn begin(m: *Model, w: *kit.Window, t: *tb.Tab) {
+    if t.state != tb.State.New || t.pending != null { return }
+    let q = tb.prepare(t)
+    if q != null && bg.send(&m.launches,w,Id.Started,bg.Item { data:q as *void,work:tb.begin,apply:started,drop:tb.release }) {
+        t.pending = q
+        return
+    }
+    t.state = tb.State.Failed
+    t.error = 12
+    var out = txt.Text { at:&t.why,room:4400 }
+    txt.add(&out,"There is not enough room to start the program.")
+}
+fn started(owner: *void, w: *kit.Window, data: *void) {
+    let m = owner as *Model
+    let q = data as *tb.Launch
+    let i = at(m,q.row)
+    if i < 0 || m.tabs[i].pending != q { return }
+    let t = m.tabs[i]
+    tb.accept(t,q,m.poll)
+    if t.detach { t.detach = false; detach(m,w,t.row) }
+}
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     let m = data as *Model
     if a.kind == kit.ActionKind.Stop { stop(m); return }
     if a.kind == kit.ActionKind.Message && a.id == Id.Folders { bg.drain(m.folders,w,data); return }
-    if a.kind == kit.ActionKind.Ready {
+    if a.kind == kit.ActionKind.Message && a.id == Id.Started { bg.drain(m.launches,w,data) }
+    else if a.kind == kit.ActionKind.Ready {
         if !heard(m,w) { kit.still(w) }
     } else if a.kind == kit.ActionKind.Timer { timer(m,w,a.id) }
     else { answer(m,w,a) }
@@ -691,7 +717,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
 }
 fn timer(m: *Model, w: *kit.Window, id: i64) {
     match id {
-        Id.Begin => { for t in m.tabs[..m.count] { if t.state == tb.State.New { tb.begin(t,m.poll); tb.look(t) } } }
+        Id.Begin => { for t in m.tabs[..m.count] { begin(m,w,t) } }
         Id.Hold => { let t = current(m); if t != null { grid.show(w,&t.grid) }; kit.still(w) }
         Id.Look => { if !look(m) { kit.still(w) } }
         _ => {}
@@ -717,6 +743,7 @@ fn stop(m: *Model) {
     bg.close(&m.folders)
     // The guest goes back to the window it came from, see detach.
     for t in m.tabs[..m.count] { if t != m.guest { tb.free_tab(t) } }
+    bg.close(&m.launches)
     m.count = 0
     forget_paste(m)
     if m.poll >= 0 { @syscall(3,m.poll) }
@@ -820,8 +847,7 @@ fn for_tab(m: *Model, w: *kit.Window, t: *tb.Tab, id: i64) {
             kit.focus(w,Id.Screen)
         }
         Id.Bash => {
-            t.instead = "/bin/sh"
-            if shell.is_program("/usr/bin/bash") { t.instead = "/usr/bin/bash" }
+            t.bash = true
             t.state = tb.State.New
             kit.focus(w,Id.Screen)
         }

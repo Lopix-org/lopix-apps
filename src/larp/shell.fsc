@@ -6,6 +6,7 @@ import std.fs
 import std.math
 import std.mem
 import std.os
+import std.sync
 import lopix.app.rules as rules
 import shared.text as txt
 
@@ -19,7 +20,7 @@ extern "libc.so.6" fn tcsetattr(fd: i32, when_: i32, data: *const void) -> i32
 extern "libc.so.6" fn tcgetpgrp(fd: i32) -> i32
 extern "libc.so.6" fn access(@reads_cstr path: *const u8, mode: i32) -> i32
 extern "libc.so.6" fn getuid() -> u32
-extern "libc.so.6" fn getpwuid(id: u32) -> *const Passwd
+extern "libc.so.6" fn getpwuid_r(id: u32, value: *Passwd, buf: *u8, room: u64, out: **Passwd) -> i32
 extern "libc.so.6" fn kill(pid: i32, signal: i32) -> i32
 extern "libc.so.6" fn waitpid(pid: i32, status: *i32, flags: i32) -> i32
 extern "libc.so.6" fn readlink(@reads_cstr path: *const u8, @writes(room) out: *u8, room: u64) -> i64
@@ -62,6 +63,7 @@ struct Shell {
 }
 // Programs whose window went away before they did.
 var orphans: [256]i64
+var orphan_lock: Mutex
 
 // ---- Start ----
 
@@ -76,7 +78,13 @@ fn is_folder(path: *const u8) -> bool {
     var s: FsStat
     return path != null && path[0] == '/' && fs_stat(path,&s) == 0 && s.kind == FS_KIND_DIR && access(path,1) == 0
 }
-fn account() -> *const Passwd { return getpwuid(getuid()) }
+// Parallel launches must not borrow a shared libc account entry.
+struct Lookup { value: Passwd, bytes: [16384]u8 }
+fn account(q: *Lookup) -> *const Passwd {
+    var p: *Passwd
+    if getpwuid_r(getuid(),&q.value,&q.bytes,16384,&p) != 0 { return null }
+    return p
+}
 fn keep_path(out: *u8, path: *const u8) {
     let n = min_i64(str_len(path),PATH_ROOM-1)
     mem_copy_bytes(out,path,n)
@@ -88,7 +96,8 @@ enum Source { Session, Account, System }
 // /bin/sh. It may not be there. Out has PATH_ROOM bytes.
 fn wanted_shell(out: *u8) -> Source {
     let n = env_get("SHELL",out[..PATH_ROOM])
-    let p = account()
+    var lookup: Lookup
+    let p = account(&lookup)
     let known = p != null && p.shell != null && p.shell[0] != 0
     if n > 0 && n < PATH_ROOM {
         if known && str_equal(out,p.shell) { return Source.Account }
@@ -101,7 +110,8 @@ fn wanted_shell(out: *u8) -> Source {
 fn home_folder(out: *u8) {
     let n = env_get("HOME",out[..PATH_ROOM])
     if n > 0 && n < PATH_ROOM && is_folder(out) { return }
-    let p = account()
+    var lookup: Lookup
+    let p = account(&lookup)
     if p != null && is_folder(p.home) { keep_path(out,p.home); return }
     keep_path(out,"/")
 }
@@ -172,6 +182,9 @@ fn surroundings(out: *Surroundings) -> bool {
 // there any more, the program starts in the home folder.
 // Returns 0 or the number of the error, for example 2 for "not found".
 fn start_shell(s: *Shell, argv: []const *const u8, folder: *const u8, cols: i64, rows: i64) -> @status(ok: 0) i64 {
+    return launch(s,argv,folder,cols,rows,null)
+}
+fn launch(s: *Shell, argv: []const *const u8, folder: *const u8, cols: i64, rows: i64, cancelled: *const bool) -> @status(ok: 0) i64 {
     *s = new_shell()
     var path: [PATH_ROOM]u8
     var list: [64]*const u8
@@ -223,6 +236,7 @@ fn start_shell(s: *Shell, argv: []const *const u8, folder: *const u8, cols: i64,
     bad |= posix_spawn_file_actions_addchdir_np(files,&place)
     if bad != 0 { return 12 }
     var pid: i32
+    if cancelled != null && @atomic_load(cancelled,acquire) { return 125 }
     let error = posix_spawn(&pid,&path,files,attr,&list,env.list)
     if error != 0 { return error as i64 }
     s.child = @syscall(434,pid as i64,0)
@@ -447,7 +461,9 @@ fn close_shell(s: *Shell) {
     if s.open {
         if !has_ended(s) {
             kill(s.pid as i32,1)
+            mutex_lock(&orphan_lock)
             for &o in orphans { if *o == 0 { *o = s.pid; break } }
+            mutex_unlock(&orphan_lock)
         }
         let _ = os_close(s.fd)
         if s.child >= 0 { let _ = os_close(s.child) }
@@ -457,6 +473,8 @@ fn close_shell(s: *Shell) {
     forget_orphans()
 }
 fn forget_orphans() {
+    mutex_lock(&orphan_lock)
+    defer mutex_unlock(&orphan_lock)
     var status: i32
     for &o in orphans { if *o > 0 && waitpid(*o as i32,&status,1) != 0 { *o = 0 } }
 }
