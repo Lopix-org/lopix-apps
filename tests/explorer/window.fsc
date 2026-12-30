@@ -67,7 +67,7 @@ fn done() {
 }
 fn asked(id: i64) {
     let end = soon()
-    while !kit.panel_open(w,id) { if late(end,"a panel comes") { return }; turn() }
+    while !kit.panel_open(w,id) || (id == window.Id.Sheet && m.sheet.pending) || (id == window.Id.Chooser && bg.busy(m.metadata)) { if late(end,"a panel comes") { return }; turn() }
 }
 fn questioned() {
     let end = soon()
@@ -227,10 +227,12 @@ fn copying() {
     window.go(m,w,DOCS,null); read()
     only("Budget 2026.ods")
     trial.key(w,0xff0d,COMMAND_ALT)
+    asked(window.Id.Sheet)
     picture("explorer-properties")
     trial.click(w,window.Id.SheetClose,1)
     t.check(w.panel.id == 0,"closed")
     press(window.Id.Choose)
+    asked(window.Id.Chooser)
     picture("chooser")
     trial.key(w,0xff1b,0)
 }

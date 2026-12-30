@@ -638,14 +638,13 @@ fn fill_folder_look(ic: *Icons, path: *const u8, mtime: i64, allow_dir_file: boo
     copy_look_list(out, &plist)
 }
 
-fn fill_folder_look_sync(path: *const u8, allow_dir_file: bool, out: *looks.Look) {
+fn fill_folder_look_sync(path: *const u8, allow_dir_file: bool, dicon: *idir.DirIcon, out: *looks.Look) {
     *out = looks.Look { thing: pictures.Thing.Folder, folder: true }
     if allow_dir_file && path != null && path[0] == '/' {
         var loc: [64]u8
         let _ = idirs.current_locale(loc[..])
-        var dicon: idir.DirIcon
-        if idir.read_directory_icon(path, &loc[0], &dicon) && dicon.kind != idir.DirIconKind.None {
-            apply_dir_icon_to_look(&dicon, out)
+        if idir.read_directory_icon(path, &loc[0], dicon) && dicon.kind != idir.DirIconKind.None {
+            apply_dir_icon_to_look(dicon, out)
         }
     }
     var kind = inaming.PlaceKind.Folder
@@ -678,8 +677,8 @@ fn fill_file_look(ic: *Icons, name: []const u8, mode: u32, broken: bool, fallbac
     copy_look_list(out, &tlist)
 }
 
-// Synchronous Look builder for one-shot Properties open (already performing disk.look / handlers.local).
-fn fill_file_look_sync(ic: *Icons, name: []const u8, mode: u32, broken: bool, fallback_thing: i64, out: *looks.Look) {
+// A Properties worker resolves a single name without borrowing the window's cache.
+fn fill_file_look_sync(name: []const u8, mode: u32, broken: bool, fallback_thing: i64, out: *looks.Look) {
     *out = looks.Look { thing: fallback_thing, folder: false }
     if broken {
         looks.push_candidate(out, "emblem-unreadable")
@@ -688,9 +687,7 @@ fn fill_file_look_sync(ic: *Icons, name: []const u8, mode: u32, broken: bool, fa
     }
     let mname = mime_tail(name)
     var mlist: inaming.IconNameList
-    var mc: *inaming.MimeCache = null
-    if ic != null { mc = &ic.mime_cache }
-    inaming.mime_cache_resolve(mc, mname, mode, &mlist)
+    inaming.mime_cache_resolve(null, mname, mode, &mlist)
     copy_look_list(out, &mlist)
 }
 

@@ -3,6 +3,7 @@ import std.env
 import std.mem
 import std.os
 import explorer.commands as commands
+import explorer.drives as drives
 import explorer.painter as painter
 import explorer.pane as pn
 import explorer.sheets as sheets
@@ -10,6 +11,7 @@ import explorer.window as window
 import explorer.world as world
 import help.check as t
 import lopix.app.kit as kit
+import lopix.app.layouts as layouts
 import lopix.app.rounds as rounds
 import lopix.app.trial as trial
 import lopix.files.handlers as handlers
@@ -77,8 +79,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let c = m.sheet.chooser
     t.check(c != null && c.count == 0,"no app scan inline in the chooser")
     trial.settle(w)
+    if c != null { layouts.put_text(&c.find,"sec"); sheets.sift(c) }
     while bg.busy(m.metadata) { turn(w) }
     if c != null {
+        t.check(c.count == 1 && str_equal(sheets.app_name(c as *void,0),"Second"),"filter typed during discovery still applies")
+        layouts.put_text(&c.find,"")
+        sheets.sift(c)
         t.check(c.count == 2,"all test handlers")
         let _ = long_go(&c.rows,1)
         // No spare worker. A request refused here must not save or launch inline.
@@ -105,8 +111,21 @@ fn main(argc: i64, argv: **u8) -> i64 {
     commands.open(m,w,p)
     while bg.busy(m.opening) { turn(w) }
     t.check(@atomic_load(&handlers.local_queries,relaxed)-reads == 2,"one content query per selected file")
+    sheets.open_for(m,w,paths[..1])
+    t.check(m.sheet.fit_count == 0 && m.sheet.pending,"Properties starts without synchronous handlers")
+    trial.settle(w)
+    while bg.busy(m.properties) { turn(w) }
+    t.check(m.sheet.fit_count == 2 && str_equal(&m.sheet.fits[0].id,"second.desktop"),"Properties shows the chosen app")
+    if m.sheet.fit_count == 2 {
+        let change = kit.Action { kind:kit.ActionKind.Change,id:window.Id.SheetWith,value:1 }
+        window.act(m as *void,w,&change)
+        t.check(str_equal(&m.sheet.fits[0].id,"second.desktop"),"no inline default change in Properties")
+        while bg.busy(m.opening) { turn(w) }
+        t.check(str_equal(&m.sheet.fits[0].id,"first.desktop"),"Properties receives the new default")
+    }
     trial.close(w)
     window.sweep()
+    drives.wait_for_all()
     t.check(bg.wait_for_all(5000),"worker cleanup")
     return t.result()
 }

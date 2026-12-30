@@ -4,7 +4,7 @@ import lopix.files.kinds as kinds
 import std.math
 import std.mem
 import shared.apps as apps
-import explorer.admin as admin
+import explorer.properties as props
 import explorer.commands as commands
 import explorer.drives as drives
 import explorer.icons as eicons
@@ -22,11 +22,8 @@ import lopix.app.kit as kit
 import lopix.app.layouts as layouts
 import lopix.draw.canvas
 import lopix.draw.text as text_draw
-import lopix.files.handlers as handlers
 import lopix.files.looks as looks
 import lopix.files.pictures as pictures
-import lopix.icons.decode as idec
-import lopix.icons.directory as idir
 import lopix.icons.dirs as idirs
 import lopix.icons.index as iidx
 import lopix.service.file_types as file_types
@@ -64,7 +61,7 @@ struct Sheets {
     can_edit_icon: bool, dir_writable: bool, has_dir_icon: bool, picking_icon: bool, pick_reopen: bool,
     pick_gen: u64, pick_active_gen: u64, pick_folder: [4096]u8,
     dir_icon: fields.FieldState, dir_icon_err: *const u8,
-    kind: handlers.Association, fits: [8]apps.App, fit_looks: [8]looks.Look, fit_count: i64,
+    pending: bool, edit_gen: u64, fits: [8]apps.App, fit_looks: [8]looks.Look, fit_count: i64,
     chooser: *Chooser, chooser_gen: u64,
 }
 fn close(m: *window.Model) {
@@ -358,35 +355,13 @@ fn begin_properties(m: *window.Model, w: *kit.Window, paths: []const *const u8, 
     s.pick_folder[0] = 0
     s.dir_icon_err = null
     layouts.put_text(&s.dir_icon,"")
+    s.pending = false
+    s.info = disk.Info {}
     s.fit_count = 0
     s.name[0] = 0
     s.folder[0] = 0
     s.look = looks.Look { thing:pictures.Thing.Document }
     s.what = kinds.What.File
-}
-fn look_into(m: *window.Model, s: *Sheets, path: *const u8) {
-    let office = m.office
-    var folder: names.Path
-    var name: [256]u8
-    if names.split(path[..str_len(path)],&folder,&name) { places.keep(s.folder[..],&folder.text) }
-    var big: [1024]u8
-    words.last_name(path,big[..])
-    if big[0] == 0 { places.keep(big[..],"System") }
-    places.keep(s.name[..],&big)
-    var broken: bool
-    if office != null {
-        broken = admin.look(office,path,true,&s.info) != 0
-        if broken { admin.look(office,path,false,&s.info) }
-    } else {
-        broken = disk.look(disk.HERE,path,true,&s.info) != 0
-        if broken { disk.look(disk.HERE,path,false,&s.info) }
-    }
-    s.what = kinds.kind_of((&name)[..str_len(&name)],s.info.kind == disk.Kind.Folder,broken,s.info.mode)
-    if s.info.kind == disk.Kind.Folder {
-        eicons.fill_folder_look_sync(path,office == null,&s.look)
-    } else {
-        eicons.fill_file_look_sync(m.icons,(&name)[..str_len(&name)],s.info.mode,broken,kinds.thing(s.what),&s.look)
-    }
 }
 fn open_properties(m: *window.Model, w: *kit.Window, p: *pn.Pane) {
     let s = &m.sheet
@@ -414,31 +389,29 @@ fn open_for(m: *window.Model, w: *kit.Window, paths: []const *const u8) {
     let s = &m.sheet
     if paths.len == 0 { return }
     begin_properties(m,w,paths,false)
-    look_into(m,s,paths[0])
-    if !s.one {
-        var out = txt.Text { at:&s.name,room:256 }
-        s.name[0] = 0
-        words.many(&out,paths.len,"item","items")
-        s.look = looks.Look { thing:pictures.Thing.Document }
-    } else if m.office == null && s.info.kind == disk.Kind.Folder {
-        // Only allow editing .directory on a real directory, never through a symlink.
-        var linfo: disk.Info
-        if disk.look(disk.HERE,paths[0],false,&linfo) == 0 && linfo.kind == disk.Kind.Folder {
-            s.can_edit_icon = true
-            s.dir_writable = @syscall(439,disk.HERE,paths[0],2,0x200) == 0
-            var loc: [64]u8
-            let _ = idirs.current_locale(loc[..])
-            var dicon: idir.DirIcon
-            if idir.read_directory_icon(paths[0],&loc[0],&dicon) && dicon.kind != idir.DirIconKind.None {
-                s.has_dir_icon = true
-                layouts.put_text(&s.dir_icon,&dicon.value[0])
-            }
-        }
+    if s.items.count != paths.len {
+        end_properties(s)
+        kit.notice(w,window.Id.Properties,"The whole selection could not be read",null)
+        return
     }
-    if !s.one || s.info.kind == disk.Kind.Folder { s.sum = measure.start_measure(m.office,paths,window.measured,w as *void) }
-    else if s.what != kinds.What.Link {
-        s.kind = handlers.local(paths[0])
-        s.fit_count = apps.fitting_icons(&s.kind,s.fits[..],&s.fit_looks[0])
+    var folder: names.Path
+    var name: [256]u8
+    if names.split(paths[0][..str_len(paths[0])],&folder,&name) { places.keep(s.folder[..],&folder.text) }
+    if s.one {
+        var big: [1024]u8
+        words.last_name(paths[0],big[..])
+        if big[0] == 0 { places.keep(big[..],"System") }
+        places.keep(s.name[..],&big)
+        s.pending = props.ask(m,w,paths[0])
+        if !s.pending {
+            end_properties(s)
+            kit.notice(w,window.Id.Properties,"Could not read the properties",null)
+            return
+        }
+    } else {
+        var out = txt.Text { at:&s.name,room:256 }
+        words.many(&out,paths.len,"item","items")
+        s.sum = measure.start_measure(m.office,paths,window.measured,w as *void)
     }
     kit.open_panel(w,window.Id.Sheet,window.files_id(m),window.Id.SheetClose)
 }
@@ -466,6 +439,7 @@ fn size_and_bytes(t: *txt.Text, n: i64) {
     if n >= 1024 { txt.add(t," ("); words.count(t,n); txt.add(t," bytes)") }
 }
 fn facts_of(w: *kit.Window, s: *Sheets, out: *layouts.Fact) -> i64 {
+    if s.pending { return 0 }
     var n = 0
     var b: [4400]u8
     var t = txt.Text { at:&b,room:4400 }
@@ -529,24 +503,13 @@ fn apply_dir_icon(m: *window.Model, w: *kit.Window, raw: []const u8) {
     let s = &m.sheet
     if !s.can_edit_icon || s.items.count != 1 { return }
     if !s.dir_writable { s.dir_icon_err = "You may not change this folder"; return }
-    let folder = s.items.at[0] as *const u8
+    s.edit_gen += 1u64
+    s.dir_icon_err = null
     var start: i64 = 0
     var end = raw.len
     while start < end && (raw[start] == ' ' || raw[start] == '\t') { start += 1 }
     while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') { end -= 1 }
     let trimmed = raw[start..end]
-    if trimmed.len == 0 {
-        if !idir.write_directory_icon(folder,null) {
-            s.dir_icon_err = "Could not restore the default folder icon"
-            return
-        }
-        s.has_dir_icon = false
-        s.dir_icon_err = null
-        layouts.put_text(&s.dir_icon,"")
-        window.invalidate_dir_icon_all(w,folder)
-        eicons.fill_folder_look_sync(folder,true,&s.look)
-        return
-    }
     if trimmed.len >= 512 {
         s.dir_icon_err = "Icon path is too long"
         return
@@ -555,37 +518,22 @@ fn apply_dir_icon(m: *window.Model, w: *kit.Window, raw: []const u8) {
         s.dir_icon_err = "Enter a valid icon name or full file path"
         return
     }
-    var val: [512]u8
-    mem_copy_bytes(&val[0],trimmed.ptr,trimmed.len)
-    val[trimmed.len] = 0
-    if val[0] == '/' {
-        if has_dotdot(val[..trimmed.len]) {
+    var ext = iidx.IconExt.None
+    if trimmed.len > 0 && trimmed[0] == '/' {
+        if has_dotdot(trimmed) {
             s.dir_icon_err = "Icon file path cannot contain .."
             return
         }
-        let ext = icon_ext(val[..trimmed.len])
+        ext = icon_ext(trimmed)
         if ext == iidx.IconExt.None {
             s.dir_icon_err = "Choose a PNG or SVG icon file"
             return
         }
-        let test_surf = idec.decode_icon_file(&val[0],ext,48,false,idec.symbolic_colors_from_theme(&w.theme),true)
-        if test_surf == null {
-            s.dir_icon_err = "That file is not a valid icon image"
-            return
-        }
-        cairo_surface_destroy(test_surf)
-    } else if !idirs.valid_icon_name(val[..trimmed.len]) {
+    } else if trimmed.len > 0 && !idirs.valid_icon_name(trimmed) {
         s.dir_icon_err = "Enter a valid icon name or full file path"
         return
     }
-    if !idir.write_directory_icon(folder,&val[0]) {
-        s.dir_icon_err = "Could not save the folder icon"
-        return
-    }
-    s.has_dir_icon = true
-    s.dir_icon_err = null
-    window.invalidate_dir_icon_all(w,folder)
-    eicons.fill_folder_look_sync(folder,true,&s.look)
+    if !props.save(m,w,trimmed,ext) { s.dir_icon_err = "Could not save the folder icon" }
 }
 fn apply_dir_icon_field(m: *window.Model, w: *kit.Window) {
     let line = &m.sheet.dir_icon.edit.line.text
@@ -892,7 +840,7 @@ fn other(m: *window.Model, w: *kit.Window, a: *const kit.Action) -> bool {
             window.Id.Always => { if c != null { c.always = a.value != 0 }; return true }
             window.Id.ChooserFind => { if c != null { sift(c) }; return true }
             window.Id.ChooserList => { return true }
-            window.Id.SheetIcon => { s.dir_icon_err = null; return true }
+            window.Id.SheetIcon => { s.edit_gen += 1u64; s.dir_icon_err = null; return true }
             window.Id.SheetWith => {
                 if a.value == s.fit_count {
                     let one = [s.items.at[0] as *const u8]

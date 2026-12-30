@@ -88,7 +88,7 @@ struct Model {
     sheet: sheets.Sheets, dragged: u64, drags: bool,
     // What the menu for "Open with" offers.
     fits: [faces.MOST]apps.App, fit_count: i64, menu_gen: u64,
-    metadata: *bg.Lane, opening: *bg.Lane,
+    metadata: *bg.Lane, opening: *bg.Lane, properties: *bg.Lane,
     // Looks what is in the trash, for the question.
     emptying: *emptying.Emptying,
     terminals: *bg.Lane, terminal: apps.App, has_terminal: bool, terminal_known: bool, title: [400]u8,
@@ -1081,6 +1081,7 @@ fn start(m: *Model, w: *kit.Window) {
     focus(m,w)
 }
 fn stop(m: *Model) {
+    bg.close(&m.properties)
     bg.close(&m.metadata)
     bg.close(&m.opening)
     bg.close(&m.probes)
@@ -1125,6 +1126,7 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.ModeTold => { mode_told(m,w) }
         Id.Drives => { heard_drives(m,w); eicons.refresh_trash(m.icons) }
         Id.Background => {
+            bg.drain(m.properties,w,m as *void)
             bg.drain(m.metadata,w,m as *void)
             bg.drain(m.opening,w,m as *void)
             bg.drain(m.probes,w,m as *void)

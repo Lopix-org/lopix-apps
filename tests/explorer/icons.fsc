@@ -3,6 +3,7 @@
 import std.fs
 import std.mem
 import std.os
+import shared.background as bg
 import explorer.drives as drives
 import explorer.icons as eicons
 import explorer.listing as listing
@@ -95,6 +96,14 @@ fn wait_theme_ready(app: *kit.App, w: *kit.Window, m: *window.Model, p: *pn.Pane
     return false
 }
 
+fn properties(w: *kit.Window, m: *window.Model) {
+    trial.settle(w)
+    while bg.busy(m.properties) {
+        rounds.messages(w.app)
+        trial.settle(w)
+        os_sleep_ms(1)
+    }
+}
 fn test_explorer_icons() {
     var app: kit.App
     var style = kit.Style {}
@@ -167,7 +176,8 @@ fn test_explorer_icons() {
     // 3. Properties sheet: set themed icon name via UI -> writes .directory & updates row icon!
     let alpha_one: [1]*const u8 = ["/tmp/home/Box/Alpha"]
     sheets.open_for(m, w, alpha_one[..])
-    trial.settle(w)
+    t.check(!m.sheet.can_edit_icon, "Properties waits for a worker reply before granting icon edits")
+    properties(w,m)
     t.check(kit.panel_open(w, window.Id.Sheet), "properties panel open")
     t.check(m.sheet.can_edit_icon && m.sheet.dir_writable && !m.sheet.has_dir_icon, "writable folder can edit icon")
 
@@ -190,10 +200,18 @@ fn test_explorer_icons() {
     trial.settle(w)
     t.check(m.sheet.dir_icon_err != null && !m.sheet.has_dir_icon, "non-image path rejected")
 
+    world.file("/tmp/home/bad.svg","not an image")
+    layouts.put_text(&m.sheet.dir_icon,"/tmp/home/bad.svg")
+    window.act(m as *void,w,&apply_act)
+    t.check(m.sheet.dir_icon_err == null,"decode is deferred")
+    properties(w,m)
+    t.check(m.sheet.dir_icon_err != null && !world.there("/tmp/home/Box/Alpha/.directory"),"bad image rejected before writing")
+
     // Apply valid themed icon name
     layouts.put_text(&m.sheet.dir_icon, "folder-projects")
     window.act(m as *void, w, &apply_act)
-    trial.settle(w)
+    t.check(!m.sheet.has_dir_icon, "no inline directory icon write")
+    properties(w,m)
     t.check(m.sheet.dir_icon_err == null && m.sheet.has_dir_icon, "themed icon applied")
     t.check(world.there("/tmp/home/Box/Alpha/.directory"), ".directory file created")
     var dicon: idir.DirIcon
@@ -229,13 +247,20 @@ fn test_explorer_icons() {
     window.act(m as *void,w,&shown)
     trial.settle(w)
     t.check(!m.sheet.pick_reopen && kit.panel_open(w,window.Id.Sheet) && m.sheet.items.count == 1, "mapped and active restores the same panel")
+    properties(w,m)
     t.check(!m.sheet.picking_icon && m.sheet.dir_icon_err == null && m.sheet.has_dir_icon, "picked SVG applied cleanly")
     t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_purple), "Alpha row renders picked purple SVG")
 
     // 6. Restore default unlinks .directory
     let reset_act = kit.Action { kind: kit.ActionKind.Press, id: window.Id.SheetIconReset, row: 1 }
     window.act(m as *void, w, &reset_act)
-    trial.settle(w)
+    t.check(m.sheet.has_dir_icon,"reset is also deferred")
+    layouts.put_text(&m.sheet.dir_icon,"next")
+    let typed = kit.Action { kind:kit.ActionKind.Change,id:window.Id.SheetIcon }
+    window.act(m as *void,w,&typed)
+    properties(w,m)
+    let edit = &m.sheet.dir_icon.edit.line.text
+    t.same(edit.bytes[..edit.len],"next","late reset preserves a newer edit")
     t.check(!m.sheet.has_dir_icon && !world.there("/tmp/home/Box/Alpha/.directory"), "Restore default removes .directory")
     t.check(wait_theme_ready(&app, w, m, p, alpha_e, "/tmp/home/Box/Alpha", is_red), "Alpha row returns to ThemeA red folder")
     kit.close_panel(w)
@@ -244,22 +269,29 @@ fn test_explorer_icons() {
     // 7. Read-only folder cannot edit icon; symlink-to-folder cannot edit target .directory
     let link_one: [1]*const u8 = ["/tmp/home/Box/LinkToAlpha"]
     sheets.open_for(m, w, link_one[..])
-    trial.settle(w)
+    properties(w,m)
     t.check(!m.sheet.can_edit_icon, "symlink-to-folder refuses editing target .directory")
     kit.close_panel(w)
     trial.settle(w)
 
     // Stale ActionKind.File after opening Properties on a different folder must NOT corrupt Beta!
     sheets.open_for(m, w, alpha_one[..])
-    trial.settle(w)
+    t.check(!m.sheet.can_edit_icon, "Properties waits for a worker reply before granting icon edits")
+    properties(w,m)
     window.act(m as *void, w, &pick_act)
     t.check(m.sheet.picking_icon, "picker active for Alpha")
     let beta_one: [1]*const u8 = ["/tmp/home/Box/Beta"]
     sheets.open_for(m, w, beta_one[..])
-    trial.settle(w)
+    properties(w,m)
     t.check(trial.answer_file(w, kit.FileEnd.Picked, picked[..]), "stale picker answer delivered")
     trial.settle(w)
     t.check(!m.sheet.has_dir_icon && !world.there("/tmp/home/Box/Beta/.directory"), "stale file picker response does not mutate Beta")
+    t.check(fs_rename("/tmp/home/Box/Beta","/tmp/home/original") == 0,"move original folder")
+    world.folder("/tmp/home/Box/Beta")
+    layouts.put_text(&m.sheet.dir_icon,"folder-projects")
+    window.act(m as *void,w,&apply_act)
+    properties(w,m)
+    t.check(m.sheet.dir_icon_err != null && !world.there("/tmp/home/Box/Beta/.directory"),"do not edit a replacement folder")
     // Narrow 320px Properties sheet renders without clipping/overflow
     trial.resize(w, 320, 480)
     trial.settle(w)
@@ -269,7 +301,7 @@ fn test_explorer_icons() {
 
     let ro_one: [1]*const u8 = ["/tmp/home/Box/ReadOnly"]
     sheets.open_for(m, w, ro_one[..])
-    trial.settle(w)
+    properties(w,m)
     t.check(m.sheet.can_edit_icon && !m.sheet.dir_writable, "read-only folder disables editing")
     layouts.put_text(&m.sheet.dir_icon, "folder-projects")
     window.act(m as *void, w, &apply_act)
@@ -306,6 +338,8 @@ fn test_explorer_icons() {
     if !window.root_stopped { window.forget(m) }
     window.root_model = null
     window.sweep()
+    drives.wait_for_all()
+    t.check(bg.wait_for_all(5000),"detached workers finished")
 }
 
 fn test_helix_icons() {
