@@ -32,13 +32,17 @@ $(APPS:%=run-%): private export DBUS_SESSION_BUS_ADDRESS := $(DBUS_SESSION_BUS_A
 $(APPS:%=run-%): run-%: %
 	$(BUILD)/src/$*/main
 install: $(APPS:%=install-%)
+.PHONY: install-licenses
+install-licenses: $(LIBS)/.ready
+	install -Dm644 -t "$(SHARE)/licenses/lopix-apps" LICENSE NOTICE
+	install -Dm644 -t "$(SHARE)/licenses/lopix-apps/lopix-libs" $(LIBS)/LICENSE $(LIBS)/NOTICE
 NAME_larp := Larp
 NAME_explorer := Explorer
 NAME_lopad := Lopad
 NAME_crisp := Crisp
 NAME_helix := Helix
 NAME_taskmanager := TaskManager
-$(APPS:%=install-%): install-%: %
+$(APPS:%=install-%): install-%: % install-licenses
 	install -Dm755 $(BUILD)/src/$*/main $(DESTDIR)$(PREFIX)/bin/lopix-$*
 	install -Dm644 data/org.lopix.$(NAME_$*).desktop $(SHARE)/applications/org.lopix.$(NAME_$*).desktop
 	install -Dm644 data/org.lopix.$(NAME_$*).svg $(SHARE)/icons/hicolor/scalable/apps/org.lopix.$(NAME_$*).svg
@@ -57,7 +61,7 @@ ifeq ($(filter-out /,$(DESTDIR)),)
 	$(if $(filter-out 0 1,$(words $(PREFIX)))$(filter-out /%,$(PREFIX)),$(error Not installed: PREFIX must be one path that begins with /))
 	$(if $(UNSAFE),$(error Not installed: $(firstword $(UNSAFE)) must be a folder of root that nobody else can write to. Choose another PREFIX, such as /usr))
 endif
-install-explorer-admin: safe-prefix explorer-admin
+install-explorer-admin: safe-prefix explorer-admin install-licenses
 	install -Dm755 $(BUILD)/src/explorer_admin/main $(DESTDIR)$(HELPER)
 	install -d $(SHARE)/polkit-1/actions
 	sed 's|@HELPER@|$(HELPER)|' data/org.lopix.Explorer.policy > $(SHARE)/polkit-1/actions/org.lopix.Explorer.policy
@@ -65,7 +69,7 @@ install-explorer-admin: safe-prefix explorer-admin
 # The libraries of the commit in dependencies.lock, never of a working copy.
 $(LIBS)/.ready: dependencies.lock
 	mkdir -p $(LIBS)
-	git -C $(LOPIX_LIBS_REPO) archive --format=tar --output=$(abspath $(LIBS)).tar $(LOPIX_LIBS_REV) src
+	git -C $(LOPIX_LIBS_REPO) archive --format=tar --output=$(abspath $(LIBS)).tar $(LOPIX_LIBS_REV) src LICENSE NOTICE
 	tar -xf $(LIBS).tar -C $(LIBS)
 	rm $(LIBS).tar
 	touch $@
