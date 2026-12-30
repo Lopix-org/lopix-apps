@@ -413,8 +413,9 @@ fn folder_of(s: *Shell, out: []u8) -> i64 {
     let n = readlink(&path,out.ptr,(out.len-1) as u64)
     if n <= 0 || n >= out.len-1 { out[0] = 0; return 0 }
     out[n] = 0
-    // A folder that was deleted is no place for a new tab.
-    if !is_folder(out.ptr) { out[0] = 0; return 0 }
+    // Only the kernel's spelling is needed for the title. Traversing this
+    // path could wait for a disconnected mount. A new shell checks its own cwd.
+    if out[0] != '/' || (n >= 10 && str_equal(out.ptr+n-10," (deleted)")) { out[0] = 0; return 0 }
     return n
 }
 // Out has 64 bytes.

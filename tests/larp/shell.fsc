@@ -48,6 +48,18 @@ fn usual() {
     t.check(!shell.running(&s,name[..]),"nothing but the shell runs")
     let n = shell.folder_of(&s,folder[..])
     t.same(folder[..n],"/usr/lib","where it is")
+    // A terminal title needs the kernel's name, even if the mount cannot
+    // be traversed any more. No lookup of the target directory is needed.
+    let dir = "/tmp/home/old-cwd"
+    t.check(@syscall(83,dir,0x1c0) == 0,"make a working directory")
+    send(&s,"cd /tmp/home/old-cwd; echo ente''red\n")
+    t.check(wait_for(&s,"entered"),"entered directory")
+    @syscall(90,dir,0)
+    t.check(shell.folder_of(&s,folder[..]) == str_len(dir) && str_equal(&folder,dir),"cwd comes from proc without access to the target")
+    @syscall(90,dir,0x1c0)
+    @syscall(84,dir)
+    t.check(shell.folder_of(&s,folder[..]) == 0,"ignore a deleted cwd")
+    send(&s,"cd /usr/lib\n")
     shell.tell_size(&s,100,40,1000,800)
     send(&s,"stty size\n")
     t.check(wait_for(&s,"40 100"),"another size")

@@ -27,7 +27,7 @@ struct Tab {
     own: [names.NAME]u8, name: [names.NAME]u8, busy: bool, fresh: bool,
     code: i64, signal: i64, error: i64, why: [4400]u8,
     // What the window of poll was told, see interest.
-    asked: u32,
+    asked: u32, draining: bool, drain_until: i64,
     // The button that the program knows is down, and the cell it heard last.
     button: i64, row_at: i64, col_at: i64, focused: bool,
 }
@@ -117,6 +117,7 @@ var room: [65536]u8
 fn read_for(t: *Tab, poll: i64, ns: i64) -> bool {
     let end = os_clock_ns()+ns
     var some = false
+    t.draining = false
     loop {
         let n = shell.take_output(&t.shell,room[..])
         if n < 0 {
@@ -129,7 +130,7 @@ fn read_for(t: *Tab, poll: i64, ns: i64) -> bool {
         t.fresh = true
         term.feed(&t.term,room[..n])
         shell.give_answer(&t.shell,term.answers(&t.term))
-        if os_clock_ns() >= end { break }
+        if os_clock_ns() >= end { t.draining = true; break }
     }
     shell.give_more(&t.shell)
     interest(t,poll)
@@ -138,7 +139,12 @@ fn read_for(t: *Tab, poll: i64, ns: i64) -> bool {
 // True when the program is over. Its last output is there then.
 fn over(t: *Tab, poll: i64) -> bool {
     if t.state != State.Running || !shell.has_ended(&t.shell) { return false }
-    let _ = read_for(t,poll,200000000)
+    // The pidfd remains readable. Drain the tail over successive turns,
+    // preserving the total limit for descendants that keep the PTY open.
+    if t.drain_until == 0 { t.drain_until = os_clock_ns()+200000000 }
+    let _ = read_for(t,poll,4000000)
+    if t.draining && os_clock_ns() < t.drain_until { return false }
+    t.drain_until = 0
     t.code = t.shell.code
     t.signal = t.shell.signal
     unwatch(t,poll)
