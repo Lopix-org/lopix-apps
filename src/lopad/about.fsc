@@ -1,4 +1,3 @@
 const ID = "org.lopix.Lopad"
 const NAME = "Lopad"
-const VERSION = "0.1.0"
 const DESKTOP = "org.lopix.Lopad.desktop"

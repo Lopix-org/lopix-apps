@@ -1,4 +1,3 @@
 const ID = "org.lopix.Explorer"
 const NAME = "Explorer"
-const VERSION = "0.1.0"
 const LARP = "org.lopix.Larp.desktop"

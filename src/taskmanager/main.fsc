@@ -3,14 +3,14 @@ import std.mem
 import shared.background as bg
 import lopix.app.kit as kit
 import lopix.icons.cache as icache
-import taskmanager.about as about
+import shared.version as version
 import taskmanager.window as window
 
 fn main(argc: i64, argv: **u8) -> i64 {
     kit.picture_helper()
     for i in 1..argc {
         if str_equal(argv[i],"--help") || str_equal(argv[i],"-h") { io_println("lopix-taskmanager\nShows what the computer does and which app does it."); return 0 }
-        if str_equal(argv[i],"--version") { io_print("lopix-taskmanager "); io_println(about.VERSION); return 0 }
+        if str_equal(argv[i],"--version") { version.show("lopix-taskmanager"); return 0 }
         io_eprintln("lopix-taskmanager: unknown word. Try --help")
         return 2
     }

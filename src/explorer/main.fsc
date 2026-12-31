@@ -1,7 +1,7 @@
 // lopix-explorer [PATH...]     a tab for every folder. A file is shown in its folder.
 import std.io
 import std.mem
-import explorer.about as about
+import shared.version as version
 import explorer.drives as drives
 import explorer.errand as errand
 import explorer.painter as painter
@@ -29,7 +29,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         let s = argv[i]
         if !only_paths {
             if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); over = true; break }
-            if str_equal(s,"--version") { io_print("lopix-explorer "); io_println(about.VERSION); over = true; break }
+            if str_equal(s,"--version") { version.show("lopix-explorer"); over = true; break }
             if str_equal(s,"--") { only_paths = true; continue }
             if s[0] == '-' { io_eprint("lopix-explorer: unknown option "); io_eprintln(s); io_eprintln(HELP); over = true; code = 2; break }
         }

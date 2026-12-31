@@ -1,0 +1,9 @@
+import std.io
+
+const VERSION = @embed_bytes("../../VERSION")
+
+fn show(program: *const u8) {
+    io_print(program)
+    io_print(" ")
+    let _ = io_write_all(1, VERSION.ptr, VERSION.len)
+}

@@ -3,7 +3,7 @@
 import std.io
 import shared.background as bg
 import std.mem
-import larp.about as about
+import shared.version as version
 import larp.window as window
 import larp.shell as shell
 import larp.tab as tb
@@ -25,7 +25,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     while i < argc {
         let s = argv[i]
         if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
-        if str_equal(s,"--version") { io_print("lopix-larp "); io_println(about.VERSION); return 0 }
+        if str_equal(s,"--version") { version.show("lopix-larp"); return 0 }
         if str_equal(s,"-e") || str_equal(s,"--") { rest = i+1; break }
         if str_equal(s,"--folder") && i+1 < argc { i += 1 }
         else if s[0] == '-' { io_eprint("lopix-larp: unknown option "); io_eprintln(s); io_eprintln(HELP); return 2 }

@@ -9,7 +9,7 @@ LIBS := build/lopix-libs-$(LOPIX_LIBS_REV)
 AUDIT := --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 FLAGS ?= -O2 --memory=$(MEMORY)
 COMPILE = $(FICSHC) -I src -I tests -I $(LIBS)/src -I $(FICSH_ROOT) $(FLAGS) $(AUDIT)
-SOURCES := $(wildcard src/*/*.fsc)
+SOURCES := $(wildcard src/*/*.fsc) VERSION
 unexport DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
 	--ro-bind /lib /lib --ro-bind /lib64 /lib64 --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp \

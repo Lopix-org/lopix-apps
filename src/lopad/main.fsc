@@ -1,7 +1,7 @@
 // lopix-lopad [FILE...]     a tab for every file. A running Lopad takes them.
 import std.io
 import std.mem
-import lopad.about as about
+import shared.version as version
 import lopad.document as doc
 import lopad.io as jobs
 import lopad.window as window
@@ -13,7 +13,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if argc > 1 {
         let s = argv[1]
         if str_equal(s,"--help") || str_equal(s,"-h") { io_println(HELP); return 0 }
-        if str_equal(s,"--version") { io_print("lopix-lopad "); io_println(about.VERSION); return 0 }
+        if str_equal(s,"--version") { version.show("lopix-lopad"); return 0 }
         if str_equal(s,"--") { from = 2 }
         else if s[0] == '-' { io_eprint("lopix-lopad: unknown option "); io_eprintln(s); io_eprintln(HELP); return 2 }
     }
