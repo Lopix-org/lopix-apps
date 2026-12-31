@@ -1,6 +1,6 @@
 # Lopix Apps changes
 
-## 1.0.0-alpha.2
+## Unreleased
 
 Larp, Explorer, Lopad, Crisp, Helix and Task Manager share the native toolkit and install as separate applications.
 
