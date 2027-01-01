@@ -14,7 +14,7 @@ including on desktops other than Lopix.
 
 ## Build and open an app
 
-Install GNU Make, Git, tar and FicshScript 26.3.4.1 with its matching
+Install GNU Make, Git, tar and FicshScript 26.3.4.2 with its matching
 standard library. Keep a Git checkout of `lopix-libs` alongside this
 repository. Its `manifest.toml` lists the toolkit’s system dependencies.
 
