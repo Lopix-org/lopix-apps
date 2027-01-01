@@ -1,0 +1,125 @@
+// The real worker queue and kit messages, with a painter that waits for the test.
+import std.mem
+import std.os
+import std.sync
+import explorer.painter as painter
+import explorer.views as views
+import explorer.window as window
+import explorer.world as world
+import help.check as t
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import shared.background as bg
+
+const FILE = "/tests/explorer/pictures/small.jpg"
+var app: kit.App
+struct Client { side: i64, builds: i64, surface: *void }
+
+fn slow() -> i64 {
+    var q: painter.Order
+    while painter.read_all(0,&q as *u8,sizeof(painter.Order)) {
+        if q.side == 96 {
+            world.file("/tmp/started","")
+            while !world.there("/tmp/continue") { os_sleep_ms(1) }
+        }
+        if q.side == 128 {
+            world.file("/tmp/last","")
+            while true { os_sleep_ms(1) }
+        }
+        var h: painter.Head
+        let dots = painter.draw(&q.path,q.side,&h)
+        if dots == null { return 1 }
+        let ok = painter.write_all(1,&h as *const u8,sizeof(painter.Head)) && painter.write_all(1,dots as *const u8,h.wide*h.high*4)
+        heap_free(dots as *u8)
+        if !ok { return 1 }
+    }
+    return 0
+}
+fn view(data: *void, w: *kit.Window) {
+    let c = data as *Client
+    c.builds += 1
+    if c.side == 96 { c.surface = views.large_picture(w,FILE,1,1,c.side) }
+    else if c.side != 0 { c.surface = views.picture(w,FILE,1,1,c.side) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Message { window.message(null,w,a) }
+    if a.kind == kit.ActionKind.Stop { views.leave(w) }
+}
+fn wait_for(path: *const u8) {
+    let end = kit.now()+3000
+    while !world.there(path) && kit.now() < end { os_sleep_ms(1) }
+    t.check(world.there(path),path)
+}
+fn completed(p: *views.Pool) -> bool {
+    mutex_lock(&p.lock)
+    let ready = p.done_count > 0
+    mutex_unlock(&p.lock)
+    return ready
+}
+// No input or forced refresh between the request and the next picture.
+fn deliver() {
+    let end = kit.now()+3000
+    while !rounds.messages(&app) {
+        if kit.now() >= end { t.check(false,"a completion wakes the application"); return }
+        os_sleep_ms(1)
+    }
+    for w in app.windows[..app.count] { trial.settle(w) }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    world.safe()
+    if argc == 2 && str_equal(argv[1],painter.OPTION) { return slow() }
+    mem_enable_mt()
+    let prog = kit.Program { view:view,act:act }
+    var first = Client { side:32 }
+    var second = Client { side:32 }
+    var larger = Client { side:96 }
+    var replacement: Client
+    let a = trial.open(&app,&prog,&first,320,240)
+    let b = trial.open(&app,&prog,&second,320,240)
+    let c = trial.open(&app,&prog,&larger,320,240)
+    if a == null || b == null || c == null || views.pool == null { return 1 }
+    let shared = views.pool
+    let before = larger.builds
+    wait_for("/tmp/started")
+    deliver()
+    t.check(first.surface != null && first.surface == second.surface,"both windows see the same decoded picture")
+    t.check(larger.builds == before && shared.bytes == 32*32*4,"another size still waits and the cache holds one copy")
+    t.check(views.large_picture(a,FILE,1,1,96) == first.surface,"another requester gets the smaller picture while waiting")
+    trial.close(a)
+    t.check(views.pool == shared,"closing the first window keeps the pool")
+    if views.pool == shared {
+        let d = trial.open(&app,&prog,&replacement,320,240)
+        if d == null { return 1 }
+        // Reuse the first window's slot for another version of the same file.
+        let other = second.builds
+        let initial = replacement.builds
+        let _ = views.large_picture(d,FILE,2,1,32)
+        deliver()
+        let changed = views.picture(d,FILE,2,1,32)
+        t.check(changed != null && changed != second.surface && replacement.builds == initial+1 && larger.builds == before,"the other version completes separately")
+        let untouched = replacement.builds
+        // The final result waits while the kit's message queue is full.
+        let filler = kit.Message {}
+        for i in 0..rounds.MESSAGE_LIMIT { let _ = kit.post(&app,&filler) }
+        world.file("/tmp/continue","")
+        let end = kit.now()+3000
+        while !completed(shared) && kit.now() < end { os_sleep_ms(1) }
+        t.check(completed(shared),"the result is waiting for room")
+        rounds.messages(&app)
+        deliver()
+        t.check(larger.surface != null && larger.surface != second.surface,"the remaining requester sees the delayed result")
+        t.check(other == second.builds && untouched == replacement.builds,"no update for the message recipient or a replacement window")
+        t.check(views.picture(c,FILE,1,1,32) == second.surface,"the earlier cache entry survives")
+        t.check(views.oldest(shared,kit.now(),true) == null,"each window keeps its current large picture")
+        trial.close(d)
+        let old = views.oldest(shared,kit.now(),true)
+        t.check(old != null && old.surface == changed,"the closed window's large picture can be evicted")
+    }
+    trial.close(b)
+    let _ = views.large_picture(c,FILE,1,1,128)
+    wait_for("/tmp/last")
+    trial.close(c)
+    t.check(views.pool == null && bg.wait_for_all(3000),"the last close stops even a blocked painter")
+    return t.result()
+}

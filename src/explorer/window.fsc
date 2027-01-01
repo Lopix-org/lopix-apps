@@ -1140,7 +1140,8 @@ fn message(m: *Model, w: *kit.Window, a: *const kit.Action) {
         Id.Measured => {}
         Id.Guessed => { guessed(m,w) }
         Id.Gathered => { commands.gathered(m,w) }
-        Id.Views => { views.settle() }
+        // An application message can land here for another window's picture.
+        Id.Views => { kit.still(w); views.settle() }
         Id.DirIcons => { eicons.settle(m.icons) }
         _ => { kit.still(w) }
     }
